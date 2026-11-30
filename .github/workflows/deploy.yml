@@ -47,3 +47,26 @@ jobs:
               -e ZPAY_NOTIFY_URL=${{ secrets.ZPAY_NOTIFY_URL }} \
               -e ZPAY_RETURN_URL=${{ secrets.ZPAY_RETURN_URL }} \
               dictation-studio-service
+
+      - name: Verify container is serving traffic
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.PORT }}
+          script: |
+            for i in $(seq 1 20); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:4001/ || true)
+              if [ "$code" = "200" ]; then
+                echo "Health check passed after ${i} attempt(s)."
+                exit 0
+              fi
+              echo "Attempt ${i}/20: HTTP ${code:-no response}, retrying in 3s..."
+              sleep 3
+            done
+            echo "Health check FAILED: container did not serve traffic within 60s."
+            docker ps -a --filter name=dictation-studio-service --format 'status: {{.Status}}'
+            echo '--- container logs ---'
+            docker logs --tail 50 dictation-studio-service 2>&1 || true
+            exit 1
