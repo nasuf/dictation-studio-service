@@ -64,3 +64,11 @@ sync_youtube_cookies.sh
 
 *.md
 test*.py
+# Credentials and cookie exports - never commit
+*cookie*.txt
+*cookies*
+*.pem
+*.key
+.env
+.env.*
+client_secret*.json
