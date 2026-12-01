@@ -18,6 +18,9 @@ from service_ns import ns
 import admin_stats  # noqa: F401
 import channel  # noqa: F401
 import transcript  # noqa: F401
+import user_error_reports  # noqa: F401
+import user_feedback  # noqa: F401
+import user_recommendations  # noqa: F401
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
