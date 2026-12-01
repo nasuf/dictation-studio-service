@@ -6,22 +6,14 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from config import (
-    PAYMENT_MAX_RETRY_ATTEMPTS,
-    PAYMENT_RETRY_DELAY_SECONDS,
-    PAYMENT_RETRY_KEY_EXPIRE_SECONDS,
-    STRIPE_SECRET_KEY, 
-    STRIPE_WEBHOOK_SECRET, 
-    STRIPE_SUCCESS_URL, 
+    STRIPE_SECRET_KEY,
+    STRIPE_WEBHOOK_SECRET,
+    STRIPE_SUCCESS_URL,
     STRIPE_CANCEL_URL,
     USER_PREFIX,
     VERIFICATION_CODE_EXPIRE_SECONDS
 )
-from utils import with_retry, get_plan_name_by_duration, update_user_plan, admin_required
-from celery import shared_task
-from datetime import datetime, timedelta
-import json
-import logging
-from functools import wraps
+from utils import get_plan_name_by_duration, update_user_plan, admin_required
 import secrets
 import hashlib
 from redis_manager import RedisManager
@@ -191,23 +183,12 @@ class StripeWebhook(Resource):
                     return {"error": "Missing required metadata"}, 400
 
                 try:
-                    # try to update user plan (with automatic retry)
                     plan_data = update_user_plan(user_email, plan_name, duration, isRecurring)
                     logger.info(f"Successfully updated plan for user {user_email}: {plan_data}")
-                    
-                    # check if there are failed records, if so, delete them
-                    failed_key = f"failed_update:{session.id}"
-                    redis_user_client.delete(failed_key)
-
                 except Exception as e:
-                    logger.error(f"Error updating user plan: {str(e)}")
-                    # store failed records
-                    store_failed_update(session.id, user_email, {
-                        "name": plan_name,
-                        "duration": duration
-                    }, str(e))
-                    # start background retry task
-                    retry_failed_updates.apply_async(args=[session.id])
+                    # A non-2xx reply makes Stripe redeliver the webhook later
+                    logger.error(f"Error updating user plan for session {session.id}: {str(e)}")
+                    return {"error": "Plan update failed"}, 500
             else:
                 logger.warning(f"Unhandled event type: {event['type']}")  
 
@@ -334,85 +315,6 @@ class CancelSubscription(Resource):
         except Exception as e:
             logger.error(f"Error cancelling subscription: {str(e)}")
             return {"error": "An error occurred while cancelling subscription"}, 500
-
-@with_retry()
-def store_failed_update(session_id, user_email, plan_data, error, retry_count=0):
-    """Store failed update records"""
-    try:
-        failed_update = {
-            'session_id': session_id,
-            'user_email': user_email,
-            'plan_data': plan_data,
-            'error': str(error),
-            'retry_count': retry_count,
-            'timestamp': int(datetime.now(timezone.utc).timestamp() * 1000),
-            'next_retry': int((datetime.now(timezone.utc) + timedelta(seconds=PAYMENT_RETRY_DELAY_SECONDS)).timestamp() * 1000)
-        }
-        
-        # use session_id as key to store failed records
-        key = f"failed_update:{session_id}"
-        redis_user_client.setex(
-            key,
-            PAYMENT_RETRY_KEY_EXPIRE_SECONDS,
-            json.dumps(failed_update)
-        )
-        
-        logger.error(f"Stored failed update for session {session_id}, retry count: {retry_count}")
-    except Exception as e:
-        logger.error(f"Error storing failed update: {str(e)}")
-
-@shared_task(bind=True, max_retries=PAYMENT_MAX_RETRY_ATTEMPTS)
-def retry_failed_updates(self, session_id):
-    """Background task to handle failed updates"""
-    try:
-        failed_key = f"failed_update:{session_id}"
-        failed_data = redis_user_client.get(failed_key)
-
-        if not failed_data:
-            logger.info(f"No failed update found for session {session_id}")
-            return
-
-        failed_update = json.loads(failed_data)
-        retry_count = failed_update.get('retry_count', 0)
-
-        if retry_count >= PAYMENT_MAX_RETRY_ATTEMPTS:
-            logger.error(f"Max retries reached for session {session_id}")
-            return
-
-        # update retry count
-        failed_update['retry_count'] = retry_count + 1
-
-        try:
-            # retry update user plan
-            update_user_plan(
-                failed_update['user_email'],
-                failed_update['plan_data']['name'],
-                failed_update['plan_data']['duration'],
-                failed_update['plan_data'].get('isRecurring', False)
-            )
-            
-            # update successful, delete failed records
-            redis_user_client.delete(failed_key)
-            logger.info(f"Retry successful for session {session_id}")
-
-        except Exception as e:
-            # update failed records and schedule next retry
-            store_failed_update(
-                session_id,
-                failed_update['user_email'],
-                failed_update['plan_data'],
-                str(e),
-                retry_count + 1
-            )
-            
-            # if not reached max retry times, schedule next retry
-            if retry_count + 1 < PAYMENT_MAX_RETRY_ATTEMPTS:
-                self.retry(countdown=PAYMENT_RETRY_DELAY_SECONDS)
-
-    except Exception as e:
-        logger.error(f"Error in retry task: {str(e)}")
-        if self.request.retries < PAYMENT_MAX_RETRY_ATTEMPTS:
-            self.retry(countdown=PAYMENT_RETRY_DELAY_SECONDS)
 
 @payment_ns.route('/generate-code')
 class GenerateVerificationCode(Resource):
@@ -739,7 +641,6 @@ class AssignVerificationCode(Resource):
             logger.error(f"Error assigning verification code: {str(e)}")
             return {"error": f"An error occurred while assigning verification code: {str(e)}"}, 500
 
-@shared_task(name="check_expired_plans")
 def check_expired_plans():
     """Check and update expired user plans"""
     try:

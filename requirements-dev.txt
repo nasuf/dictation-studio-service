@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==8.3.4
+fakeredis[lua]==2.26.2
+pyflakes==3.2.0

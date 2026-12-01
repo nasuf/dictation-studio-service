@@ -11,5 +11,4 @@ google-api-python-client==2.88.0
 flask-jwt-extended==4.4.4
 gunicorn==23.0.0
 stripe==7.13.0
-celery==5.3.6
 Werkzeug==3.0.1

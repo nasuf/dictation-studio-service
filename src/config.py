@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 # Redis Configuration
 REDIS_HOST = os.getenv('REDIS_HOST')
@@ -44,11 +44,6 @@ ZPAY_PID = os.getenv('ZPAY_PID')
 ZPAY_KEY = os.getenv('ZPAY_KEY')
 ZPAY_NOTIFY_URL = os.getenv('ZPAY_NOTIFY_URL')
 ZPAY_RETURN_URL = os.getenv('ZPAY_RETURN_URL')
-
-# Payment Retry Configuration
-PAYMENT_MAX_RETRY_ATTEMPTS = 5
-PAYMENT_RETRY_DELAY_SECONDS = 5
-PAYMENT_RETRY_KEY_EXPIRE_SECONDS = 3600  # expire after 1 hour
 
 # Visibility
 VISIBILITY_PUBLIC = "public"

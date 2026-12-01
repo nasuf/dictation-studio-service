@@ -7,11 +7,10 @@ import requests
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from redis_manager import RedisManager
-from config import JWT_ACCESS_TOKEN_EXPIRES, PAYMENT_MAX_RETRY_ATTEMPTS, PAYMENT_RETRY_DELAY_SECONDS, USER_PREFIX
+from config import JWT_ACCESS_TOKEN_EXPIRES, USER_PREFIX
 from flask_jwt_extended import get_jwt_identity
 from youtube_transcript_api import YouTubeTranscriptApi
 from bs4 import BeautifulSoup
-import time
 
 redis_manager = RedisManager()
 redis_blacklist_client = redis_manager.get_blacklist_client()
@@ -22,24 +21,6 @@ logger = logging.getLogger(__name__)
 
 def add_token_to_blacklist(jti): 
     redis_blacklist_client.set(jti, 'true', ex=JWT_ACCESS_TOKEN_EXPIRES)
-
-def with_retry(max_attempts=PAYMENT_MAX_RETRY_ATTEMPTS, delay_seconds=PAYMENT_RETRY_DELAY_SECONDS):
-    """Retry decorator"""
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            last_exception = None
-            for attempt in range(max_attempts):
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:
-                    last_exception = e
-                    logger.warning(f"Attempt {attempt + 1} failed: {str(e)}")
-                    if attempt < max_attempts - 1:
-                        time.sleep(delay_seconds)
-            raise last_exception
-        return wrapper
-    return decorator
 
 def get_video_id(url):
     """Extract the video ID from a YouTube URL."""
@@ -90,11 +71,6 @@ def download_transcript_from_youtube_transcript_api(video_id):
         logger.error(f"Error downloading transcript for video {video_id}: {e}")
         return None
     
-def convert_time_to_seconds(time_str):
-    """Convert time string to seconds."""
-    h, m, s = time_str.split(':')
-    return round(int(h) * 3600 + int(m) * 60 + float(s), 2)
-
 def get_video_title(video_id):
     """Get the title of a YouTube video."""
     url = f"https://www.youtube.com/watch?v={video_id}"

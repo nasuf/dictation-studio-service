@@ -20,7 +20,6 @@ from utils import admin_required, download_transcript_from_youtube_transcript_ap
 from redis_manager import RedisManager
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import threading
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
