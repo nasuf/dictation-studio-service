@@ -1,7 +1,5 @@
-"""Password hashing, JWT blacklist and admin-role checks."""
-import os
+"""JWT blacklist and admin-role checks."""
 import json
-import hashlib
 import logging
 from functools import wraps
 
@@ -19,22 +17,9 @@ logger = logging.getLogger(__name__)
 def add_token_to_blacklist(jti): 
     redis_blacklist_client.set(jti, 'true', ex=JWT_ACCESS_TOKEN_EXPIRES)
 
-def hash_password(password):
-    """
-    Perform server-side encryption on the password.
-    """
-    salt = os.urandom(32)
-    key = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100000)
-    return salt + key
-
-def verify_password(stored_password, provided_password):
-    """
-    Verify the provided password against the stored password.
-    """
-    salt = stored_password[:32]
-    stored_key = stored_password[32:]
-    new_key = hashlib.pbkdf2_hmac('sha256', provided_password.encode('utf-8'), salt, 100000)
-    return new_key == stored_key
+def is_token_revoked(jwt_header, jwt_payload):
+    """flask-jwt-extended token_in_blocklist_loader: reject tokens revoked at logout."""
+    return bool(redis_blacklist_client.exists(jwt_payload['jti']))
 
 def check_admin_role(user_email, redis_client=None):
     """

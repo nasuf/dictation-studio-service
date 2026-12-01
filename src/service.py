@@ -1,12 +1,12 @@
 import sys
 import os
 import logging
-import threading
 from flask import Flask
 from flask_restx import Api
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager
 from config import JWT_SECRET_KEY, JWT_ACCESS_TOKEN_EXPIRES
+from auth_helpers import is_token_revoked
 
 from auth import auth_ns
 from error_handlers import register_error_handlers
@@ -34,6 +34,7 @@ app.config['JWT_SECRET_KEY'] = JWT_SECRET_KEY
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = JWT_ACCESS_TOKEN_EXPIRES
 app.config['JWT_TOKEN_LOCATION'] = ['headers']  # Only allow JWT tokens in headers
 jwt = JWTManager(app)
+jwt.token_in_blocklist_loader(is_token_revoked)
 
 api = Api(
     app, 
@@ -50,22 +51,5 @@ api.add_namespace(payment_ns, path='/dictation-studio/payment')
 api.add_namespace(payment_zpay_ns, path='/dictation-studio/payment/zpay')
 
 
-def schedule_check_expired_plans():
-    from payment import check_expired_plans
-    try:
-        check_expired_plans()
-    except Exception as e:
-        print(f"Error in scheduled check_expired_plans: {e}")
-    # check every 300 seconds
-    threading.Timer(300, schedule_check_expired_plans).start()
-
-def start_initial_check_expired_plans():
-    """Start the first check after 10 seconds delay"""
-    logger.info("Starting initial check_expired_plans")
-    threading.Timer(10, schedule_check_expired_plans).start()
-
 if __name__ == '__main__':
-    # Only start the timer in the main process, not in the reloader process
-    if os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
-        start_initial_check_expired_plans()
     app.run(debug=True, host='0.0.0.0', port=4001, threaded=True)

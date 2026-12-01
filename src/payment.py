@@ -582,8 +582,8 @@ class AssignVerificationCode(Resource):
 def check_expired_plans():
     """Check and update expired user plans"""
     try:
-        current_time = datetime.now()
-        current_timestamp_ms = int(current_time.timestamp() * 1000)
+        current_timestamp_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        expired_count = 0
         
         # fetch all users
         for key in redis_user_client.scan_iter(match=f"{USER_PREFIX}*"):
@@ -616,7 +616,7 @@ def check_expired_plans():
                 # check if it is expired
                 if current_timestamp_ms > expire_timestamp_ms:
                     # if it is a recurring payment and not cancelled, do not change the status
-                    if plan_data.get('isRecurring') == 'true' and 'cancelAt' not in plan_data:
+                    if str(plan_data.get('isRecurring')).lower() == 'true' and 'cancelAt' not in plan_data:
                         continue
                     
                     # update to free plan
@@ -640,7 +640,8 @@ def check_expired_plans():
                     # log the event
                     user_email = key.replace(USER_PREFIX, '')
                     logger.info(f"Plan expired for user {user_email}, reset to Free plan")
-        return {"message": "Expired plans check completed"}
+                    expired_count += 1
+        return {"message": "Expired plans check completed", "expired": expired_count}
     except Exception as e:
         logger.error(f"Error checking expired plans: {str(e)}")
         return {"error": f"An error occurred while checking expired plans: {str(e)}"}
@@ -654,6 +655,7 @@ custom_verification_code_model = payment_ns.model('CustomVerificationCode', {
 @payment_ns.route('/generate-custom-code')
 class GenerateCustomVerificationCode(Resource):
     @jwt_required()
+    @admin_required()
     @payment_ns.expect(custom_verification_code_model)
     @payment_ns.doc(
         responses={

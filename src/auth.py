@@ -3,7 +3,7 @@ from flask_restx import Namespace, Resource, fields
 from flask_jwt_extended import create_access_token, create_refresh_token, get_jwt_identity, get_jwt, jwt_required, unset_jwt_cookies
 import logging
 from config import SUPABASE_AUTH_REQUIRED, JWT_ACCESS_TOKEN_EXPIRES, JWT_REFRESH_TOKEN_EXPIRES, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT, USER_PLAN_DEFAULT, USER_PREFIX, USER_ROLE_DEFAULT
-from auth_helpers import add_token_to_blacklist, hash_password, admin_required
+from auth_helpers import add_token_to_blacklist, admin_required
 import json
 from datetime import datetime, timedelta, timezone
 from redis_manager import RedisManager
@@ -18,14 +18,6 @@ auth_ns = Namespace('auth', description='Authentication operations')
 # Define models
 google_token_model = auth_ns.model('GoogleToken', {
     'token': fields.String(required=True, description='Google Access token')
-})
-
-# Add new model for registration
-register_model = auth_ns.model('Register', {
-    'username': fields.String(required=True, description='Username'),
-    'email': fields.String(required=True, description='User email'),
-    'password': fields.String(required=True, description='User password (salt:hash)'),
-    'avatar': fields.String(required=True, description='User avatar URL')
 })
 
 # Add new model for login
@@ -169,86 +161,6 @@ class Logout(Resource):
         except Exception as e:
             logger.error(f"Error during logout: {str(e)}")
             return {"error": "An error occurred during logout"}, 500
-
-@auth_ns.route('/register')
-class Register(Resource):
-    @auth_ns.expect(register_model)
-    @auth_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 500: 'Server Error'})
-    def post(self):
-        """Register a new user"""
-        data = request.json
-        username = data.get('username')
-        email = data.get('email')
-        password = data.get('password')
-        avatar = data.get('avatar')
-
-        if not all([username, email, password, avatar]):
-            return {"error": "All fields are required"}, 400
-
-        try:
-            # Check if user already exists
-            if redis_user_client.exists(f"{USER_PREFIX}{email}"):
-                return {"error": "User with this email already exists"}, 400
-
-            # Handle password - check if it's already encrypted from frontend
-            if ':' in password and len(password.split(':')) == 2:
-                # Password is already encrypted from frontend (salt:hash format)
-                salt_hex, hash_hex = password.split(':')
-                try:
-                    # Convert hex strings back to bytes
-                    salt = bytes.fromhex(salt_hex)
-                    hash_bytes = bytes.fromhex(hash_hex)
-                    hashed_password = salt + hash_bytes
-                    logger.info(f"Using frontend-encrypted password for user: {email}")
-                except ValueError:
-                    # If conversion fails, treat as plain text password
-                    hashed_password = hash_password(password)
-                    logger.info(f"Frontend encryption format invalid, using server-side hashing for user: {email}")
-            else:
-                # Plain text password - hash it server-side
-                hashed_password = hash_password(password)
-                logger.info(f"Using server-side password hashing for user: {email}")
-
-            # Store user data in Redis
-            user_data = {
-                "username": username,
-                "email": email,
-                "password": hashed_password,
-                "avatar": avatar,
-                "plan": USER_PLAN_DEFAULT,
-                "role": USER_ROLE_DEFAULT,
-                "dictation_config": USER_DICTATION_CONFIG_DEFAULT,
-                "language": USER_LANGUAGE_DEFAULT,
-                "created_at": int(datetime.now(timezone.utc).timestamp() * 1000)
-            }
-            redis_user_client.hmset(f"{USER_PREFIX}{email}", {k: v.encode('utf-8') if isinstance(v, str) else v for k, v in user_data.items()})
-
-            # Create JWT token
-            access_token = create_access_token(
-                identity=email,
-                expires_delta=JWT_ACCESS_TOKEN_EXPIRES
-            )
-            refresh_token = create_refresh_token(
-                identity=email,
-                expires_delta=JWT_REFRESH_TOKEN_EXPIRES
-            )
-
-            # Prepare user info to return (excluding password)
-            user_info = {k: v for k, v in user_data.items() if k != 'password'}
-
-            logger.info(f"User registered successfully: {email}")
-            response_data = {
-                "message": "User registered successfully",
-                "user": parse_user_data(user_info)
-            }
-            response = make_response(jsonify(response_data), 200)
-            response.headers['x-ds-access-token'] = access_token
-            response.headers['x-ds-refresh-token'] = refresh_token
-            return response
-
-        except Exception as e:
-            logger.error(f"Error during registration: {str(e)}")
-            return {"error": "An error occurred during registration"}, 500
 
 @auth_ns.route('/login')
 class Login(Resource):

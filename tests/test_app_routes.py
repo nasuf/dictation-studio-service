@@ -18,7 +18,7 @@ def test_each_route_module_is_registered():
 def test_swagger_spec_builds():
     resp = service.app.test_client().get('/swagger.json')
     assert resp.status_code == 200
-    assert len(resp.get_json()['paths']) >= 66
+    assert len(resp.get_json()['paths']) >= 65
 
 
 def test_token_signed_with_another_key_is_rejected_with_401():
@@ -43,3 +43,24 @@ def test_expired_token_is_rejected_with_401():
     resp = service.app.test_client().get('/dictation-studio/user/progress/channel',
                                           headers={'Authorization': f'Bearer {token}'})
     assert resp.status_code == 401
+
+
+def test_register_endpoint_is_gone():
+    assert '/dictation-studio/auth/register' not in _rules()
+
+
+def test_logged_out_token_is_rejected(monkeypatch):
+    import fakeredis
+    from flask_jwt_extended import create_access_token, decode_token
+    import auth_helpers
+    monkeypatch.setattr(auth_helpers, 'redis_blacklist_client', fakeredis.FakeRedis(decode_responses=True))
+    with service.app.app_context():
+        token = create_access_token(identity='x@example.test')
+        jti = decode_token(token)['jti']
+    client = service.app.test_client()
+    headers = {'Authorization': f'Bearer {token}'}
+    assert client.post('/dictation-studio/auth/logout', headers=headers).status_code == 200
+    assert auth_helpers.redis_blacklist_client.exists(jti)
+    resp = client.post('/dictation-studio/auth/logout', headers=headers)
+    assert resp.status_code == 401
+    assert resp.get_json()['error'] == 'Invalid or expired token'

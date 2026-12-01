@@ -1,5 +1,5 @@
 import logging
-from flask_jwt_extended.exceptions import NoAuthorizationError, InvalidHeaderError, JWTDecodeError
+from flask_jwt_extended.exceptions import NoAuthorizationError, InvalidHeaderError, JWTDecodeError, RevokedTokenError
 from flask_restx import Api
 from jwt.exceptions import PyJWTError
 
@@ -22,6 +22,11 @@ def register_error_handlers(api_instance: Api):
     def handle_jwt_decode_error(error):
         logger.warning(f"JWT validation failed: Token decode error - {str(error)}")
         return {"error": str(error)}, 401
+
+    @api_instance.errorhandler(RevokedTokenError)
+    def handle_revoked_token_error(error):
+        logger.warning("JWT validation failed: token has been revoked")
+        return {"error": "Invalid or expired token"}, 401
 
     @api_instance.errorhandler(PyJWTError)
     def handle_invalid_token_error(error):
