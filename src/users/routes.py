@@ -50,6 +50,10 @@ missed_words_model = user_ns.model('MissedWords', {
 })
 
 # Add new structured missed words model
+# The only user fields a client may write through POST /user/config.
+# Everything else (role, plan, quota, progress...) is server-managed.
+USER_CONFIG_FIELDS = {'language', 'dictation_config'}
+
 structured_missed_words_model = user_ns.model('StructuredMissedWords', {
     'words': fields.Raw(required=True, description='Object of missed words grouped by language')
 })
@@ -266,6 +270,7 @@ class ChannelDictationProgressById(Resource):
 @user_ns.route('/all')
 class AllUsers(Resource):
     @jwt_required()
+    @admin_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
     def get(self):
         """Get all users' information"""
@@ -403,6 +408,13 @@ class UserConfig(Resource):
         try:
             user_email = get_jwt_identity()
             config_data = request.json
+
+            if not isinstance(config_data, dict):
+                return {"error": "Invalid configuration"}, 400
+            forbidden = sorted(set(config_data) - USER_CONFIG_FIELDS)
+            if forbidden:
+                logger.warning(f"User {user_email} tried to write non-config fields: {forbidden}")
+                return {"error": f"Fields not allowed: {', '.join(forbidden)}"}, 400
 
             user_key = f"{USER_PREFIX}{user_email}"
             user_data = redis_user_client.hgetall(user_key)

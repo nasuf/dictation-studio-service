@@ -1,0 +1,55 @@
+"""POST /user/config may only change client settings, never role or plan; /user/all is admin only."""
+import json
+
+import pytest
+from flask import Flask
+from flask_jwt_extended import JWTManager, create_access_token
+from flask_restx import Api
+
+import users.routes  # noqa: F401  registers the routes on user_ns
+from users.namespace import user_ns
+
+EMAIL = 'user@example.test'
+
+
+@pytest.fixture
+def user_client(redis):
+    flask_app = Flask(__name__)
+    flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
+    JWTManager(flask_app)
+    Api(flask_app).add_namespace(user_ns, path='/user')
+    redis.hset(f'user:{EMAIL}', mapping={'role': 'User', 'plan': json.dumps({'name': 'Free'}),
+                                         'dictation_config': json.dumps({'playback_speed': 1, 'shortcuts': {'a': 1}})})
+    with flask_app.app_context():
+        headers = {'Authorization': 'Bearer ' + create_access_token(identity=EMAIL)}
+    return flask_app.test_client(), headers
+
+
+def test_config_updates_allowed_fields(user_client, redis):
+    client, headers = user_client
+    resp = client.post('/user/config', headers=headers,
+                       json={'language': 'zh', 'dictation_config': {'playback_speed': 1.5}})
+    assert resp.status_code == 200, resp.json
+    assert redis.hget(f'user:{EMAIL}', 'language') == 'zh'
+    assert json.loads(redis.hget(f'user:{EMAIL}', 'dictation_config')) == {'playback_speed': 1.5, 'shortcuts': {'a': 1}}
+
+
+@pytest.mark.parametrize('field, value', [
+    ('role', 'Admin'),
+    ('plan', {'name': 'Premium', 'expireTime': 9999999999999}),
+    ('quota', {}),
+])
+def test_config_rejects_server_managed_fields(user_client, redis, field, value):
+    client, headers = user_client
+    before = redis.hgetall(f'user:{EMAIL}')
+    resp = client.post('/user/config', headers=headers, json={'language': 'zh', field: value})
+    assert resp.status_code == 400
+    assert redis.hgetall(f'user:{EMAIL}') == before
+
+
+def test_all_users_requires_admin(user_client, redis):
+    client, headers = user_client
+    assert client.get('/user/all', headers=headers).status_code == 403
+    redis.hset(f'user:{EMAIL}', 'role', 'Admin')
+    resp = client.get('/user/all', headers=headers)
+    assert resp.status_code == 200 and len(resp.json['users']) == 1
