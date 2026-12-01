@@ -151,7 +151,7 @@ class AdminVideoErrorReports(Resource):
         try:
             
             # Get all user keys and collect their video error reports
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             all_reports = []
             
             for user_key in user_keys:
@@ -200,7 +200,7 @@ class VideoErrorReportUpdate(Resource):
                 return {"error": "Invalid status"}, 400
             
             # Find the report in all users' data
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             report_found = False
             
             for user_key in user_keys:

@@ -150,7 +150,7 @@ class YouTubeChannelOperations(Resource):
             decoded_info.update({k: v for k, v in data.items() if v is not None})
             
             # Save updated channel info
-            redis_resource_client.hmset(channel_key, decoded_info)
+            redis_resource_client.hset(channel_key, mapping=decoded_info)
             logger.info(f"Successfully updated channel: {channel_id}")
             return {"message": f"Channel {channel_id} updated successfully"}, 200
         
@@ -588,7 +588,7 @@ class YouTubeVideoUpdate(Resource):
 
         # Save to Redis, do not touch any other fields (e.g., transcript, original_transcript)
         video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
-        redis_resource_client.hmset(video_key, video_info)
+        redis_resource_client.hset(video_key, mapping=video_info)
         logger.info(f"Successfully updated video {video_id} in channel {channel_id}")
         return {"message": f"Video {video_id} updated successfully"}, 200
 
@@ -610,7 +610,7 @@ def update_video_visibility(channel_id, video_id, visibility):
         video_info['updated_at'] = int(datetime.now(timezone.utc).timestamp() * 1000)
 
         # Save to Redis
-        redis_resource_client.hmset(video_key, video_info)
+        redis_resource_client.hset(video_key, mapping=video_info)
         logger.info(f"Successfully updated visibility for video {video_id} in channel {channel_id} to {visibility}")
         return True, f"Video {video_id} visibility updated successfully", 200
 

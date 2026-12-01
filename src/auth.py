@@ -100,7 +100,7 @@ class UserInfo(Resource):
 
         if user_exists:
             # User exists, update and retrieve additional details
-            redis_user_client.hmset(user_key, {
+            redis_user_client.hset(user_key, mapping={
                 'email': data['email'],
                 'avatar': data['avatar'],
                 'username': data['username'],
@@ -127,7 +127,7 @@ class UserInfo(Resource):
             redis_data = user_info.copy()
             redis_data['plan'] = USER_PLAN_DEFAULT  # Store as JSON string in Redis
             redis_data['dictation_config'] = USER_DICTATION_CONFIG_DEFAULT  # Store as JSON string in Redis
-            redis_user_client.hmset(user_key, redis_data)
+            redis_user_client.hset(user_key, mapping=redis_data)
 
         # Create a new JWT token for the user
         access_token = create_access_token(identity=data['email'], expires_delta=JWT_ACCESS_TOKEN_EXPIRES)
@@ -210,7 +210,7 @@ class Login(Resource):
                 logger.info(f"Updating existing user: {email}")
 
             # Update Redis with user data
-            redis_user_client.hmset(user_key, user_data)
+            redis_user_client.hset(user_key, mapping=user_data)
 
             # Create JWT token
             access_token = create_access_token(
@@ -292,7 +292,7 @@ class Users(Resource):
         """Get all users"""
         try:
             # Get all user keys
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             users = []
             for key in user_keys:
                 user_data = redis_user_client.hgetall(key)

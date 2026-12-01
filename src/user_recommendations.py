@@ -124,7 +124,7 @@ class AdminChannelRecommendations(Resource):
         try:
             
             # Get all user keys
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             all_recommendations = []
             
             for user_key in user_keys:
@@ -181,7 +181,7 @@ class ManageChannelRecommendation(Resource):
             update_data = request.json
             
             # Find the recommendation in all users
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             target_user_key = None
             updated_recommendation = None
             

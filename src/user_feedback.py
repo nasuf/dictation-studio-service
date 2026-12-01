@@ -153,7 +153,7 @@ class AdminFeedback(Resource):
         try:
             
             # Get all user keys
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             feedback_user_list = []
             
             for user_key in user_keys:

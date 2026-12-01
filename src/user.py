@@ -271,7 +271,7 @@ class AllUsers(Resource):
         """Get all users' information"""
         try:
             # Get all user keys
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             users = []
             for key in user_keys:
                 user_data = redis_user_client.hgetall(key)
@@ -900,7 +900,7 @@ class UserUsageStats(Resource):
             start_date = datetime.combine(start_date_for_range, datetime.min.time()).replace(tzinfo=timezone.utc)
             
             # Get all user keys
-            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
+            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
             
             # Initialize daily stats
             daily_stats = {}
