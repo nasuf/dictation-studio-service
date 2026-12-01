@@ -560,74 +560,10 @@ class AssignVerificationCode(Resource):
             if hash_part != expected_hash:
                 return {"error": "Invalid verification code"}, 400
 
-            # 获取用户当前计划
-            user_data = redis_user_client.hgetall(user_key)
-            current_plan = None
-            if 'plan' in user_data:
-                try:
-                    current_plan = json.loads(user_data['plan'])
-                except json.JSONDecodeError:
-                    current_plan = None
-
-            # 使用工具方法获取新计划名称
+            # 续期、保留较高级别计划、记录历史都由 update_user_plan 统一处理
             new_plan_name = get_plan_name_by_duration(days_duration)
-            
-            # 计算新的计划数据
-            now = datetime.now()
-            new_expire_time = now + timedelta(days=days_duration)
+            plan_data = update_user_plan(user_email, new_plan_name, days_duration, False, from_code=code)
 
-            if current_plan and current_plan.get('expireTime'):
-                try:
-                    expire_time_value = current_plan['expireTime']
-                    
-                    # Handle only millisecond timestamp format
-                    if isinstance(expire_time_value, (int, float)):
-                        current_expire_timestamp_ms = int(expire_time_value)
-                        current_expire_time = datetime.fromtimestamp(current_expire_timestamp_ms / 1000)
-                    else:
-                        raise ValueError(f"Invalid expireTime format: expected int/float, got {type(expire_time_value)}")
-                        
-                    # 如果当前计划未过期，从当前过期时间开始累加
-                    if current_expire_time > now:
-                        new_expire_time = current_expire_time + timedelta(days=days_duration)
-                    else:
-                        new_expire_time = now + timedelta(days=days_duration)
-                        
-                    # 确定最终的计划名称（保留较高级别的计划）
-                    current_plan_name = current_plan.get('name', 'Free')
-                    plan_levels = {'Premium': 3, 'Pro': 2, 'Basic': 1, 'Free': 0}
-                    current_level = plan_levels.get(current_plan_name, 0)
-                    new_level = plan_levels.get(new_plan_name, 0)
-                    final_plan_name = current_plan_name if current_level >= new_level else new_plan_name
-                    
-                    # 更新计划数据
-                    plan_data = {
-                        "name": final_plan_name,
-                        "expireTime": int(new_expire_time.timestamp() * 1000),
-                        "isRecurring": False,
-                        "status": "active"
-                    }
-                except (ValueError, TypeError, OSError) as e:
-                    logger.warning(f"Error parsing current expire time for user {user_email}: {str(e)}")
-                    # 如果解析当前过期时间失败，使用新计算的值
-                    plan_data = {
-                        "name": new_plan_name,
-                        "expireTime": int(new_expire_time.timestamp() * 1000),
-                        "isRecurring": False,
-                        "status": "active"
-                    }
-            else:
-                # 如果没有当前计划，创建新的计划数据
-                plan_data = {
-                    "name": new_plan_name,
-                    "expireTime": int(new_expire_time.timestamp() * 1000),
-                    "isRecurring": False,
-                    "status": "active"
-                }
-            
-            # 保存更新后的计划数据
-            redis_user_client.hset(user_key, 'plan', json.dumps(plan_data))
-            
             # 使用后删除验证码
             redis_user_client.delete(code_key)
             

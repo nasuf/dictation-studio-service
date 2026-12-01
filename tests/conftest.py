@@ -16,9 +16,11 @@ redis_manager.RedisManager.get_user_client = classmethod(lambda cls: _fake)
 
 import utils  # noqa: E402
 import payment_zpay  # noqa: E402
+import payment  # noqa: E402
 
 utils.redis_user_client = _fake
 payment_zpay.redis_user_client = _fake
+payment.redis_user_client = _fake
 
 from flask import Flask  # noqa: E402
 from flask_jwt_extended import JWTManager, create_access_token  # noqa: E402
@@ -39,7 +41,9 @@ def app():
     flask_app = Flask(__name__)
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
-    Api(flask_app).add_namespace(payment_zpay.payment_zpay_ns, path='/zpay')
+    api = Api(flask_app)
+    api.add_namespace(payment_zpay.payment_zpay_ns, path='/zpay')
+    api.add_namespace(payment.payment_ns, path='/payment')
     return flask_app
 
 
