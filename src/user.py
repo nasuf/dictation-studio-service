@@ -6,7 +6,8 @@ import logging
 from config import ATTACHMENT_PREFIX, CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from datetime import datetime, timezone, timedelta
 import time
-from utils import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video, require_admin_role, check_admin_role, admin_required
+from auth_helpers import require_admin_role, check_admin_role, admin_required
+from plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
 import base64
 import uuid
 from redis_manager import RedisManager

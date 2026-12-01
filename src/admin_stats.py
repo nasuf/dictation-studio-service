@@ -8,7 +8,7 @@ from flask_jwt_extended import jwt_required
 from config import CHANNEL_PREFIX, VIDEO_PREFIX
 from redis_manager import RedisManager
 from service_ns import ns
-from utils import admin_required
+from auth_helpers import admin_required
 
 logger = logging.getLogger(__name__)
 

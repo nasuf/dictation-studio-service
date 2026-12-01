@@ -14,11 +14,13 @@ import redis_manager
 _fake = fakeredis.FakeRedis(decode_responses=True)
 redis_manager.RedisManager.get_user_client = classmethod(lambda cls: _fake)
 
-import utils  # noqa: E402
+import auth_helpers  # noqa: E402
+import plans  # noqa: E402
 import payment_zpay  # noqa: E402
 import payment  # noqa: E402
 
-utils.redis_user_client = _fake
+plans.redis_user_client = _fake
+auth_helpers.redis_user_client = _fake
 payment_zpay.redis_user_client = _fake
 payment.redis_user_client = _fake
 

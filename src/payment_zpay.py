@@ -18,7 +18,7 @@ from config import (
     ZPAY_NOTIFY_URL,
     ZPAY_RETURN_URL
 )
-from utils import update_user_plan
+from plans import update_user_plan
 from redis_manager import RedisManager
 
 # Configure logging

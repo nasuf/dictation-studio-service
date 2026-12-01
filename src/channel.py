@@ -14,7 +14,8 @@ from flask_jwt_extended import jwt_required
 from config import CHANNEL_PREFIX, LANGUAGE_ALL, USER_PREFIX, VIDEO_PREFIX, VISIBILITY_ALL
 from redis_manager import RedisManager
 from service_ns import ns
-from utils import admin_required, get_video_id, parse_srt_file
+from auth_helpers import admin_required
+from transcript_utils import get_video_id, parse_srt_file
 
 logger = logging.getLogger(__name__)
 
