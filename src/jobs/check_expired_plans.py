@@ -1,9 +1,9 @@
 """Reset expired membership plans to Free. Run from host cron:
-docker exec dictation-studio-service python check_expired_plans.py
+docker exec dictation-studio-service python -m jobs.check_expired_plans
 """
 import logging
 
-from payment import check_expired_plans
+from payments.routes import check_expired_plans
 
 logging.basicConfig(level=logging.INFO)
 

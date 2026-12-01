@@ -6,21 +6,21 @@ from flask_restx import Api
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager
 from config import JWT_SECRET_KEY, JWT_ACCESS_TOKEN_EXPIRES
-from auth_helpers import is_token_revoked
+from core.auth_helpers import is_token_revoked
+from core.error_handlers import register_error_handlers
 
-from auth import auth_ns
-from error_handlers import register_error_handlers
-from user import user_ns
-from payment import payment_ns
-from payment_zpay import payment_zpay_ns
-from service_ns import ns
-# Imported for their side effect of registering routes on ns
-import admin_stats  # noqa: F401
-import channel  # noqa: F401
-import transcript  # noqa: F401
-import user_error_reports  # noqa: F401
-import user_feedback  # noqa: F401
-import user_recommendations  # noqa: F401
+from auth.routes import auth_ns
+from users.routes import user_ns
+from payments.routes import payment_ns
+from payments.zpay import payment_zpay_ns
+from content.namespace import ns
+# Imported for their side effect of registering routes on ns / user_ns
+import admin.stats  # noqa: F401
+import content.channel  # noqa: F401
+import content.transcript  # noqa: F401
+import users.error_reports  # noqa: F401
+import users.feedback  # noqa: F401
+import users.recommendations  # noqa: F401
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

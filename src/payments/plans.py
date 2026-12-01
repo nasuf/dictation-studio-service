@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from config import USER_PREFIX
-from redis_manager import RedisManager
+from core.redis_manager import RedisManager
 
 redis_manager = RedisManager()
 redis_user_client = redis_manager.get_user_client()

@@ -2,7 +2,7 @@ import json
 import time
 
 from conftest import TEST_EMAIL
-from plans import update_user_plan
+from payments.plans import update_user_plan
 
 DAY_MS = 86400 * 1000
 

@@ -10,7 +10,7 @@ os.environ.setdefault('ZPAY_RETURN_URL', 'https://example.test/')
 
 import fakeredis
 import pytest
-import redis_manager
+from core import redis_manager
 
 # Every module gets its Redis clients from RedisManager at import time, so swapping the
 # factory here (before anything else is imported) puts the whole app on one in-memory server.
@@ -19,8 +19,8 @@ redis_manager.RedisManager._get_client = classmethod(
     lambda cls, db, max_connections: cls._clients.setdefault(
         db, fakeredis.FakeRedis(server=_server, db=db, decode_responses=True)))
 
-import payment_zpay  # noqa: E402
-import payment  # noqa: E402
+from payments import zpay as payment_zpay  # noqa: E402
+from payments import routes as payment  # noqa: E402
 
 from flask import Flask  # noqa: E402
 from flask_jwt_extended import JWTManager, create_access_token  # noqa: E402

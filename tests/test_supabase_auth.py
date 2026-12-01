@@ -1,6 +1,6 @@
 import requests
 
-import supabase_auth
+from auth import supabase as supabase_auth
 
 
 class _Resp:

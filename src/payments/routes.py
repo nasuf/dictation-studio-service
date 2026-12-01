@@ -14,11 +14,11 @@ from config import (
     VERIFICATION_CODE_EXPIRE_SECONDS,
     VERIFICATION_CODE_PREFIX
 )
-from auth_helpers import admin_required
-from plans import get_plan_name_by_duration, update_user_plan
+from core.auth_helpers import admin_required
+from payments.plans import get_plan_name_by_duration, update_user_plan
 import secrets
 import hashlib
-from redis_manager import RedisManager
+from core.redis_manager import RedisManager
 
 # Configure logging
 logger = logging.getLogger(__name__)

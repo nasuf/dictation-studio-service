@@ -2,7 +2,7 @@ import json
 import time
 from unittest import mock
 
-import payment_zpay as pz
+from payments import zpay as pz
 from conftest import TEST_EMAIL
 
 DAY_MS = 86400 * 1000

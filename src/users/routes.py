@@ -6,10 +6,10 @@ import logging
 from config import CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from datetime import datetime, timezone, timedelta
 import time
-from auth_helpers import require_admin_role, admin_required
-from plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
-from redis_manager import RedisManager
-from user_namespace import user_ns
+from core.auth_helpers import require_admin_role, admin_required
+from payments.plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
+from core.redis_manager import RedisManager
+from users.namespace import user_ns
 
 redis_manager = RedisManager()
 redis_resource_client = redis_manager.get_resource_client()

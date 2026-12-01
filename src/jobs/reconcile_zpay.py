@@ -1,9 +1,9 @@
 """Grant paid ZPAY orders whose callback was lost. Run from host cron:
-docker exec dictation-studio-service python reconcile_zpay.py
+docker exec dictation-studio-service python -m jobs.reconcile_zpay
 """
 import logging
 
-from payment_zpay import reconcile_pending_zpay_orders
+from payments.zpay import reconcile_pending_zpay_orders
 
 logging.basicConfig(level=logging.INFO)
 

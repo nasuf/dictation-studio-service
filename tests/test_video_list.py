@@ -7,8 +7,8 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, create_access_token
 from flask_restx import Api
 
-import channel
-from service_ns import ns
+from content import channel
+from content.namespace import ns
 
 ADMIN_EMAIL = 'admin@example.test'
 CHANNEL_ID = 'test_channel'

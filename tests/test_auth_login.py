@@ -4,7 +4,7 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, decode_token
 from flask_restx import Api
 
-import auth
+from auth import routes as auth
 
 VERIFIED_EMAIL = 'real@example.test'
 VALID_SUPABASE_TOKEN = 'valid-supabase-token'

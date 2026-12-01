@@ -1,4 +1,4 @@
-import batch
+from core import batch
 
 
 def test_collects_results_counts_and_sorts_by_video_id():

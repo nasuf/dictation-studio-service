@@ -6,7 +6,7 @@ from functools import wraps
 from flask_jwt_extended import get_jwt_identity
 
 from config import JWT_ACCESS_TOKEN_EXPIRES, USER_PREFIX
-from redis_manager import RedisManager
+from core.redis_manager import RedisManager
 
 redis_manager = RedisManager()
 redis_blacklist_client = redis_manager.get_blacklist_client()

@@ -1,5 +1,5 @@
 """Smoke test: the full app imports and every route module is mounted."""
-import service
+import app as service
 
 
 def _rules():
@@ -24,7 +24,7 @@ def test_swagger_spec_builds():
 def test_token_signed_with_another_key_is_rejected_with_401():
     import time
     import jwt as pyjwt
-    import service
+    import app as service
     now = int(time.time())
     token = pyjwt.encode({'sub': 'x@example.test', 'type': 'access', 'fresh': False, 'jti': 'j',
                           'iat': now, 'nbf': now, 'exp': now + 600}, 'your-secret-key', algorithm='HS256')
@@ -37,7 +37,7 @@ def test_token_signed_with_another_key_is_rejected_with_401():
 def test_expired_token_is_rejected_with_401():
     from datetime import timedelta
     from flask_jwt_extended import create_access_token
-    import service
+    import app as service
     with service.app.app_context():
         token = create_access_token(identity='x@example.test', expires_delta=timedelta(seconds=-1))
     resp = service.app.test_client().get('/dictation-studio/user/progress/channel',
@@ -51,7 +51,7 @@ def test_register_endpoint_is_gone():
 
 def test_logged_out_token_is_rejected(redis):
     from flask_jwt_extended import create_access_token, decode_token
-    import auth_helpers
+    from core import auth_helpers
     with service.app.app_context():
         token = create_access_token(identity='x@example.test')
         jti = decode_token(token)['jti']
@@ -65,7 +65,7 @@ def test_logged_out_token_is_rejected(redis):
 
 
 def test_unhandled_errors_do_not_leak_exception_text(monkeypatch):
-    import channel
+    from content import channel
 
     class Boom:
         def scan_iter(self, *a, **kw):

@@ -3,11 +3,11 @@ from flask_restx import Namespace, Resource, fields
 from flask_jwt_extended import create_access_token, create_refresh_token, get_jwt_identity, get_jwt, jwt_required, unset_jwt_cookies
 import logging
 from config import SUPABASE_AUTH_REQUIRED, JWT_ACCESS_TOKEN_EXPIRES, JWT_REFRESH_TOKEN_EXPIRES, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT, USER_PLAN_DEFAULT, USER_PREFIX, USER_ROLE_DEFAULT
-from auth_helpers import add_token_to_blacklist, admin_required
+from core.auth_helpers import add_token_to_blacklist, admin_required
 import json
 from datetime import datetime, timedelta, timezone
-from redis_manager import RedisManager
-from supabase_auth import get_supabase_user_email
+from core.redis_manager import RedisManager
+from auth.supabase import get_supabase_user_email
 
 # Configure logging
 logger = logging.getLogger(__name__)

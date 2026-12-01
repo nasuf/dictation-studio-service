@@ -6,9 +6,9 @@ import logging
 from config import CHANNEL_PREFIX, USER_PREFIX
 from datetime import datetime, timezone
 import time
-from auth_helpers import admin_required
-from redis_manager import RedisManager
-from user_namespace import user_ns
+from core.auth_helpers import admin_required
+from core.redis_manager import RedisManager
+from users.namespace import user_ns
 
 redis_manager = RedisManager()
 redis_resource_client = redis_manager.get_resource_client()

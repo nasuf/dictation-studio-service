@@ -18,8 +18,8 @@ from config import (
     ZPAY_NOTIFY_URL,
     ZPAY_RETURN_URL
 )
-from plans import update_user_plan
-from redis_manager import RedisManager
+from payments.plans import update_user_plan
+from core.redis_manager import RedisManager
 
 # Configure logging
 logger = logging.getLogger(__name__)

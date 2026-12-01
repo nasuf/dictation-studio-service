@@ -11,4 +11,4 @@ RUN mkdir -p /app/uploads && chmod 777 /app/uploads
 
 EXPOSE 4001
 
-CMD ["gunicorn", "--workers", "3", "--bind", "0.0.0.0:4001", "service:app"]
+CMD ["gunicorn", "--workers", "3", "--bind", "0.0.0.0:4001", "app:app"]

@@ -14,11 +14,11 @@ from flask_restx import Resource, fields
 from flask_jwt_extended import jwt_required
 
 from config import CHANNEL_PREFIX, LANGUAGE_ALL, USER_PREFIX, VIDEO_PREFIX, VISIBILITY_ALL
-from redis_manager import RedisManager
-from service_ns import ns
-from batch import run_video_batch
-from auth_helpers import admin_required
-from transcript_utils import get_video_id, parse_srt_file
+from core.redis_manager import RedisManager
+from content.namespace import ns
+from core.batch import run_video_batch
+from core.auth_helpers import admin_required
+from content.transcript_utils import get_video_id, parse_srt_file
 
 logger = logging.getLogger(__name__)
 

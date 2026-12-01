@@ -1,7 +1,7 @@
 import json
 import time
 
-import payment
+from payments import routes as payment
 
 DAY_MS = 86400 * 1000
 
