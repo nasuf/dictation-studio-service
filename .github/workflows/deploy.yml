@@ -31,6 +31,8 @@ jobs:
           port: ${{ secrets.PORT }}
           source: "./*"
           target: "/app/dictation-studio-service"
+          # Clear the target first so files deleted from the repo don't linger in the image
+          rm: true
 
       - name: Build and run Docker container on VPS
         uses: appleboy/ssh-action@master
