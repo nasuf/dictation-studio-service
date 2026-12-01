@@ -2,7 +2,6 @@
 import json
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from flask import request, jsonify
@@ -12,6 +11,7 @@ from flask_jwt_extended import jwt_required
 from config import TRANSCRIPT_FILTERS_PREFIX, VIDEO_PREFIX
 from redis_manager import RedisManager
 from service_ns import ns
+from batch import run_video_batch
 from auth_helpers import admin_required
 from transcript_utils import download_transcript_from_youtube_transcript_api, get_video_id, parse_srt_file
 
@@ -277,46 +277,9 @@ class BatchTranscriptUpdate(Resource):
                 logger.warning("No video data provided")
                 return {"error": "Videos data is required"}, 400
 
-            results = []
-            success_count = 0
-            error_count = 0
-            
-            # Use ThreadPoolExecutor for concurrent processing
-            max_workers = min(10, len(videos))  # Limit to 10 concurrent threads
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit all tasks
-                future_to_video = {
-                    executor.submit(process_single_video_transcript, channel_id, video_data): video_data
-                    for video_data in videos
-                }
-                
-                # Collect results as they complete
-                for future in as_completed(future_to_video):
-                    try:
-                        result = future.result()
-                        results.append(result)
-                        
-                        if result["success"]:
-                            success_count += 1
-                        else:
-                            error_count += 1
-                            
-                    except Exception as e:
-                        video_data = future_to_video[future]
-                        video_id = video_data.get('video_id', 'unknown')
-                        error_result = {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": "Thread execution error",
-                            "status_code": 500
-                        }
-                        results.append(error_result)
-                        error_count += 1
-                        logger.error(f"Thread execution error for video {video_id}: {str(e)}")
-
-            # Sort results by video_id for consistent ordering
-            results.sort(key=lambda x: x.get('video_id', ''))
+            results, success_count, error_count = run_video_batch(
+                videos, lambda video_data: process_single_video_transcript(channel_id, video_data),
+                max_workers=10, video_id_of=lambda video_data: video_data.get('video_id', 'unknown'))
 
             logger.info(f"Batch transcript update completed for channel {channel_id}: {success_count} success, {error_count} errors")
             
@@ -371,46 +334,9 @@ class BatchRestoreTranscripts(Resource):
                 logger.warning("No video data provided")
                 return {"error": "Videos data is required"}, 400
 
-            results = []
-            success_count = 0
-            error_count = 0
-            
-            # Use ThreadPoolExecutor for concurrent processing
-            max_workers = min(10, len(videos))  # Limit to 10 concurrent threads
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit all tasks
-                future_to_video = {
-                    executor.submit(process_single_video_restore, channel_id, video_data): video_data
-                    for video_data in videos
-                }
-                
-                # Collect results as they complete
-                for future in as_completed(future_to_video):
-                    try:
-                        result = future.result()
-                        results.append(result)
-                        
-                        if result["success"]:
-                            success_count += 1
-                        else:
-                            error_count += 1
-                            
-                    except Exception as e:
-                        video_data = future_to_video[future]
-                        video_id = video_data.get('video_id', 'unknown')
-                        error_result = {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": "Thread execution error",
-                            "status_code": 500
-                        }
-                        results.append(error_result)
-                        error_count += 1
-                        logger.error(f"Thread execution error for video {video_id}: {str(e)}")
-
-            # Sort results by video_id for consistent ordering
-            results.sort(key=lambda x: x.get('video_id', ''))
+            results, success_count, error_count = run_video_batch(
+                videos, lambda video_data: process_single_video_restore(channel_id, video_data),
+                max_workers=10, video_id_of=lambda video_data: video_data.get('video_id', 'unknown'))
 
             logger.info(f"Batch transcript restore completed for channel {channel_id}: {success_count} success, {error_count} errors")
             
@@ -812,45 +738,9 @@ class BatchApplyFilters(Resource):
                 logger.warning("No filters provided")
                 return {"error": "Filters list is required"}, 400
 
-            results = []
-            success_count = 0
-            error_count = 0
-            
-            # Use ThreadPoolExecutor for concurrent processing
-            max_workers = min(5, len(video_ids))  # Limit to 5 concurrent threads as requested
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit all tasks
-                future_to_video = {
-                    executor.submit(process_single_video_filter_application, channel_id, video_id, filters): video_id
-                    for video_id in video_ids
-                }
-                
-                # Collect results as they complete
-                for future in as_completed(future_to_video):
-                    try:
-                        result = future.result()
-                        results.append(result)
-                        
-                        if result["success"]:
-                            success_count += 1
-                        else:
-                            error_count += 1
-                            
-                    except Exception as e:
-                        video_id = future_to_video[future]
-                        error_result = {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": "Thread execution error",
-                            "status_code": 500
-                        }
-                        results.append(error_result)
-                        error_count += 1
-                        logger.error(f"Thread execution error for video {video_id}: {str(e)}")
-
-            # Sort results by video_id for consistent ordering
-            results.sort(key=lambda x: x.get('video_id', ''))
+            results, success_count, error_count = run_video_batch(
+                video_ids, lambda video_id: process_single_video_filter_application(channel_id, video_id, filters),
+                max_workers=5)
 
             logger.info(f"Batch filter application completed for channel {channel_id}: {success_count} success, {error_count} errors")
             

@@ -151,3 +151,14 @@ def test_concurrent_upload_does_not_lose_channel_list_entries(service_client, re
     resp = _upload(client, headers, [_video(i) for i in range(n)], [f'{_vid(i)}.srt' for i in range(n)])
     assert resp.json['success_count'] == n
     assert sorted(_channel_videos(resource_redis)) == sorted(_vid(i) for i in range(n))
+
+
+def test_batch_visibility_update_changes_every_video(service_client, resource_redis):
+    client, headers = service_client
+    _upload(client, headers, [_video(0), _video(1), _video(2)], [f'{_vid(i)}.srt' for i in range(3)])
+    resp = client.put(f'/service/{CHANNEL_ID}/batch-visibility-update', headers=headers, json={'visibility': 'public'})
+    assert resp.status_code == 200, resp.json
+    body = resp.json
+    assert (body['success_count'], body['error_count'], body['total_videos']) == (3, 0, 3)
+    assert [r['video_id'] for r in body['results']] == [_vid(0), _vid(1), _vid(2)]
+    assert all(resource_redis.hget(f'video:{CHANNEL_ID}:{_vid(i)}', 'visibility') == 'public' for i in range(3))
