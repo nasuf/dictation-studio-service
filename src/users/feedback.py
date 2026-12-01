@@ -5,7 +5,7 @@ import json
 import logging
 from config import ATTACHMENT_PREFIX, USER_PREFIX
 import time
-from core.auth_helpers import admin_required
+from core.auth_helpers import admin_required, require_admin_role
 import base64
 import uuid
 from core.redis_manager import RedisManager
@@ -106,9 +106,13 @@ class UserFeedback(Resource):
     def get(self):
         """Get user's feedback messages"""
         try:
-            user_email = request.args.get('userEmail')
-            if not user_email:
-                user_email = get_jwt_identity()
+            current_user_email = get_jwt_identity()
+            user_email = request.args.get('userEmail') or current_user_email
+            # Only admins may read another user's messages
+            if user_email != current_user_email:
+                admin_check_result = require_admin_role(current_user_email)
+                if admin_check_result:
+                    return admin_check_result
             user_key = f"{USER_PREFIX}{user_email}"
             user_data = redis_user_client.hgetall(user_key)
 

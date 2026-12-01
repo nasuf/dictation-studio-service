@@ -6,7 +6,8 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, create_access_token
 from flask_restx import Api
 
-import users.routes  # noqa: F401  registers the routes on user_ns
+import users.feedback  # noqa: F401  registers the routes on user_ns
+import users.routes  # noqa: F401
 from users.namespace import user_ns
 
 EMAIL = 'user@example.test'
@@ -53,3 +54,16 @@ def test_all_users_requires_admin(user_client, redis):
     redis.hset(f'user:{EMAIL}', 'role', 'Admin')
     resp = client.get('/user/all', headers=headers)
     assert resp.status_code == 200 and len(resp.json['users']) == 1
+
+
+def test_feedback_of_another_user_requires_admin(user_client, redis):
+    client, headers = user_client
+    other = 'other@example.test'
+    redis.hset(f'user:{other}', mapping={'role': 'User', 'feedback_messages': json.dumps([{'id': 'FB_1', 'message': 'secret'}])})
+    redis.hset(f'user:{EMAIL}', 'feedback_messages', json.dumps([{'id': 'FB_2', 'message': 'mine'}]))
+    assert client.get('/user/feedback', headers=headers).json[0]['message'] == 'mine'
+    assert client.get('/user/feedback', headers=headers, query_string={'userEmail': EMAIL}).status_code == 200
+    assert client.get('/user/feedback', headers=headers, query_string={'userEmail': other}).status_code == 403
+    redis.hset(f'user:{EMAIL}', 'role', 'Admin')
+    resp = client.get('/user/feedback', headers=headers, query_string={'userEmail': other})
+    assert resp.status_code == 200 and resp.json[0]['message'] == 'secret'
