@@ -86,7 +86,7 @@ class YouTubeChannel(Resource):
             return {"message": f"{len(channels)} channel(s) information saved or updated successfully"}, 200
         except Exception as e:
             logger.error(f"Error saving channel information: {str(e)}")
-            return {"error": f"Error saving channel information: {str(e)}"}, 500
+            return {"error": "Error saving channel information"}, 500
 
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 500: 'Server Error'})
     def get(self):
@@ -114,7 +114,7 @@ class YouTubeChannel(Resource):
             return all_channels, 200
         except Exception as e:
             logger.error(f"Error retrieving channel information: {str(e)}")
-            return {"error": f"Error retrieving channel information: {str(e)}"}, 500
+            return {"error": "Error retrieving channel information"}, 500
 
 @ns.route('/channel/<string:channel_id>')
 class YouTubeChannelOperations(Resource):
@@ -155,7 +155,7 @@ class YouTubeChannelOperations(Resource):
         
         except Exception as e:
             logger.error(f"Error updating channel {channel_id}: {str(e)}")
-            return {"error": f"Error updating channel: {str(e)}"}, 500
+            return {"error": "Error updating channel"}, 500
 
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 404: 'Not Found', 500: 'Server Error'})
     def get(self, channel_id):
@@ -175,7 +175,7 @@ class YouTubeChannelOperations(Resource):
         
         except Exception as e:
             logger.error(f"Error retrieving channel information: {str(e)}")
-            return {"error": f"Error retrieving channel information: {str(e)}"}, 500
+            return {"error": "Error retrieving channel information"}, 500
 
 SRT_VIDEO_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
 VIDEO_UPLOAD_MAX_WORKERS = 5
@@ -251,7 +251,7 @@ def _parse_uploaded_srt(video_id, file, uploads_dir):
             transcript = parse_srt_file(file_path)
     except Exception as e:
         logger.error(f"Error processing uploaded SRT file for video {video_id}: {str(e)}")
-        return None, _upload_failure(video_id, f"Error processing SRT file for video {video_id}: {str(e)}")
+        return None, _upload_failure(video_id, f"Error processing SRT file for video {video_id}")
     if not transcript:
         logger.error(f"Failed to parse uploaded SRT file for video {video_id}")
         return None, _upload_failure(video_id, f"Failed to parse SRT file for video {video_id}")
@@ -339,7 +339,7 @@ def save_uploaded_video(video_data, file_mapping, uploads_dir):
         }
     except Exception as e:
         logger.error(f"Error processing video {video_link}: {str(e)}")
-        return _upload_failure(video_id, f"Error processing video: {str(e)}")
+        return _upload_failure(video_id, "Error processing video")
 
 
 def process_video_uploads(data, file_mapping, uploads_dir):
@@ -369,7 +369,7 @@ def process_video_uploads(data, file_mapping, uploads_dir):
                     result = future.result()
                 except Exception as e:
                     video_link, video_id = _video_id_for_log(future_to_video[future])
-                    results.append(_upload_failure(video_id, f"Thread execution error: {str(e)}"))
+                    results.append(_upload_failure(video_id, "Thread execution error"))
                     error_count += 1
                     logger.error(f"[{completed_count}/{total}] Thread execution error for video {video_link}: {str(e)}")
                     continue
@@ -438,7 +438,7 @@ class YouTubeVideoList(Resource):
             return response, 200
         except Exception as e:
             logger.error(f"Error saving video list: {str(e)}")
-            return {"error": f"Error saving video list with transcripts: {str(e)}"}, 500
+            return {"error": "Error saving video list with transcripts"}, 500
 
     @jwt_required()
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 500: 'Server Error'})
@@ -478,7 +478,7 @@ class YouTubeVideoList(Resource):
             return result, 200
         except Exception as e:
             logger.error(f"Error retrieving video lists: {str(e)}")
-            return {"error": f"Error retrieving video lists with transcripts: {str(e)}"}, 500
+            return {"error": "Error retrieving video lists with transcripts"}, 500
 
 
 @ns.route('/video-list/<string:channel_id>')
@@ -551,7 +551,7 @@ class YouTubeVideoDelete(Resource):
 
         except Exception as e:
             logger.error(f"Error deleting video {video_id} from channel {channel_id}: {str(e)}")
-            return {"error": f"Error deleting video: {str(e)}"}, 500
+            return {"error": "Error deleting video"}, 500
 
 @ns.route('/video-list/<string:channel_id>/<string:video_id>')
 class YouTubeVideoUpdate(Resource):
@@ -615,7 +615,7 @@ def update_video_visibility(channel_id, video_id, visibility):
 
     except Exception as e:
         logger.error(f"Error updating visibility for video {video_id}: {str(e)}")
-        return False, f"Error updating visibility for video {video_id}: {str(e)}", 500
+        return False, f"Error updating visibility for video {video_id}", 500
 
 def process_single_video_visibility_update(channel_id, video_id, visibility):
     """Process a single video visibility update in a thread"""
@@ -694,7 +694,7 @@ class BatchVideoVisibilityUpdate(Resource):
                         error_result = {
                             "video_id": video_id,
                             "success": False,
-                            "message": f"Thread execution error: {str(e)}",
+                            "message": "Thread execution error",
                             "status_code": 500
                         }
                         results.append(error_result)
@@ -718,7 +718,7 @@ class BatchVideoVisibilityUpdate(Resource):
 
         except Exception as e:
             logger.error(f"Error in batch visibility update: {str(e)}")
-            return {"error": f"Error in batch visibility update: {str(e)}"}, 500
+            return {"error": "Error in batch visibility update"}, 500
 
 @ns.route('/random-video')
 class RandomVideo(Resource):
@@ -794,4 +794,4 @@ class RandomVideo(Resource):
             
         except Exception as e:
             logger.error(f"Error selecting random video: {str(e)}")
-            return {"error": f"Error selecting random video: {str(e)}"}, 500
+            return {"error": "Error selecting random video"}, 500

@@ -134,7 +134,7 @@ class CreateCheckoutSession(Resource):
 
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error: {str(e)}")
-            return {"error": str(e)}, 400
+            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
         except Exception as e:
             logger.error(f"Error creating payment session: {str(e)}")
             return {"error": "An error occurred while creating payment session"}, 500
@@ -240,7 +240,7 @@ class VerifyPayment(Resource):
             }, 200
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error: {str(e)}")
-            return {"error": str(e)}, 400
+            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
         except Exception as e:
             logger.error(f"Error verifying payment session: {str(e)}")
             return {"error": "An error occurred while verifying payment session"}, 500
@@ -313,7 +313,7 @@ class CancelSubscription(Resource):
 
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error while cancelling subscription: {str(e)}")
-            return {"error": str(e)}, 400
+            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
         except Exception as e:
             logger.error(f"Error cancelling subscription: {str(e)}")
             return {"error": "An error occurred while cancelling subscription"}, 500
@@ -375,7 +375,7 @@ class GenerateVerificationCode(Resource):
 
         except Exception as e:
             logger.error(f"Error generating verification code: {str(e)}")
-            return {"error": f"An error occurred while generating verification code: {str(e)}"}, 500
+            return {"error": "An error occurred while generating verification code"}, 500
 
 @payment_ns.route('/verify-code')
 class VerifyCode(Resource):
@@ -440,7 +440,7 @@ class VerifyCode(Resource):
 
         except Exception as e:
             logger.error(f"Error verifying code: {str(e)}")
-            return {"error": f"An error occurred while verifying code: {str(e)}"}, 500
+            return {"error": "An error occurred while verifying code"}, 500
 
 @payment_ns.route('/verification-codes')
 class VerificationCodes(Resource):
@@ -497,7 +497,7 @@ class VerificationCodes(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving verification codes: {str(e)}")
-            return {"error": f"An error occurred while retrieving verification codes: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving verification codes"}, 500
 
 @payment_ns.route('/assign-code')
 class AssignVerificationCode(Resource):
@@ -577,7 +577,7 @@ class AssignVerificationCode(Resource):
 
         except Exception as e:
             logger.error(f"Error assigning verification code: {str(e)}")
-            return {"error": f"An error occurred while assigning verification code: {str(e)}"}, 500
+            return {"error": "An error occurred while assigning verification code"}, 500
 
 def check_expired_plans():
     """Check and update expired user plans"""
@@ -709,4 +709,4 @@ class GenerateCustomVerificationCode(Resource):
 
         except Exception as e:
             logger.error(f"Error generating custom verification code: {str(e)}")
-            return {"error": f"An error occurred while generating custom verification code: {str(e)}"}, 500
+            return {"error": "An error occurred while generating custom verification code"}, 500

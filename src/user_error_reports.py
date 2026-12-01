@@ -97,7 +97,7 @@ class VideoErrorReport(Resource):
             
         except Exception as e:
             logger.error(f"Error submitting video error report: {str(e)}")
-            return {"error": f"An error occurred while submitting video error report: {str(e)}"}, 500
+            return {"error": "An error occurred while submitting video error report"}, 500
 
     @jwt_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
@@ -139,7 +139,7 @@ class VideoErrorReport(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving video error reports: {str(e)}")
-            return {"error": f"An error occurred while retrieving video error reports: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving video error reports"}, 500
 
 @user_ns.route('/video-error-reports/admin')
 class AdminVideoErrorReports(Resource):
@@ -176,7 +176,7 @@ class AdminVideoErrorReports(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving all video error reports: {str(e)}")
-            return {"error": f"An error occurred while retrieving all video error reports: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving all video error reports"}, 500
 
 
 @user_ns.route('/video-error-reports/<string:report_id>')
@@ -246,4 +246,4 @@ class VideoErrorReportUpdate(Resource):
             
         except Exception as e:
             logger.error(f"Error updating video error report: {str(e)}")
-            return {"error": f"An error occurred while updating video error report: {str(e)}"}, 500
+            return {"error": "An error occurred while updating video error report"}, 500

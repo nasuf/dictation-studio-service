@@ -131,7 +131,7 @@ class DictationProgress(Resource):
 
         except Exception as e:
             logger.error(f"Error updating progress and duration: {str(e)}")
-            return {"error": f"An error occurred while updating progress and duration: {str(e)}"}, 500
+            return {"error": "An error occurred while updating progress and duration"}, 500
 
     @jwt_required()
     @user_ns.doc(params={'channelId': 'Channel ID', 'videoId': 'Video ID'}, 
@@ -391,7 +391,7 @@ class UserDuration(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving total and daily durations: {str(e)}")
-            return {"error": f"An error occurred while retrieving durations: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving durations"}, 500
 
 @user_ns.route('/config')
 class UserConfig(Resource):
@@ -450,10 +450,10 @@ class UserConfig(Resource):
 
         except json.JSONDecodeError as e:
             logger.error(f"JSON Decode Error: {str(e)}")
-            return {"error": f"Invalid JSON format in configuration: {str(e)}"}, 400
+            return {"error": "Invalid JSON format in configuration"}, 400
         except Exception as e:
             logger.error(f"Error updating user configuration: {str(e)}")
-            return {"error": f"An error occurred while updating user configuration: {str(e)}"}, 500
+            return {"error": "An error occurred while updating user configuration"}, 500
 
     @jwt_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
@@ -484,7 +484,7 @@ class UserConfig(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving user configuration: {str(e)}")
-            return {"error": f"An error occurred while retrieving user configuration: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving user configuration"}, 500
 
 @user_ns.route('/missed-words')
 class MissedWords(Resource):
@@ -573,7 +573,7 @@ class MissedWords(Resource):
 
         except Exception as e:
             logger.error(f"Error updating missed words: {str(e)}")
-            return {"error": f"An error occurred while updating missed words: {str(e)}"}, 500
+            return {"error": "An error occurred while updating missed words"}, 500
 
     @jwt_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
@@ -652,7 +652,7 @@ class MissedWords(Resource):
                 
         except Exception as e:
             logger.error(f"Error retrieving missed words: {str(e)}")
-            return {"error": f"An error occurred while retrieving missed words: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving missed words"}, 500
 
     @jwt_required()
     @user_ns.expect(missed_words_model)
@@ -724,7 +724,7 @@ class MissedWords(Resource):
                 
         except Exception as e:
             logger.error(f"Error deleting words: {str(e)}")
-            return {"error": f"An error occurred while deleting words: {str(e)}"}, 500
+            return {"error": "An error occurred while deleting words"}, 500
 
 @user_ns.route('/update-duration')
 class UpdateUserDuration(Resource):
@@ -770,7 +770,7 @@ class UpdateUserDuration(Resource):
                     results.append({
                         "email": email,
                         "success": False,
-                        "error": str(e)
+                        "error": "Failed to update plan"
                     })
             
             return {
@@ -780,7 +780,7 @@ class UpdateUserDuration(Resource):
             
         except Exception as e:
             logger.error(f"Error updating user durations: {str(e)}")
-            return {"error": f"An error occurred while updating user durations: {str(e)}"}, 500
+            return {"error": "An error occurred while updating user durations"}, 500
 
 @user_ns.route('/init-quota')
 class InitQuota(Resource):
@@ -793,7 +793,7 @@ class InitQuota(Resource):
             return quota, 200
         except Exception as e:
             logger.error(f"Error initializing user's dictation quota: {str(e)}")
-            return {"error": f"An error occurred while initializing user's dictation quota: {str(e)}"}, 500
+            return {"error": "An error occurred while initializing user's dictation quota"}, 500
 
 @user_ns.route('/dictation_quota')
 class DictationQuota(Resource):
@@ -815,7 +815,7 @@ class DictationQuota(Resource):
             
         except Exception as e:
             logger.error(f"Error checking dictation quota: {str(e)}")
-            return {"error": f"An error occurred: {str(e)}"}, 500
+            return {"error": "An error occurred"}, 500
 
 @user_ns.route('/register_dictation')
 class RegisterDictation(Resource):
@@ -874,7 +874,7 @@ class RegisterDictation(Resource):
                 
         except Exception as e:
             logger.error(f"Error registering dictation video: {str(e)}")
-            return {"error": f"An error occurred: {str(e)}"}, 500
+            return {"error": "An error occurred"}, 500
 
 
 @user_ns.route('/usage-stats')
@@ -1026,4 +1026,4 @@ class UserUsageStats(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving usage statistics: {str(e)}")
-            return {"error": f"An error occurred while retrieving usage statistics: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving usage statistics"}, 500

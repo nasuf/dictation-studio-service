@@ -33,6 +33,7 @@ CORS(app, expose_headers=['x-ds-access-token', 'x-ds-refresh-token'])
 app.config['JWT_SECRET_KEY'] = JWT_SECRET_KEY
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = JWT_ACCESS_TOKEN_EXPIRES
 app.config['JWT_TOKEN_LOCATION'] = ['headers']  # Only allow JWT tokens in headers
+app.config['ERROR_INCLUDE_MESSAGE'] = False  # Don't append exception text to error responses
 jwt = JWTManager(app)
 jwt.token_in_blocklist_loader(is_token_revoked)
 

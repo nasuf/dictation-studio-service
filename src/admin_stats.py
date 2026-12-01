@@ -44,7 +44,7 @@ class AdminStats(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving admin statistics: {str(e)}")
-            return {"error": f"Error retrieving admin statistics: {str(e)}"}, 500
+            return {"error": "Error retrieving admin statistics"}, 500
 
 @ns.route('/admin/analytics/videos')
 class AdminAnalytics(Resource):
@@ -136,4 +136,4 @@ class AdminAnalytics(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving analytics data: {str(e)}")
-            return {"error": f"Error retrieving analytics data: {str(e)}"}, 500
+            return {"error": "Error retrieving analytics data"}, 500

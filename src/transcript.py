@@ -102,7 +102,7 @@ def restore_video_transcript(channel_id, video_id):
 
     except Exception as e:
         logger.error(f"Error restoring transcript for video {video_id}: {str(e)}")
-        return False, f"Error restoring transcript for video {video_id}: {str(e)}", 500
+        return False, f"Error restoring transcript for video {video_id}", 500
 
 # Common function to update transcript for a single video
 def update_video_transcript(channel_id, video_id, new_transcript):
@@ -135,7 +135,7 @@ def update_video_transcript(channel_id, video_id, new_transcript):
 
     except Exception as e:
         logger.error(f"Error updating transcript for video {video_id}: {str(e)}")
-        return False, f"Error updating transcript for video {video_id}: {str(e)}", 500
+        return False, f"Error updating transcript for video {video_id}", 500
 
 @ns.route('/transcript')
 class YouTubeTranscript(Resource):
@@ -185,7 +185,7 @@ class VideoTranscript(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving transcript for video {video_id} in channel {channel_id}: {str(e)}")
-            return {"error": f"Error retrieving video transcript: {str(e)}"}, 500
+            return {"error": "Error retrieving video transcript"}, 500
 
 @ns.route('/<string:channel_id>/<string:video_id>/transcript')
 class VideoTranscriptUpdate(Resource):
@@ -223,7 +223,7 @@ class VideoTranscriptUpdate(Resource):
 
         except Exception as e:
             logger.error(f"Error updating transcript: {str(e)}")
-            return {"error": f"Error updating transcript: {str(e)}"}, 500
+            return {"error": "Error updating transcript"}, 500
 
 @ns.route('/<string:channel_id>/<string:video_id>/full-transcript')
 class FullVideoTranscriptUpdate(Resource):
@@ -308,7 +308,7 @@ class BatchTranscriptUpdate(Resource):
                         error_result = {
                             "video_id": video_id,
                             "success": False,
-                            "message": f"Thread execution error: {str(e)}",
+                            "message": "Thread execution error",
                             "status_code": 500
                         }
                         results.append(error_result)
@@ -329,7 +329,7 @@ class BatchTranscriptUpdate(Resource):
 
         except Exception as e:
             logger.error(f"Error in batch transcript update: {str(e)}")
-            return {"error": f"Error in batch transcript update: {str(e)}"}, 500
+            return {"error": "Error in batch transcript update"}, 500
 
 def process_single_video_restore(channel_id, video_data):
     """Process a single video transcript restore in a thread"""
@@ -402,7 +402,7 @@ class BatchRestoreTranscripts(Resource):
                         error_result = {
                             "video_id": video_id,
                             "success": False,
-                            "message": f"Thread execution error: {str(e)}",
+                            "message": "Thread execution error",
                             "status_code": 500
                         }
                         results.append(error_result)
@@ -423,7 +423,7 @@ class BatchRestoreTranscripts(Resource):
 
         except Exception as e:
             logger.error(f"Error in batch transcript restore: {str(e)}")
-            return {"error": f"Error in batch transcript restore: {str(e)}"}, 500
+            return {"error": "Error in batch transcript restore"}, 500
 
 @ns.route('/<string:channel_id>/<string:video_id>/restore-transcript')
 class RestoreVideoTranscript(Resource):
@@ -516,7 +516,7 @@ class ChannelTranscriptSummary(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving transcript summary for channel {channel_id}: {str(e)}")
-            return {"error": f"Error retrieving transcript summary: {str(e)}"}, 500
+            return {"error": "Error retrieving transcript summary"}, 500
 
 def apply_filters_to_transcript(transcript, filters):
     """Apply filters to a transcript and return the filtered transcript with filter statistics"""
@@ -609,10 +609,11 @@ def process_single_video_filter_application(channel_id, video_id, filters):
         try:
             current_transcript = json.loads(video_data.get('transcript', '[]'))
         except Exception as e:
+            logger.error(f"Failed to parse transcript for video {video_id}: {str(e)}")
             return {
                 "video_id": video_id,
                 "success": False,
-                "message": f"Failed to parse transcript for video {video_id}: {str(e)}",
+                "message": f"Failed to parse transcript for video {video_id}",
                 "status_code": 500
             }
 
@@ -667,7 +668,7 @@ def process_single_video_filter_application(channel_id, video_id, filters):
         return {
             "video_id": video_id,
             "success": False,
-            "message": f"Error applying filters to video {video_id}: {str(e)}",
+            "message": f"Error applying filters to video {video_id}",
             "status_code": 500
         }
 
@@ -720,7 +721,7 @@ class TranscriptFilters(Resource):
 
         except Exception as e:
             logger.error(f"Error saving transcript filters for channel {channel_id}: {str(e)}")
-            return {"error": f"Error saving transcript filters: {str(e)}"}, 500
+            return {"error": "Error saving transcript filters"}, 500
 
     @jwt_required()
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 404: 'Not Found', 500: 'Server Error'})
@@ -746,7 +747,7 @@ class TranscriptFilters(Resource):
 
         except Exception as e:
             logger.error(f"Error retrieving transcript filters for channel {channel_id}: {str(e)}")
-            return {"error": f"Error retrieving transcript filters: {str(e)}"}, 500
+            return {"error": "Error retrieving transcript filters"}, 500
 
 @ns.route('/<string:channel_id>/<string:video_id>/apply-filters')
 class SingleVideoApplyFilters(Resource):
@@ -788,7 +789,7 @@ class SingleVideoApplyFilters(Resource):
 
         except Exception as e:
             logger.error(f"Error applying filters to video {video_id} in channel {channel_id}: {str(e)}")
-            return {"error": f"Error applying filters: {str(e)}"}, 500
+            return {"error": "Error applying filters"}, 500
 
 @ns.route('/<string:channel_id>/batch-apply-filters')
 class BatchApplyFilters(Resource):
@@ -841,7 +842,7 @@ class BatchApplyFilters(Resource):
                         error_result = {
                             "video_id": video_id,
                             "success": False,
-                            "message": f"Thread execution error: {str(e)}",
+                            "message": "Thread execution error",
                             "status_code": 500
                         }
                         results.append(error_result)
@@ -865,7 +866,7 @@ class BatchApplyFilters(Resource):
 
         except Exception as e:
             logger.error(f"Error in batch filter application: {str(e)}")
-            return {"error": f"Error in batch filter application: {str(e)}"}, 500
+            return {"error": "Error in batch filter application"}, 500
 
 @ns.route('/<string:channel_id>/<string:video_id>/mark-refined')
 class MarkVideoRefined(Resource):
@@ -909,7 +910,7 @@ class MarkVideoRefined(Resource):
 
         except Exception as e:
             logger.error(f"Error marking video {video_id} as refined: {str(e)}")
-            return {"error": f"Error marking video as refined: {str(e)}"}, 500
+            return {"error": "Error marking video as refined"}, 500
 
     @jwt_required()
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 404: 'Not Found', 500: 'Server Error'})
@@ -935,4 +936,4 @@ class MarkVideoRefined(Resource):
 
         except Exception as e:
             logger.error(f"Error getting refined status for video {video_id}: {str(e)}")
-            return {"error": f"Error getting refined status: {str(e)}"}, 500
+            return {"error": "Error getting refined status"}, 500

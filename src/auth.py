@@ -367,7 +367,7 @@ class UserPlan(Resource):
                     results.append({
                         "email": email,
                         "success": False,
-                        "message": f"Error updating plan: {str(e)}"
+                        "message": "Error updating plan"
                     })
 
             success_count = sum(1 for result in results if result['success'])
@@ -380,7 +380,7 @@ class UserPlan(Resource):
 
         except Exception as e:
             logger.error(f"Error updating user plans: {str(e)}")
-            return {"error": f"An error occurred while updating user plans: {str(e)}"}, 500
+            return {"error": "An error occurred while updating user plans"}, 500
 
 @auth_ns.route('/user/role')
 class UserRole(Resource):
@@ -426,7 +426,7 @@ class UserRole(Resource):
                     results.append({
                         "email": email,
                         "success": False,
-                        "message": f"Error updating role: {str(e)}"
+                        "message": "Error updating role"
                     })
 
             success_count = sum(1 for result in results if result['success'])
@@ -439,7 +439,7 @@ class UserRole(Resource):
 
         except Exception as e:
             logger.error(f"Error updating user roles: {str(e)}")
-            return {"error": f"An error occurred while updating user roles: {str(e)}"}, 500
+            return {"error": "An error occurred while updating user roles"}, 500
 
 def parse_user_data(user_data):
     user_info = {}

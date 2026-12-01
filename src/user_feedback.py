@@ -99,7 +99,7 @@ class UserFeedback(Resource):
             
         except Exception as e:
             logger.error(f"Error submitting feedback message: {str(e)}")
-            return {"error": f"An error occurred while submitting feedback message: {str(e)}"}, 500
+            return {"error": "An error occurred while submitting feedback message"}, 500
 
     @jwt_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
@@ -141,7 +141,7 @@ class UserFeedback(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving feedback messages: {str(e)}")
-            return {"error": f"An error occurred while retrieving feedback messages: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving feedback messages"}, 500
 
 @user_ns.route('/feedback/admin/list')
 class AdminFeedback(Resource):
@@ -180,7 +180,7 @@ class AdminFeedback(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving all feedback messages: {str(e)}")
-            return {"error": f"An error occurred while retrieving all feedback messages: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving all feedback messages"}, 500
 
 @user_ns.route('/feedback/admin')
 class AdminSendFeedback(Resource):
@@ -254,4 +254,4 @@ class AdminSendFeedback(Resource):
 
         except Exception as e:
             logger.error(f"Error sending admin feedback message: {str(e)}")
-            return {"error": f"An error occurred while sending feedback message: {str(e)}"}, 500
+            return {"error": "An error occurred while sending feedback message"}, 500

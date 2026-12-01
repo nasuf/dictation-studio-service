@@ -64,3 +64,16 @@ def test_logged_out_token_is_rejected(monkeypatch):
     resp = client.post('/dictation-studio/auth/logout', headers=headers)
     assert resp.status_code == 401
     assert resp.get_json()['error'] == 'Invalid or expired token'
+
+
+def test_unhandled_errors_do_not_leak_exception_text(monkeypatch):
+    import channel
+
+    class Boom:
+        def scan_iter(self, *a, **kw):
+            raise RuntimeError('redis://secret-host:6380 AUTH failed')
+
+    monkeypatch.setattr(channel, 'redis_resource_client', Boom())
+    resp = service.app.test_client().get('/dictation-studio/service/channel')
+    assert resp.status_code == 500
+    assert 'secret-host' not in resp.get_data(as_text=True)

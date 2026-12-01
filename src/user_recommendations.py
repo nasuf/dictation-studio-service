@@ -60,7 +60,7 @@ class ChannelRecommendations(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving channel recommendations: {str(e)}")
-            return {"error": f"An error occurred while retrieving channel recommendations: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving channel recommendations"}, 500
     
     @jwt_required()
     @user_ns.expect(channel_recommendation_model)
@@ -111,7 +111,7 @@ class ChannelRecommendations(Resource):
             
         except Exception as e:
             logger.error(f"Error submitting channel recommendation: {str(e)}")
-            return {"error": f"An error occurred while submitting channel recommendation: {str(e)}"}, 500
+            return {"error": "An error occurred while submitting channel recommendation"}, 500
 
 
 @user_ns.route('/channel-recommendations/admin')
@@ -153,7 +153,7 @@ class AdminChannelRecommendations(Resource):
             
         except Exception as e:
             logger.error(f"Error retrieving all channel recommendations: {str(e)}")
-            return {"error": f"An error occurred while retrieving all channel recommendations: {str(e)}"}, 500
+            return {"error": "An error occurred while retrieving all channel recommendations"}, 500
 
 
 @user_ns.route('/channel-recommendations/<string:recommendation_id>')
@@ -246,4 +246,4 @@ class ManageChannelRecommendation(Resource):
             
         except Exception as e:
             logger.error(f"Error updating channel recommendation: {str(e)}")
-            return {"error": f"An error occurred while updating channel recommendation: {str(e)}"}, 500
+            return {"error": "An error occurred while updating channel recommendation"}, 500
