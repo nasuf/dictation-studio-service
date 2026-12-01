@@ -1,0 +1,120 @@
+"""Login: resolve the verified email, then create or update the user record."""
+import json
+import logging
+from datetime import datetime, timezone
+
+from auth import repository
+from auth.errors import AuthError
+from auth.supabase import get_supabase_user_email
+from config import (SUPABASE_AUTH_REQUIRED, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT,
+                    USER_PLAN_DEFAULT, USER_ROLE_DEFAULT)
+
+logger = logging.getLogger(__name__)
+
+
+def _now_ms():
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def parse_user_data(user_data):
+    """The user hash without the password, with JSON fields (plan, config, ...) decoded."""
+    user_info = {}
+    for k, v in user_data.items():
+        if k != 'password':
+            try:
+                user_info[k] = json.loads(v)
+            except json.JSONDecodeError:
+                user_info[k] = v
+    return user_info
+
+
+def resolve_login_email(data):
+    """Return the email to log in as.
+
+    The email must come from a verified Supabase access token, never from the request body alone,
+    otherwise anyone could get a JWT for any account.
+    """
+    supabase_token = data.get('supabase_access_token')
+    claimed_email = data.get('email')
+    if supabase_token:
+        email = get_supabase_user_email(supabase_token)
+        if not email:
+            raise AuthError("Invalid or expired login session", 401)
+        if claimed_email and claimed_email.lower() != email:
+            logger.warning("Login email does not match the Supabase session; using the verified email")
+        return email
+    if SUPABASE_AUTH_REQUIRED:
+        raise AuthError("Login session is required", 401)
+    logger.warning("Legacy login without Supabase token")
+    return claimed_email
+
+
+def save_userinfo(email, data):
+    """/auth/userinfo: update name and avatar of an existing user, or create one with defaults.
+    Returns the user info to send back."""
+    if repository.user_exists(email):
+        repository.save_user(email, {
+            'email': email,
+            'avatar': data['avatar'],
+            'username': data['username'],
+            'updated_at': _now_ms()
+        })
+        return parse_user_data(repository.get_user(email))
+
+    now = _now_ms()
+    user_info = {
+        'email': email,
+        'avatar': data['avatar'],
+        'username': data['username'],
+        'plan': json.loads(USER_PLAN_DEFAULT),
+        'role': USER_ROLE_DEFAULT,
+        'dictation_config': json.loads(USER_DICTATION_CONFIG_DEFAULT),
+        'language': USER_LANGUAGE_DEFAULT,
+        'updated_at': now,
+        'created_at': now
+    }
+    # Redis stores the JSON fields as strings
+    redis_data = user_info.copy()
+    redis_data['plan'] = USER_PLAN_DEFAULT
+    redis_data['dictation_config'] = USER_DICTATION_CONFIG_DEFAULT
+    repository.save_user(email, redis_data)
+    return user_info
+
+
+def login(email, username, avatar):
+    """/auth/login: create the user with defaults, or update name and avatar keeping every other field.
+    Returns the stored user info."""
+    if not all([email, username, avatar]):
+        raise AuthError("Username, email and avatar are required", 400)
+
+    existing_user = repository.get_user(email)
+    user_data = {"email": email, "username": username, "avatar": avatar}
+
+    if not existing_user:
+        user_data["plan"] = USER_PLAN_DEFAULT
+        user_data["role"] = USER_ROLE_DEFAULT
+        user_data["dictation_config"] = USER_DICTATION_CONFIG_DEFAULT
+        user_data["language"] = USER_LANGUAGE_DEFAULT
+        user_data["created_at"] = _now_ms()
+        logger.info(f"Creating new user: {email}")
+    else:
+        for key, value in existing_user.items():
+            if key not in user_data and key != 'password':
+                user_data[key] = value
+        user_data["updated_at"] = _now_ms()
+        logger.info(f"Updating existing user: {email}")
+
+    repository.save_user(email, user_data)
+    return parse_user_data(repository.get_user(email))
+
+
+def get_user_info(email):
+    return parse_user_data(repository.get_user(email))
+
+
+def email_exists(email):
+    if not email:
+        raise AuthError("Email is required", 400)
+    exists = repository.user_exists(email)
+    logger.info(f"Email check: {email} {'already exists' if exists else 'is available'}")
+    return exists

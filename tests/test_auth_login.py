@@ -4,7 +4,7 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, decode_token
 from flask_restx import Api
 
-from auth import routes as auth
+from auth import login_service, routes as auth
 
 VERIFIED_EMAIL = 'real@example.test'
 VALID_SUPABASE_TOKEN = 'valid-supabase-token'
@@ -12,7 +12,7 @@ VALID_SUPABASE_TOKEN = 'valid-supabase-token'
 
 @pytest.fixture
 def auth_client(redis, monkeypatch):
-    monkeypatch.setattr(auth, 'get_supabase_user_email',
+    monkeypatch.setattr(login_service, 'get_supabase_user_email',
                         lambda token: VERIFIED_EMAIL if token == VALID_SUPABASE_TOKEN else None)
     flask_app = Flask(__name__)
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
@@ -49,7 +49,7 @@ def test_invalid_supabase_token_is_rejected(auth_client, redis, path):
 @pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
 def test_missing_supabase_token_is_rejected_when_required(auth_client, monkeypatch, path):
     _, client = auth_client
-    monkeypatch.setattr(auth, 'SUPABASE_AUTH_REQUIRED', True)
+    monkeypatch.setattr(login_service, 'SUPABASE_AUTH_REQUIRED', True)
     resp = client.post(path, json={'email': VERIFIED_EMAIL, 'username': 'u', 'avatar': 'a'})
     assert resp.status_code == 401
     assert 'x-ds-access-token' not in resp.headers
