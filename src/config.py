@@ -20,7 +20,9 @@ TRANSCRIPT_FILTERS_PREFIX = "transcript_filters:"
 ATTACHMENT_PREFIX = "attachment:"
 
 # JWT Configuration
-JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY', 'your-secret-key')
+JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY')
+if not JWT_SECRET_KEY or len(JWT_SECRET_KEY) < 32:
+    raise RuntimeError('JWT_SECRET_KEY must be set to a random string of at least 32 characters')
 JWT_ACCESS_TOKEN_EXPIRES = timedelta(minutes=120)
 JWT_REFRESH_TOKEN_EXPIRES = False
 
@@ -35,6 +37,13 @@ USER_PLAN_DEFAULT = json.dumps({
 USER_ROLE_DEFAULT = "User"
 USER_DICTATION_CONFIG_DEFAULT = json.dumps({"playback_speed": 1, "auto_repeat": 0, "shortcuts": {"repeat": "Tab", "next": "Enter", "prev": "ControlLeft"}})
 USER_LANGUAGE_DEFAULT = "en"
+
+# Supabase (frontend login). The anon key is public; it is also shipped in the UI bundle.
+SUPABASE_URL = os.getenv('SUPABASE_URL', 'https://orvcshdggqwqpndspqzm.supabase.co')
+SUPABASE_ANON_KEY = os.getenv('SUPABASE_ANON_KEY', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9ydmNzaGRnZ3F3cXBuZHNwcXptIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Mjk0MDEyNTcsImV4cCI6MjA0NDk3NzI1N30.OtWRrOxagU6DUiAvgEYioAanPTdYrMZ2gfa0-PCO0LY')
+# When False, /auth/login and /auth/userinfo still accept requests without a Supabase token
+# (transition period while the old UI is cached). Set to True once the new UI is deployed.
+SUPABASE_AUTH_REQUIRED = False
 
 # Stripe Configuration
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY')

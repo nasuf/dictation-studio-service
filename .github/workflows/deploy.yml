@@ -48,6 +48,7 @@ jobs:
             docker rm dictation-studio-service || true
             docker run -d --name dictation-studio-service -p 4001:4001 \
               -v ${{ secrets.UPLOADS_DIR }}:${{ secrets.UPLOADS_DIR }} \
+              -e JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }} \
               -e REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }} \
               -e REDIS_HOST=${{ secrets.REDIS_HOST }} \
               -e REDIS_PORT=${{ secrets.REDIS_PORT }} \

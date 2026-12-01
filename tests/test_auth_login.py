@@ -1,0 +1,66 @@
+"""/auth/login and /auth/userinfo must only issue JWTs for the email verified by Supabase."""
+import pytest
+from flask import Flask
+from flask_jwt_extended import JWTManager, decode_token
+from flask_restx import Api
+
+import auth
+
+VERIFIED_EMAIL = 'real@example.test'
+VALID_SUPABASE_TOKEN = 'valid-supabase-token'
+
+
+@pytest.fixture
+def auth_client(redis, monkeypatch):
+    monkeypatch.setattr(auth, 'redis_user_client', redis)
+    monkeypatch.setattr(auth, 'get_supabase_user_email',
+                        lambda token: VERIFIED_EMAIL if token == VALID_SUPABASE_TOKEN else None)
+    flask_app = Flask(__name__)
+    flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
+    JWTManager(flask_app)
+    Api(flask_app).add_namespace(auth.auth_ns, path='/auth')
+    return flask_app, flask_app.test_client()
+
+
+def _identity(flask_app, resp):
+    with flask_app.app_context():
+        return decode_token(resp.headers['x-ds-access-token'])['sub']
+
+
+@pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
+def test_token_is_issued_for_the_verified_email_not_the_claimed_one(auth_client, path):
+    flask_app, client = auth_client
+    resp = client.post(path, json={'email': 'admin@example.test', 'username': 'u', 'avatar': 'a',
+                                   'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert resp.status_code == 200, resp.json
+    assert _identity(flask_app, resp) == VERIFIED_EMAIL
+    assert resp.json['user']['email'] == VERIFIED_EMAIL
+
+
+@pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
+def test_invalid_supabase_token_is_rejected(auth_client, redis, path):
+    _, client = auth_client
+    resp = client.post(path, json={'email': VERIFIED_EMAIL, 'username': 'u', 'avatar': 'a',
+                                   'supabase_access_token': 'forged'})
+    assert resp.status_code == 401
+    assert 'x-ds-access-token' not in resp.headers
+    assert not redis.exists(f'user:{VERIFIED_EMAIL}')
+
+
+@pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
+def test_missing_supabase_token_is_rejected_when_required(auth_client, monkeypatch, path):
+    _, client = auth_client
+    monkeypatch.setattr(auth, 'SUPABASE_AUTH_REQUIRED', True)
+    resp = client.post(path, json={'email': VERIFIED_EMAIL, 'username': 'u', 'avatar': 'a'})
+    assert resp.status_code == 401
+    assert 'x-ds-access-token' not in resp.headers
+
+
+def test_login_keeps_existing_user_data(auth_client, redis):
+    flask_app, client = auth_client
+    redis.hset(f'user:{VERIFIED_EMAIL}', mapping={'role': 'Admin', 'plan': '{"name": "Pro"}'})
+    resp = client.post('/auth/login', json={'username': 'u', 'avatar': 'a',
+                                            'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert resp.status_code == 200, resp.json
+    assert resp.json['user']['role'] == 'Admin'
+    assert resp.json['user']['plan'] == {'name': 'Pro'}

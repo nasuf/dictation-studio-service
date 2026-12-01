@@ -19,3 +19,27 @@ def test_swagger_spec_builds():
     resp = service.app.test_client().get('/swagger.json')
     assert resp.status_code == 200
     assert len(resp.get_json()['paths']) >= 66
+
+
+def test_token_signed_with_another_key_is_rejected_with_401():
+    import time
+    import jwt as pyjwt
+    import service
+    now = int(time.time())
+    token = pyjwt.encode({'sub': 'x@example.test', 'type': 'access', 'fresh': False, 'jti': 'j',
+                          'iat': now, 'nbf': now, 'exp': now + 600}, 'your-secret-key', algorithm='HS256')
+    resp = service.app.test_client().get('/dictation-studio/user/progress/channel',
+                                          headers={'Authorization': f'Bearer {token}'})
+    assert resp.status_code == 401
+    assert resp.get_json()['error'] == 'Invalid or expired token'
+
+
+def test_expired_token_is_rejected_with_401():
+    from datetime import timedelta
+    from flask_jwt_extended import create_access_token
+    import service
+    with service.app.app_context():
+        token = create_access_token(identity='x@example.test', expires_delta=timedelta(seconds=-1))
+    resp = service.app.test_client().get('/dictation-studio/user/progress/channel',
+                                          headers={'Authorization': f'Bearer {token}'})
+    assert resp.status_code == 401

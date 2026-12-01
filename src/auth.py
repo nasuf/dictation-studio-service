@@ -2,11 +2,12 @@ from flask import jsonify, request, make_response
 from flask_restx import Namespace, Resource, fields
 from flask_jwt_extended import create_access_token, create_refresh_token, get_jwt_identity, get_jwt, jwt_required, unset_jwt_cookies
 import logging
-from config import JWT_ACCESS_TOKEN_EXPIRES, JWT_REFRESH_TOKEN_EXPIRES, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT, USER_PLAN_DEFAULT, USER_PREFIX, USER_ROLE_DEFAULT
+from config import SUPABASE_AUTH_REQUIRED, JWT_ACCESS_TOKEN_EXPIRES, JWT_REFRESH_TOKEN_EXPIRES, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT, USER_PLAN_DEFAULT, USER_PREFIX, USER_ROLE_DEFAULT
 from auth_helpers import add_token_to_blacklist, hash_password, admin_required
 import json
 from datetime import datetime, timedelta, timezone
 from redis_manager import RedisManager
+from supabase_auth import get_supabase_user_email
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -66,13 +67,40 @@ user_info_model = auth_ns.model('UserInfo', {
 redis_manager = RedisManager()
 redis_user_client = redis_manager.get_user_client()
 
+def resolve_login_email(data):
+    """Return (email, error_response) for a login request.
+
+    The email must come from a verified Supabase access token, never from the request body alone,
+    otherwise anyone could get a JWT for any account.
+    """
+    supabase_token = data.get('supabase_access_token')
+    claimed_email = data.get('email')
+    if supabase_token:
+        email = get_supabase_user_email(supabase_token)
+        if not email:
+            return None, ({"error": "Invalid or expired login session"}, 401)
+        if claimed_email and claimed_email.lower() != email:
+            logger.warning("Login email does not match the Supabase session; using the verified email")
+        return email, None
+    if SUPABASE_AUTH_REQUIRED:
+        return None, ({"error": "Login session is required"}, 401)
+    logger.warning("Legacy login without Supabase token")
+    return claimed_email, None
+
+
 @auth_ns.route('/userinfo')
 class UserInfo(Resource):
     @auth_ns.expect(user_info_model)
     @auth_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 500: 'Server Error'})
     def post(self):
         """Update or create user information and return user details"""
-        data = request.json
+        data = dict(request.json or {})
+        email, error = resolve_login_email(data)
+        if error:
+            return error
+        if not email:
+            return {"error": "Email is required"}, 400
+        data['email'] = email
         user_key = f"{USER_PREFIX}{data['email']}"
 
         # Check if user exists
@@ -229,8 +257,10 @@ class Login(Resource):
     def post(self):
         """Login or create a user without password"""
         try:
-            data = request.json
-            email = data.get('email')
+            data = request.json or {}
+            email, error = resolve_login_email(data)
+            if error:
+                return error
             username = data.get('username')
             avatar = data.get('avatar')
 
@@ -296,7 +326,7 @@ class Login(Resource):
 
         except Exception as e:
             logger.error(f"Error during login: {str(e)}")
-            return {"error": f"An error occurred during login: {str(e)}"}, 500
+            return {"error": "An error occurred during login"}, 500
 
 @auth_ns.route('/refresh-token')
 class TokenRefresh(Resource):
@@ -344,6 +374,7 @@ class CheckEmail(Resource):
 @auth_ns.route('/users')
 class Users(Resource):
     @jwt_required()
+    @admin_required()
     @auth_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
     def get(self):
         """Get all users"""

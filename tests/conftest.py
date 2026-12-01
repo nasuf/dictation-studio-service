@@ -2,6 +2,7 @@
 import os
 
 # Must be set before config.py is imported by any module under test
+os.environ.setdefault('JWT_SECRET_KEY', 'test-secret-key-with-enough-length!!')
 os.environ.setdefault('ZPAY_PID', 'testpid')
 os.environ.setdefault('ZPAY_KEY', 'testkey')
 os.environ.setdefault('ZPAY_NOTIFY_URL', 'https://example.test/notify')
