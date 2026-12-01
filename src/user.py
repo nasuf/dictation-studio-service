@@ -6,7 +6,7 @@ import logging
 from config import ATTACHMENT_PREFIX, CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from datetime import datetime, timezone, timedelta
 import time
-from auth_helpers import require_admin_role, check_admin_role, admin_required
+from auth_helpers import require_admin_role, admin_required
 from plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
 import base64
 import uuid
@@ -263,7 +263,7 @@ class ChannelDictationProgress(Resource):
             return {"error": "An error occurred while retrieving dictation progress"}, 500
 
 @user_ns.route('/progress/<string:channel_id>')
-class ChannelDictationProgress(Resource):
+class ChannelDictationProgressById(Resource):
     @jwt_required()
     @user_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
     def get(self, channel_id):
@@ -1027,7 +1027,7 @@ class AdminChannelRecommendations(Resource):
             # Sort by submission date (newest first)
             all_recommendations.sort(key=lambda x: x.get('submittedAt', ''), reverse=True)
             
-            logger.info(f"Admin retrieved all channel recommendations")
+            logger.info("Admin retrieved all channel recommendations")
             return all_recommendations, 200
             
         except Exception as e:
@@ -1277,7 +1277,7 @@ class AdminFeedback(Resource):
                     logger.error(f"Error processing feedback for user {user_key}: {str(e)}")
                     continue
             
-            logger.info(f"Admin retrieved all feedback messages")
+            logger.info("Admin retrieved all feedback messages")
             return feedback_user_list, 200
             
         except Exception as e:

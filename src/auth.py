@@ -135,7 +135,7 @@ class Logout(Resource):
             response = jsonify({"message": "Successfully logged out"})
             unset_jwt_cookies(response)
             
-            logger.info(f"User successfully logged out")
+            logger.info("User successfully logged out")
             return response
 
         except Exception as e:

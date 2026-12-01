@@ -1,7 +1,6 @@
 import logging
 from flask_jwt_extended.exceptions import NoAuthorizationError, InvalidHeaderError, JWTDecodeError
 from flask_restx import Api
-from functools import wraps
 
 logger = logging.getLogger(__name__)
 

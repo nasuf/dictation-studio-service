@@ -336,7 +336,7 @@ def process_single_video_restore(channel_id, video_data):
     video_id = video_data.get('video_id')
     
     if not video_id:
-        error_msg = f"Invalid data: video_id is required"
+        error_msg = "Invalid data: video_id is required"
         return {"video_id": video_id, "success": False, "message": error_msg, "status_code": 400}
     
     success, message, status_code = restore_video_transcript(channel_id, video_id)

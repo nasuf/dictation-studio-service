@@ -159,10 +159,10 @@ class StripeWebhook(Resource):
                 event = stripe.Webhook.construct_event(
                     payload, sig_header, STRIPE_WEBHOOK_SECRET
                 )
-            except ValueError as e:
+            except ValueError:
                 logger.error("Invalid payload")
                 return {"error": "Invalid payload"}, 400
-            except stripe.error.SignatureVerificationError as e:
+            except stripe.error.SignatureVerificationError:
                 logger.error("Invalid signature")
                 return {"error": "Invalid signature"}, 400
 
@@ -667,8 +667,6 @@ class GenerateCustomVerificationCode(Resource):
     def post(self):
         """Generate a verification code with custom duration in days"""
         try:
-            # 获取管理员身份
-            admin_email = get_jwt_identity()
             data = request.json
             days = data.get('days')
 
