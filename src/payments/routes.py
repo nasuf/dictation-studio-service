@@ -1,49 +1,22 @@
-from flask import request
-from flask_restx import Namespace, Resource, fields
-from flask_jwt_extended import get_jwt_identity, jwt_required
-import stripe
-import json
+"""HTTP layer for /payment: Stripe checkout and membership verification codes."""
 import logging
-from datetime import datetime, timedelta, timezone
-from config import (
-    STRIPE_SECRET_KEY,
-    STRIPE_WEBHOOK_SECRET,
-    STRIPE_SUCCESS_URL,
-    STRIPE_CANCEL_URL,
-    USER_PREFIX,
-    VERIFICATION_CODE_EXPIRE_SECONDS,
-    VERIFICATION_CODE_PREFIX
-)
+
+import stripe
+from flask import request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from flask_restx import Namespace, Resource, fields
+
+from config import VERIFICATION_CODE_EXPIRE_SECONDS
 from core.auth_helpers import admin_required
-from payments.plans import get_plan_name_by_duration, update_user_plan
-import secrets
-import hashlib
-from core.redis_manager import RedisManager
+from payments import codes, stripe_service
+from payments.codes import DURATION_MAPPING
+from payments.errors import PaymentError
 
 # Configure logging
 logger = logging.getLogger(__name__)
 
-# Initialize Stripe
-stripe.api_key = STRIPE_SECRET_KEY
-
 # Create namespace
 payment_ns = Namespace('payment', description='Payment operations')
-
-# Define Stripe price IDs for different plans
-STRIPE_PRICE_IDS = {
-    'Basic': {
-        'OneTime': 'price_1QLQ1uIIAqSdCVKTeFznb96J',
-        'Recurring': 'price_1QKKPbIIAqSdCVKTirwsdkhZ'
-    },
-    'Pro': {
-        'OneTime': 'price_1QLQ5eIIAqSdCVKTLUhszqnD',
-        'Recurring': 'price_1QKKRaIIAqSdCVKT95VKqeru'
-    },
-    'Premium': {
-        'OneTime': 'price_1QNqxqIIAqSdCVKTIoYfNQxq',
-        'Recurring': 'price_1QNqz4IIAqSdCVKTgjuYjaGB'
-    }
-}
 
 # Define models
 payment_model = payment_ns.model('Payment', {
@@ -53,7 +26,7 @@ payment_model = payment_ns.model('Payment', {
 })
 
 verification_code_model = payment_ns.model('VerificationCode', {
-    'duration': fields.String(required=True, description='Membership duration (30days, 60days, 90days, permanent)', 
+    'duration': fields.String(required=True, description='Membership duration (30days, 60days, 90days, permanent)',
         enum=['30days', '60days', '90days', 'permanent'])
 })
 
@@ -61,16 +34,10 @@ verification_model = payment_ns.model('Verification', {
     'code': fields.String(required=True, description='Verification code to validate')
 })
 
-# Define membership duration mapping (days)
-DURATION_MAPPING = {
-    '30days': 30,
-    '60days': 60,
-    '90days': 90,
-    'permanent': 365 * 100  # 使用365 * 100表示永久
-}
 
-redis_manager = RedisManager()
-redis_user_client = redis_manager.get_user_client()
+def _stripe_error(e):
+    return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
+
 
 @payment_ns.route('/create-session')
 class CreateCheckoutSession(Resource):
@@ -88,53 +55,18 @@ class CreateCheckoutSession(Resource):
     def post(self):
         """Create Stripe checkout session for plan subscription"""
         try:
-            user_email = get_jwt_identity()
             data = request.json
-            plan_name = data.get('plan')
-            duration = data.get('duration')
-            isRecurring = data.get('isRecurring')
-
-            if not plan_name or not duration:
-                return {"error": "Plan and duration are required"}, 400
-
-            if plan_name not in STRIPE_PRICE_IDS:
-                return {"error": "Invalid plan selected"}, 400
-
-            # Create metadata to store with the session
-            metadata = {
-                'user_email': user_email,
-                'plan': plan_name,
-                'duration': str(duration),
-                'isRecurring': str(isRecurring)
-            }
-            if isRecurring:
-                price_key = 'Recurring'
-            else:
-                price_key = 'OneTime'
-
-            # Create Stripe checkout session
-            session = stripe.checkout.Session.create(
-                payment_method_types=['card'],
-                line_items=[{
-                    'price': STRIPE_PRICE_IDS[plan_name][price_key],
-                    'quantity': 1,
-                }],
-                mode= 'subscription' if isRecurring else 'payment',
-                success_url=f"{STRIPE_SUCCESS_URL}?payment_session_id={{CHECKOUT_SESSION_ID}}",
-                cancel_url=STRIPE_CANCEL_URL,
-                customer_email=user_email,
-                metadata=metadata
-            )
-
-            logger.info(f"Created Stripe session for user: {user_email}, plan: {plan_name}")
+            session = stripe_service.create_checkout_session(
+                get_jwt_identity(), data.get('plan'), data.get('duration'), data.get('isRecurring'))
             return {
                 "sessionId": session.id,
                 "url": session.url # redirect url to stripe checkout page
             }, 200
-
+        except PaymentError as e:
+            return {"error": e.message}, e.status
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error: {str(e)}")
-            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
+            return _stripe_error(e)
         except Exception as e:
             logger.error(f"Error creating payment session: {str(e)}")
             return {"error": "An error occurred while creating payment session"}, 500
@@ -152,50 +84,10 @@ class StripeWebhook(Resource):
     def post(self):
         """Handle Stripe webhook events for checkout session completion"""
         try:
-            payload = request.get_data()
-            sig_header = request.headers.get('Stripe-Signature')
-
-            try:
-                event = stripe.Webhook.construct_event(
-                    payload, sig_header, STRIPE_WEBHOOK_SECRET
-                )
-            except ValueError:
-                logger.error("Invalid payload")
-                return {"error": "Invalid payload"}, 400
-            except stripe.error.SignatureVerificationError:
-                logger.error("Invalid signature")
-                return {"error": "Invalid signature"}, 400
-
-            if event['type'] == 'checkout.session.completed':
-                session = event['data']['object']
-                
-                if session.payment_status != 'paid':
-                    logger.warning(f"Checkout session {session.id} not paid yet")
-                    return {"success": True}, 200
-
-                metadata = session.get('metadata', {})
-                user_email = metadata.get('user_email')
-                plan_name = metadata.get('plan')
-                duration = int(metadata.get('duration', 0))
-                isRecurring = metadata.get('isRecurring')
-                logger.info(f"Received session metadata: {metadata}")
-
-                if not all([user_email, plan_name, duration]):
-                    logger.error(f"Missing required metadata in session {session.id}")
-                    return {"error": "Missing required metadata"}, 400
-
-                try:
-                    plan_data = update_user_plan(user_email, plan_name, duration, isRecurring)
-                    logger.info(f"Successfully updated plan for user {user_email}: {plan_data}")
-                except Exception as e:
-                    # A non-2xx reply makes Stripe redeliver the webhook later
-                    logger.error(f"Error updating user plan for session {session.id}: {str(e)}")
-                    return {"error": "Plan update failed"}, 500
-            else:
-                logger.warning(f"Unhandled event type: {event['type']}")  
-
+            stripe_service.handle_webhook(request.get_data(), request.headers.get('Stripe-Signature'))
             return {"success": True}, 200
-
+        except PaymentError as e:
+            return {"error": e.message}, e.status
         except Exception as e:
             logger.error(f"Error processing webhook: {str(e)}")
             return {"error": "An error occurred while processing webhook"}, 500
@@ -215,32 +107,11 @@ class VerifyPayment(Resource):
     def post(self, session_id):
         """Verify payment session status"""
         try:
-            session = stripe.checkout.Session.retrieve(session_id)
-            logger.info(f"Session verification successful: {session}")
-            # get existing plan expiration time from redis
-            user_key = f"{USER_PREFIX}{session.metadata.get('user_email')}"
-            user_data = redis_user_client.hgetall(user_key)
-            # Parse JSON strings into objects for specific fields
-            user_info = {}
-            for k, v in user_data.items():
-                if k != 'password':
-                    key = k
-                    value = v
-                    # Try to parse JSON strings for specific fields
-                    try:
-                        # Attempt to parse each field as JSON
-                        user_info[key] = json.loads(value)
-                    except json.JSONDecodeError:
-                        # If parsing fails, keep it as a string
-                        user_info[key] = value
-
-            return {
-                "status": session.payment_status,
-                "userInfo": user_info
-            }, 200
+            status, user_info = stripe_service.verify_session(session_id)
+            return {"status": status, "userInfo": user_info}, 200
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error: {str(e)}")
-            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
+            return _stripe_error(e)
         except Exception as e:
             logger.error(f"Error verifying payment session: {str(e)}")
             return {"error": "An error occurred while verifying payment session"}, 500
@@ -261,59 +132,16 @@ class CancelSubscription(Resource):
     def post(self):
         """Cancel user's current subscription"""
         try:
-            user_email = get_jwt_identity()
-            user_key = f"{USER_PREFIX}{user_email}"
-            
-            # Get user data from Redis
-            user_data = redis_user_client.hgetall(user_key)
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Get current plan data
-            try:
-                plan_data = json.loads(user_data.get('plan', '{}'))
-            except json.JSONDecodeError:
-                plan_data = {}
-
-            if not plan_data or not plan_data.get('isRecurring'):
-                return {"error": "No active recurring subscription found"}, 404
-
-            # Find customer's subscription in Stripe
-            customers = stripe.Customer.list(email=user_email, limit=1)
-            if not customers.data:
-                return {"error": "No Stripe customer found"}, 404
-
-            customer = customers.data[0]
-            subscriptions = stripe.Subscription.list(customer=customer.id, limit=1)
-            
-            if not subscriptions.data:
-                return {"error": "No active subscription found"}, 404
-
-            subscription = subscriptions.data[0]
-
-            # Cancel the subscription at period end
-            stripe.Subscription.modify(
-                subscription.id,
-                cancel_at_period_end=True
-            )
-
-            # Update plan data in Redis to reflect cancellation
-            # expireTime should be set to original nextPaymentTime, and remove nextPaymentTime
-            plan_data['cancelledAt'] = int(datetime.now(timezone.utc).timestamp() * 1000)
-            plan_data['status'] = 'cancelled'
-            plan_data['expireTime'] = plan_data['nextPaymentTime']
-            plan_data.pop('nextPaymentTime', None)
-            redis_user_client.hset(user_key, 'plan', json.dumps(plan_data))
-
-            logger.info(f"Subscription cancelled for user: {user_email}")
+            plan_data = stripe_service.cancel_subscription(get_jwt_identity())
             return {
                 "message": "Subscription cancelled successfully",
                 "plan": plan_data
             }, 200
-
+        except PaymentError as e:
+            return {"error": e.message}, e.status
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error while cancelling subscription: {str(e)}")
-            return {"error": getattr(e, "user_message", None) or "Payment provider error"}, 400
+            return _stripe_error(e)
         except Exception as e:
             logger.error(f"Error cancelling subscription: {str(e)}")
             return {"error": "An error occurred while cancelling subscription"}, 500
@@ -335,44 +163,11 @@ class GenerateVerificationCode(Resource):
     def post(self):
         """Generate a verification code for membership duration"""
         try:
-            # 获取管理员身份
-            data = request.json
-            duration = data.get('duration')
-
+            duration = request.json.get('duration')
             if not duration or duration not in DURATION_MAPPING:
                 return {"error": "Invalid duration specified"}, 400
-
-            # 生成随机校验码
-            random_part = secrets.token_hex(8)
-            
-            # 创建包含时间戳和会员时长的数据
-            timestamp = datetime.now(timezone.utc).timestamp()
-            code_data = {
-                'timestamp': timestamp,
-                'duration': duration,
-                'days': DURATION_MAPPING[duration]  # 存储实际天数
-            }
-            
-            # 将数据存储到Redis，设置1小时过期
-            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
-            redis_user_client.setex(
-                code_key,
-                VERIFICATION_CODE_EXPIRE_SECONDS,
-                json.dumps(code_data)
-            )
-            
-            # 生成校验码的哈希部分
-            hash_input = f"{random_part}:{duration}:{timestamp}"
-            hash_part = hashlib.sha256(hash_input.encode()).hexdigest()[:8]
-            
-            # 完整的校验码
-            full_code = f"{random_part}-{hash_part}"
-            
-            return {
-                "code": full_code,
-                "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS
-            }, 200
-
+            code = codes.generate_code(duration, DURATION_MAPPING[duration])
+            return {"code": code, "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS}, 200
         except Exception as e:
             logger.error(f"Error generating verification code: {str(e)}")
             return {"error": "An error occurred while generating verification code"}, 500
@@ -395,49 +190,14 @@ class VerifyCode(Resource):
         """Verify a membership code and apply the membership"""
         try:
             user_email = get_jwt_identity()
-            data = request.json
-            code = data.get('code')
-
-            if not code or '-' not in code:
-                return {"error": "Invalid verification code format"}, 400
-            
-            # 解析校验码
-            random_part, hash_part = code.split('-')
-            
-            # 从Redis获取存储的数据
-            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
-            stored_data = redis_user_client.get(code_key)
-            
-            if not stored_data:
-                return {"error": "Verification code not found or expired"}, 404
-            
-            code_data = json.loads(stored_data)
-            duration = code_data.get('duration')
-            timestamp = code_data.get('timestamp')
-            days_duration = code_data.get('days')
-            
-            # 验证哈希部分
-            hash_input = f"{random_part}:{duration}:{timestamp}"
-            expected_hash = hashlib.sha256(hash_input.encode()).hexdigest()[:8]
-            
-            if hash_part != expected_hash:
-                return {"error": "Invalid verification code"}, 400
-            
-            # 应用会员时长
-            plan_name = "Premium"  # 可以根据需要调整
-            
-            # 更新用户计划
-            plan_data = update_user_plan(user_email, plan_name, days_duration, False)
-            
-            # 使用后删除验证码
-            redis_user_client.delete(code_key)
-            
+            plan_data = codes.redeem_code(user_email, request.json.get('code'))
             logger.info(f"Successfully applied membership for user {user_email}: {plan_data}")
             return {
                 "message": "Membership successfully applied",
                 "plan": plan_data
             }, 200
-
+        except PaymentError as e:
+            return {"error": e.message}, e.status
         except Exception as e:
             logger.error(f"Error verifying code: {str(e)}")
             return {"error": "An error occurred while verifying code"}, 500
@@ -458,43 +218,8 @@ class VerificationCodes(Resource):
     def get(self):
         """Get all active verification codes (Admin only)"""
         try:
-            
-            # 获取所有校验码
-            codes = []
-            for key in redis_user_client.scan_iter(match=f"{VERIFICATION_CODE_PREFIX}*"):
-                code_data = redis_user_client.get(key)
-                if code_data:
-                    code_info = json.loads(code_data)
-                    random_part = key.split(':')[1]
-                    
-                    # 计算过期时间
-                    created_time = datetime.fromtimestamp(code_info.get('timestamp', 0))
-                    expires_at = created_time + timedelta(seconds=VERIFICATION_CODE_EXPIRE_SECONDS)
-                    remaining_seconds = (expires_at - datetime.now()).total_seconds()
-                    
-                    if remaining_seconds > 0:
-                        # 生成完整校验码
-                        timestamp = code_info.get('timestamp')
-                        duration = code_info.get('duration')
-                        hash_input = f"{random_part}:{duration}:{timestamp}"
-                        hash_part = hashlib.sha256(hash_input.encode()).hexdigest()[:8]
-                        full_code = f"{random_part}-{hash_part}"
-                        
-                        codes.append({
-                            'code_part': random_part,
-                            'full_code': full_code,  # 添加完整校验码
-                            'duration': duration,
-                            'days': code_info.get('days'),
-                            'created_at': int(created_time.timestamp() * 1000),
-                            'expires_at': int(expires_at.timestamp() * 1000),
-                            'remaining_seconds': int(remaining_seconds)
-                        })
-            
-            return {
-                "codes": codes,
-                "count": len(codes)
-            }, 200
-
+            active = codes.list_active_codes()
+            return {"codes": active, "count": len(active)}, 200
         except Exception as e:
             logger.error(f"Error retrieving verification codes: {str(e)}")
             return {"error": "An error occurred while retrieving verification codes"}, 500
@@ -521,137 +246,29 @@ class AssignVerificationCode(Resource):
     def post(self):
         """Assign a verification code to a specific user (Admin only)"""
         try:
-            
-            # 获取请求数据
             data = request.json
             code = data.get('code')
             user_email = data.get('userEmail')
-            
             if not code or not user_email:
                 return {"error": "Verification code and user email are required"}, 400
-            
-            # 验证用户是否存在
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_exists = redis_user_client.exists(user_key)
-            
-            if not user_exists:
-                return {"error": f"User with email {user_email} not found"}, 404
-            
-            # 解析校验码
-            if '-' not in code:
-                return {"error": "Invalid verification code format"}, 400
-                
-            random_part, hash_part = code.split('-')
-            
-            # 从Redis获取存储的数据
-            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
-            stored_data = redis_user_client.get(code_key)
-            
-            if not stored_data:
-                return {"error": "Verification code not found or expired"}, 404
-            
-            code_data = json.loads(stored_data)
-            duration = code_data.get('duration')
-            timestamp = code_data.get('timestamp')
-            days_duration = code_data.get('days')
-            
-            # 验证哈希部分
-            hash_input = f"{random_part}:{duration}:{timestamp}"
-            expected_hash = hashlib.sha256(hash_input.encode()).hexdigest()[:8]
-            
-            if hash_part != expected_hash:
-                return {"error": "Invalid verification code"}, 400
 
-            # 续期、保留较高级别计划、记录历史都由 update_user_plan 统一处理
-            new_plan_name = get_plan_name_by_duration(days_duration)
-            plan_data = update_user_plan(user_email, new_plan_name, days_duration, False, from_code=code)
-
-            # 使用后删除验证码
-            redis_user_client.delete(code_key)
-            
+            plan_data = codes.assign_code(user_email, code)
             logger.info(f"Admin assigned membership to user {user_email}. Plan details: {plan_data}")
             return {
                 "message": f"Membership successfully assigned to {user_email}",
                 "plan": plan_data
             }, 200
-
+        except PaymentError as e:
+            return {"error": e.message}, e.status
         except Exception as e:
             logger.error(f"Error assigning verification code: {str(e)}")
             return {"error": "An error occurred while assigning verification code"}, 500
-
-def check_expired_plans():
-    """Check and update expired user plans"""
-    try:
-        current_timestamp_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        expired_count = 0
-        
-        # fetch all users
-        for key in redis_user_client.scan_iter(match=f"{USER_PREFIX}*"):
-            user_data = redis_user_client.hgetall(key)
-            
-            if 'plan' in user_data:
-                plan_data = json.loads(user_data['plan'])
-                
-                # check if there is an expire time
-                expire_time_value = plan_data.get('expireTime')
-                if not expire_time_value:
-                    continue
-                
-                # Handle only millisecond timestamp format
-                try:
-                    if isinstance(expire_time_value, (int, float)):
-                        expire_timestamp_ms = int(expire_time_value)
-                    else:
-                        logger.warning(f"Invalid expireTime format for user {key}: expected int/float, got {type(expire_time_value)}")
-                        continue
-                except Exception as e:
-                    logger.error(f"Error parsing expire time for user {key}: {str(e)}")
-                    continue
-                
-                # if it is a permanent member (100+ years in future), skip
-                permanent_threshold_ms = current_timestamp_ms + (365 * 50 * 24 * 60 * 60 * 1000)
-                if expire_timestamp_ms > permanent_threshold_ms:
-                    continue
-                
-                # check if it is expired
-                if current_timestamp_ms > expire_timestamp_ms:
-                    # if it is a recurring payment and not cancelled, do not change the status
-                    if str(plan_data.get('isRecurring')).lower() == 'true' and 'cancelAt' not in plan_data:
-                        continue
-                    
-                    # update to free plan
-                    plan_data = {
-                        'name': 'Free',
-                        'expireTime': None,
-                        'isRecurring': 'false'
-                    }
-                    
-                    # if there is a subscription ID, remove it
-                    if 'stripeSubscriptionId' in plan_data:
-                        del plan_data['stripeSubscriptionId']
-                    
-                    # if there is a cancel time, remove it
-                    if 'cancelAt' in plan_data:
-                        del plan_data['cancelAt']
-                    
-                    # save the updated plan data
-                    redis_user_client.hset(key, 'plan', json.dumps(plan_data))
-                    
-                    # log the event
-                    user_email = key.replace(USER_PREFIX, '')
-                    logger.info(f"Plan expired for user {user_email}, reset to Free plan")
-                    expired_count += 1
-        return {"message": "Expired plans check completed", "expired": expired_count}
-    except Exception as e:
-        logger.error(f"Error checking expired plans: {str(e)}")
-        return {"error": f"An error occurred while checking expired plans: {str(e)}"}
 
 # 如果需要自定义天数，可以添加一个新的模型
 custom_verification_code_model = payment_ns.model('CustomVerificationCode', {
     'days': fields.Integer(required=True, description='Custom membership duration in days')
 })
 
-# 添加自定义天数的API（可选）
 @payment_ns.route('/generate-custom-code')
 class GenerateCustomVerificationCode(Resource):
     @jwt_required()
@@ -669,44 +286,11 @@ class GenerateCustomVerificationCode(Resource):
     def post(self):
         """Generate a verification code with custom duration in days"""
         try:
-            data = request.json
-            days = data.get('days')
-
+            days = request.json.get('days')
             if not days or not isinstance(days, int) or days <= 0:
                 return {"error": "Invalid days specified. Must be a positive integer."}, 400
-
-            # 生成随机校验码
-            random_part = secrets.token_hex(8)
-            
-            # 创建包含时间戳和会员时长的数据
-            timestamp = datetime.now(timezone.utc).timestamp()
-            duration = f"custom_{days}days"
-            code_data = {
-                'timestamp': timestamp,
-                'duration': duration,
-                'days': days  # 存储实际天数
-            }
-            
-            # 将数据存储到Redis，设置1小时过期
-            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
-            redis_user_client.setex(
-                code_key,
-                VERIFICATION_CODE_EXPIRE_SECONDS,
-                json.dumps(code_data)
-            )
-            
-            # 生成校验码的哈希部分
-            hash_input = f"{random_part}:{duration}:{timestamp}"
-            hash_part = hashlib.sha256(hash_input.encode()).hexdigest()[:8]
-            
-            # 完整的校验码
-            full_code = f"{random_part}-{hash_part}"
-            
-            return {
-                "code": full_code,
-                "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS
-            }, 200
-
+            code = codes.generate_code(f"custom_{days}days", days)
+            return {"code": code, "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS}, 200
         except Exception as e:
             logger.error(f"Error generating custom verification code: {str(e)}")
             return {"error": "An error occurred while generating custom verification code"}, 500

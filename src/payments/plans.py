@@ -3,11 +3,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
-from config import USER_PREFIX
-from core.redis_manager import RedisManager
-
-redis_manager = RedisManager()
-redis_user_client = redis_manager.get_user_client()
+from payments import repository
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +45,8 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
     Returns:
         dict: Updated plan data
     """
-    user_key = f"{USER_PREFIX}{user_email}"
-    
     # 获取用户当前计划
-    user_data = redis_user_client.hgetall(user_key)
+    user_data = repository.get_user_data(user_email)
     current_plan = None
     if 'plan' in user_data:
         try:
@@ -142,12 +136,11 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
 
     # 如果用户获得了付费计划（不是Free），删除quota信息
     if plan_name != 'Free':
-        redis_user_client.hdel(user_key, 'quota')
+        repository.delete_quota(user_email)
         logger.info(f"Deleted quota information for user {user_email} after upgrading to {plan_name} plan")
 
     # 存储计划数据和历史记录到Redis
-    redis_user_client.hset(user_key, 'plan', json.dumps(plan_data))
-    redis_user_client.hset(user_key, 'plan_update_history', json.dumps(update_history))
+    repository.save_plan_and_history(user_email, plan_data, update_history)
 
     return plan_data
 
@@ -176,9 +169,7 @@ def is_plan_valid(user_info):
         return False
 
 def init_quota(user_email):
-    user_key = f"{USER_PREFIX}{user_email}"
-    user_data = redis_user_client.hgetall(user_key)
-    if not user_data:
+    if not repository.user_exists(user_email):
         return {"error": "User not found"}, 404
     quota = {
         "init_time": int(datetime.now(timezone.utc).timestamp() * 1000),
@@ -186,7 +177,7 @@ def init_quota(user_email):
         "videos": [],
         "history": []
     }
-    redis_user_client.hset(user_key, 'quota', json.dumps(quota))
+    repository.save_quota(user_email, quota)
     return quota
 
 def check_dictation_quota(user_id, channel_id, video_id):
@@ -201,8 +192,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
     Returns:
         dict: Dictionary containing quota information
     """
-    user_key = f"{USER_PREFIX}{user_id}"
-    user_data = redis_user_client.hgetall(user_key)
+    user_data = repository.get_user_data(user_id)
     
     # Get user plan information
     plan_info = None
@@ -232,9 +222,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
         except (json.JSONDecodeError, UnicodeDecodeError):
             quota_info = None
     else:
-        quota_info = init_quota(user_id)
-        # Init quota in redis
-        redis_user_client.hset(user_key, "quota", json.dumps(quota_info))
+        quota_info = init_quota(user_id)  # also saves it
         # Calculate end date for display (30 days after cycle start)
         cycle_start_ms = quota_info["cycle_init_time"]
         cycle_start_date = datetime.fromtimestamp(cycle_start_ms / 1000, tz=timezone.utc)
@@ -284,7 +272,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
 
         # Update latesquota in redis
         logger.info(f"Updated quota for user {user_id} to {quota_info}")
-        redis_user_client.hset(user_key, "quota", json.dumps(quota_info))
+        repository.save_quota(user_id, quota_info)
     # Get user's used quota for current cycle
     used_videos = quota_info.get("videos", [])
     used_count = len(used_videos)
@@ -334,8 +322,7 @@ def register_dictation_video(user_id, channel_id, video_id):
     """
     logger.info(f"Registering video for user {user_id}")
     
-    user_key = f"{USER_PREFIX}{user_id}"
-    user_data = redis_user_client.hgetall(user_key)
+    user_data = repository.get_user_data(user_id)
     
     # Get user plan information
     plan_info = None
@@ -418,6 +405,42 @@ def register_dictation_video(user_id, channel_id, video_id):
         quota_info["history"] = history
     
     # Save updated quota information to user record
-    redis_user_client.hset(user_key, "quota", json.dumps(quota_info))
+    repository.save_quota(user_id, quota_info)
     
     return True
+
+def check_expired_plans():
+    """Reset expired non-recurring plans to Free. Run from cron, see jobs/check_expired_plans.py."""
+    try:
+        current_timestamp_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        # Anything 50+ years out is a permanent membership
+        permanent_threshold_ms = current_timestamp_ms + (365 * 50 * 24 * 60 * 60 * 1000)
+        expired_count = 0
+
+        for user_email, plan_raw in repository.iter_user_plans():
+            plan_data = json.loads(plan_raw)
+
+            expire_time_value = plan_data.get('expireTime')
+            if not expire_time_value:
+                continue
+
+            # Handle only millisecond timestamp format
+            if not isinstance(expire_time_value, (int, float)):
+                logger.warning(f"Invalid expireTime format for user {user_email}: expected int/float, got {type(expire_time_value)}")
+                continue
+            expire_timestamp_ms = int(expire_time_value)
+
+            if expire_timestamp_ms > permanent_threshold_ms or current_timestamp_ms <= expire_timestamp_ms:
+                continue
+
+            # if it is a recurring payment and not cancelled, do not change the status
+            if str(plan_data.get('isRecurring')).lower() == 'true' and 'cancelAt' not in plan_data:
+                continue
+
+            repository.save_plan(user_email, {'name': 'Free', 'expireTime': None, 'isRecurring': 'false'})
+            logger.info(f"Plan expired for user {user_email}, reset to Free plan")
+            expired_count += 1
+        return {"message": "Expired plans check completed", "expired": expired_count}
+    except Exception as e:
+        logger.error(f"Error checking expired plans: {str(e)}")
+        return {"error": f"An error occurred while checking expired plans: {str(e)}"}

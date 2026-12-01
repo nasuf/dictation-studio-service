@@ -1,7 +1,7 @@
 import json
 import time
 
-from payments import routes as payment
+from payments import plans as payment_plans
 
 DAY_MS = 86400 * 1000
 
@@ -23,7 +23,7 @@ def test_resets_only_expired_non_recurring_plans(redis):
     for email, plan in plans.items():
         redis.hset(f'user:{email}', 'plan', json.dumps(plan))
 
-    result = payment.check_expired_plans()
+    result = payment_plans.check_expired_plans()
 
     assert result['expired'] == 2
     assert _plan(redis, 'expired@example.test')['name'] == 'Free'

@@ -3,7 +3,7 @@ docker exec dictation-studio-service python -m jobs.reconcile_zpay
 """
 import logging
 
-from payments.zpay import reconcile_pending_zpay_orders
+from payments.zpay_service import reconcile_pending_zpay_orders
 
 logging.basicConfig(level=logging.INFO)
 
