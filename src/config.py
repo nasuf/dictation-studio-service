@@ -15,6 +15,9 @@ REDIS_BLACKLIST_DB = 2
 CHANNEL_PREFIX = "channel:"
 VIDEO_PREFIX = "video:"
 USER_PREFIX = "user:"
+VERIFICATION_CODE_PREFIX = "verification_code:"
+TRANSCRIPT_FILTERS_PREFIX = "transcript_filters:"
+ATTACHMENT_PREFIX = "attachment:"
 
 # JWT Configuration
 JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY', 'your-secret-key')

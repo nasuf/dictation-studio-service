@@ -159,7 +159,7 @@ class Register(Resource):
 
         try:
             # Check if user already exists
-            if redis_user_client.exists(f"user:{email}"):
+            if redis_user_client.exists(f"{USER_PREFIX}{email}"):
                 return {"error": "User with this email already exists"}, 400
 
             # Handle password - check if it's already encrypted from frontend
@@ -193,7 +193,7 @@ class Register(Resource):
                 "language": USER_LANGUAGE_DEFAULT,
                 "created_at": int(datetime.now(timezone.utc).timestamp() * 1000)
             }
-            redis_user_client.hmset(f"user:{email}", {k: v.encode('utf-8') if isinstance(v, str) else v for k, v in user_data.items()})
+            redis_user_client.hmset(f"{USER_PREFIX}{email}", {k: v.encode('utf-8') if isinstance(v, str) else v for k, v in user_data.items()})
 
             # Create JWT token
             access_token = create_access_token(
@@ -237,7 +237,7 @@ class Login(Resource):
             if not all([email, username, avatar]):
                 return {"error": "Username, email and avatar are required"}, 400
 
-            user_key = f"user:{email}"
+            user_key = f"{USER_PREFIX}{email}"
             
             # Get existing user data if it exists
             existing_user = redis_user_client.hgetall(user_key)
@@ -328,7 +328,7 @@ class CheckEmail(Resource):
 
         try:
             # Check if user already exists
-            user_exists = redis_user_client.exists(f"user:{email}")
+            user_exists = redis_user_client.exists(f"{USER_PREFIX}{email}")
 
             if user_exists:
                 logger.info(f"Email check: {email} already exists")
@@ -349,7 +349,7 @@ class Users(Resource):
         """Get all users"""
         try:
             # Get all user keys
-            user_keys = redis_user_client.keys("user:*")
+            user_keys = redis_user_client.keys(f"{USER_PREFIX}*")
             users = []
             for key in user_keys:
                 user_data = redis_user_client.hgetall(key)
@@ -398,7 +398,7 @@ class UserPlan(Resource):
 
             results = []
             for email in emails:
-                user_key = f"user:{email}"
+                user_key = f"{USER_PREFIX}{email}"
                 if not redis_user_client.exists(user_key):
                     logger.warning(f"Attempted to update plan for non-existent user: {email}")
                     results.append({
@@ -458,7 +458,7 @@ class UserRole(Resource):
 
             results = []
             for email in emails:
-                user_key = f"user:{email}"
+                user_key = f"{USER_PREFIX}{email}"
                 if not redis_user_client.exists(user_key):
                     logger.warning(f"Attempted to update role for non-existent user: {email}")
                     results.append({

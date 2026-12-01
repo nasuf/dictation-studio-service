@@ -11,7 +11,8 @@ from config import (
     STRIPE_SUCCESS_URL,
     STRIPE_CANCEL_URL,
     USER_PREFIX,
-    VERIFICATION_CODE_EXPIRE_SECONDS
+    VERIFICATION_CODE_EXPIRE_SECONDS,
+    VERIFICATION_CODE_PREFIX
 )
 from utils import get_plan_name_by_duration, update_user_plan, admin_required
 import secrets
@@ -352,7 +353,7 @@ class GenerateVerificationCode(Resource):
             }
             
             # 将数据存储到Redis，设置1小时过期
-            code_key = f"verification_code:{random_part}"
+            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
             redis_user_client.setex(
                 code_key,
                 VERIFICATION_CODE_EXPIRE_SECONDS,
@@ -403,7 +404,7 @@ class VerifyCode(Resource):
             random_part, hash_part = code.split('-')
             
             # 从Redis获取存储的数据
-            code_key = f"verification_code:{random_part}"
+            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
             stored_data = redis_user_client.get(code_key)
             
             if not stored_data:
@@ -459,7 +460,7 @@ class VerificationCodes(Resource):
             
             # 获取所有校验码
             codes = []
-            for key in redis_user_client.scan_iter(match="verification_code:*"):
+            for key in redis_user_client.scan_iter(match=f"{VERIFICATION_CODE_PREFIX}*"):
                 code_data = redis_user_client.get(key)
                 if code_data:
                     code_info = json.loads(code_data)
@@ -542,7 +543,7 @@ class AssignVerificationCode(Resource):
             random_part, hash_part = code.split('-')
             
             # 从Redis获取存储的数据
-            code_key = f"verification_code:{random_part}"
+            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
             stored_data = redis_user_client.get(code_key)
             
             if not stored_data:
@@ -686,7 +687,7 @@ class GenerateCustomVerificationCode(Resource):
             }
             
             # 将数据存储到Redis，设置1小时过期
-            code_key = f"verification_code:{random_part}"
+            code_key = f"{VERIFICATION_CODE_PREFIX}{random_part}"
             redis_user_client.setex(
                 code_key,
                 VERIFICATION_CODE_EXPIRE_SECONDS,

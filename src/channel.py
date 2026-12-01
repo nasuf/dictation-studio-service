@@ -11,7 +11,7 @@ from flask import request
 from flask_restx import Resource, fields
 from flask_jwt_extended import jwt_required
 
-from config import CHANNEL_PREFIX, LANGUAGE_ALL, VIDEO_PREFIX, VISIBILITY_ALL
+from config import CHANNEL_PREFIX, LANGUAGE_ALL, USER_PREFIX, VIDEO_PREFIX, VISIBILITY_ALL
 from redis_manager import RedisManager
 from service_ns import ns
 from utils import admin_required, get_video_id, parse_srt_file
@@ -579,7 +579,7 @@ class YouTubeVideoDelete(Resource):
                 videos_list.remove(video_id)
                 redis_resource_client.hset(channel_key, 'videos', json.dumps(videos_list))
 
-            for user_key in redis_user_client.scan_iter("user:*"):
+            for user_key in redis_user_client.scan_iter(f"{USER_PREFIX}*"):
                 user_data = redis_user_client.hgetall(user_key)
                 if 'dictation_progress' in user_data:
                     dictation_progress = json.loads(user_data['dictation_progress'])

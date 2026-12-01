@@ -9,7 +9,7 @@ from flask import request, jsonify
 from flask_restx import Resource, fields
 from flask_jwt_extended import jwt_required
 
-from config import VIDEO_PREFIX
+from config import TRANSCRIPT_FILTERS_PREFIX, VIDEO_PREFIX
 from redis_manager import RedisManager
 from service_ns import ns
 from utils import admin_required, download_transcript_from_youtube_transcript_api, get_video_id, parse_srt_file
@@ -708,7 +708,7 @@ class TranscriptFilters(Resource):
                 return {"error": "Filters list is required"}, 400
 
             # Save filters to Redis using channel-specific key
-            filters_key = f"transcript_filters:{channel_id}"
+            filters_key = f"{TRANSCRIPT_FILTERS_PREFIX}{channel_id}"
             redis_resource_client.set(filters_key, json.dumps(filters))
             
             logger.info(f"Saved {len(filters)} transcript filters for channel {channel_id}")
@@ -726,7 +726,7 @@ class TranscriptFilters(Resource):
     def get(self, channel_id):
         """Get transcript filters for a channel"""
         try:
-            filters_key = f"transcript_filters:{channel_id}"
+            filters_key = f"{TRANSCRIPT_FILTERS_PREFIX}{channel_id}"
             filters_json = redis_resource_client.get(filters_key)
             
             if filters_json:

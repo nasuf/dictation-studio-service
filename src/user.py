@@ -3,7 +3,7 @@ from flask_restx import Namespace, Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 import json
 import logging
-from config import CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
+from config import ATTACHMENT_PREFIX, CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from datetime import datetime, timezone, timedelta
 import time
 from utils import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video, require_admin_role, check_admin_role, admin_required
@@ -1172,7 +1172,7 @@ class UserFeedback(Resource):
                         # Generate a unique id for the image
                         img_id = str(uuid.uuid4())
                         # Store using dedicated attachment client (no need to switch databases)
-                        redis_resource_client.set(f'attachment:{img_id}', data_url)
+                        redis_resource_client.set(f'{ATTACHMENT_PREFIX}{img_id}', data_url)
                         image_ids.append(img_id)
             
             # Use epoch UTC milliseconds for timestamp
@@ -1230,7 +1230,7 @@ class UserFeedback(Resource):
                     image_urls = []
                     for img_id in fb['images']:
                         try:
-                            data_url = redis_resource_client.get(f'attachment:{img_id}')
+                            data_url = redis_resource_client.get(f'{ATTACHMENT_PREFIX}{img_id}')
                             if data_url:
                                 image_urls.append(data_url)
                         except Exception as e:
@@ -1327,7 +1327,7 @@ class AdminSendFeedback(Resource):
                         mime_type = file.content_type or 'application/octet-stream'
                         data_url = f"data:{mime_type};base64,{base64_content}"
                         img_id = str(uuid.uuid4())
-                        redis_resource_client.set(f'attachment:{img_id}', data_url)
+                        redis_resource_client.set(f'{ATTACHMENT_PREFIX}{img_id}', data_url)
                         image_ids.append(img_id)
 
             # Use epoch UTC milliseconds for timestamp
