@@ -232,10 +232,10 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
             # Handle only millisecond timestamp format
             if isinstance(expire_time_value, (int, float)):
                 current_expire_timestamp_ms = int(expire_time_value)
-                current_expire_time = datetime.fromtimestamp(current_expire_timestamp_ms / 1000)
+                current_expire_time = datetime.fromtimestamp(current_expire_timestamp_ms / 1000, tz=timezone.utc)
             else:
                 raise ValueError(f"Invalid expireTime format: expected int/float, got {type(expire_time_value)}")
-                
+
             # 如果当前计划未过期，从当前过期时间开始累加
             if current_expire_time > now:
                 new_expire_time = current_expire_time + timedelta(days=duration)

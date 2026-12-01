@@ -40,6 +40,8 @@ STRIPE_SUCCESS_URL = os.getenv('STRIPE_SUCCESS_URL')
 STRIPE_CANCEL_URL = os.getenv('STRIPE_CANCEL_URL')
 
 # ZPAY Configuration
+ZPAY_PID = os.getenv('ZPAY_PID')
+ZPAY_KEY = os.getenv('ZPAY_KEY')
 ZPAY_NOTIFY_URL = os.getenv('ZPAY_NOTIFY_URL')
 ZPAY_RETURN_URL = os.getenv('ZPAY_RETURN_URL')
 

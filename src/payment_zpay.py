@@ -1,32 +1,31 @@
-from flask import request, make_response, jsonify
+from flask import request, make_response
 from flask_restx import Namespace, Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 import hashlib
+import hmac
 import json
 import logging
 import requests
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
 from config import (
     USER_PREFIX,
-    PAYMENT_MAX_RETRY_ATTEMPTS,
-    PAYMENT_RETRY_DELAY_SECONDS,
-    PAYMENT_RETRY_KEY_EXPIRE_SECONDS,
+    ZPAY_PID,
+    ZPAY_KEY,
     ZPAY_NOTIFY_URL,
     ZPAY_RETURN_URL
 )
-from utils import update_user_plan, get_plan_name_by_duration
-from celery import shared_task
+from utils import update_user_plan
 from redis_manager import RedisManager
 
 # Configure logging
 logger = logging.getLogger(__name__)
 
-# ZPAY Configuration
+# ZPAY Configuration (PID and KEY come from the environment, see config.py)
 ZPAY_BASE_URL = "https://zpayz.cn"
-ZPAY_PID = "2025032310362328"
-ZPAY_KEY = "kR4VkjRaDnP3VI3zYmPQYwgwfO0rbbKn"
 ZPAY_SUBMIT_URL = f"{ZPAY_BASE_URL}/submit.php"
 ZPAY_API_URL = f"{ZPAY_BASE_URL}/api.php"
 
@@ -41,6 +40,18 @@ ORDER_STATUS_PENDING = "pending"
 ORDER_STATUS_PAID = "paid"
 ORDER_STATUS_FAILED = "failed"
 ORDER_STATUS_EXPIRED = "expired"
+
+# Unpaid orders are kept long enough for a late payment to still be reconciled
+PENDING_ORDER_EXPIRE_SECONDS = 86400 * 2
+ORDER_LOCK_SECONDS = 30
+
+# Delete the lock only if it still holds our token
+RELEASE_LOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 # Payment type mapping
 ZPAY_PAYMENT_TYPES = {
@@ -76,29 +87,39 @@ def generate_order_id() -> str:
     random_part = secrets.token_hex(4).upper()
     return f"DS_ZPAY_{timestamp}_{random_part}"
 
-def generate_zpay_signature(params: dict, key: str) -> str:
+def zpay_configured() -> bool:
+    return bool(ZPAY_PID and ZPAY_KEY)
+
+def generate_zpay_signature(params: dict, key: str | None) -> str:
     """Generate ZPAY signature using MD5"""
-    # Sort parameters by key name (ASCII order)
-    sorted_params = sorted(params.items())
-    
+    # Sort parameters by key name (ASCII order), skipping empty values as ZPAY does
+    sorted_params = sorted((k, v) for k, v in params.items() if v not in (None, ''))
+
     # Build query string
     query_string = '&'.join([f"{k}={v}" for k, v in sorted_params])
-    
+
     # Add key and generate MD5 hash
-    sign_string = query_string + key
+    sign_string = query_string + (key or "")
     signature = hashlib.md5(sign_string.encode('utf-8')).hexdigest()
-    
+
     return signature
 
-def verify_zpay_signature(params: dict, key: str, received_sign: str) -> bool:
+def verify_zpay_signature(params: dict, key: str | None, received_sign: str) -> bool:
     """Verify ZPAY callback signature"""
     # Remove sign and sign_type from params
     filtered_params = {k: v for k, v in params.items() if k not in ['sign', 'sign_type']}
-    
+
     # Generate expected signature
     expected_sign = generate_zpay_signature(filtered_params, key)
-    
-    return expected_sign.lower() == received_sign.lower()
+
+    return hmac.compare_digest(expected_sign.lower(), received_sign.lower())
+
+def amounts_match(expected, received) -> bool:
+    """Compare money values numerically so '19' and '19.00' are equal"""
+    try:
+        return Decimal(str(expected)) == Decimal(str(received))
+    except (InvalidOperation, TypeError):
+        return False
 
 def get_zpay_order_data(order_id: str) -> dict:
     """Get order data from Redis"""
@@ -133,15 +154,42 @@ def store_zpay_order_data(order_id: str, order_data: dict):
         else:
             redis_data[k] = str(v)
     
-    # Store with 24 hour expiration
     redis_user_client.hset(order_key, mapping=redis_data)
-    redis_user_client.expire(order_key, 86400)  # 24 hours
+    if order_data.get('status') == ORDER_STATUS_PAID:
+        # Paid orders are payment records, keep them permanently
+        redis_user_client.persist(order_key)
+    else:
+        redis_user_client.expire(order_key, PENDING_ORDER_EXPIRE_SECONDS)
 
 def add_order_to_user(user_email: str, order_id: str):
     """Add order ID to user's order list"""
     user_orders_key = f"{ZPAY_USER_ORDERS_PREFIX}{user_email}"
     redis_user_client.lpush(user_orders_key, order_id)
-    redis_user_client.expire(user_orders_key, 86400 * 30)  # 30 days
+    redis_user_client.persist(user_orders_key)
+
+def acquire_order_lock(order_id: str):
+    """Acquire the per-order processing lock, returns the lock token or None"""
+    token = secrets.token_hex(8)
+    lock_key = f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}"
+    if redis_user_client.set(lock_key, token, nx=True, ex=ORDER_LOCK_SECONDS):
+        return token
+    return None
+
+def release_order_lock(order_id: str, token: str):
+    """Release the lock only if this caller still owns it"""
+    lock_key = f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}"
+    redis_user_client.eval(RELEASE_LOCK_SCRIPT, 1, lock_key, token)
+
+def plan_already_granted(user_email: str, order_id: str) -> bool:
+    """Check the user's plan history for a grant from this order"""
+    history_raw = redis_user_client.hget(f"{USER_PREFIX}{user_email}", 'plan_update_history')
+    if not history_raw:
+        return False
+    try:
+        history = json.loads(history_raw)
+    except json.JSONDecodeError:
+        return False
+    return any(record.get('order_id') == order_id for record in history if isinstance(record, dict))
 
 @payment_zpay_ns.route('/create-order')
 class CreateZPayOrder(Resource):
@@ -159,9 +207,13 @@ class CreateZPayOrder(Resource):
     def post(self):
         """Create ZPAY payment order"""
         try:
+            if not zpay_configured():
+                logger.error("ZPAY_PID / ZPAY_KEY not configured")
+                return {"error": "Payment is temporarily unavailable"}, 503
+
             user_email = get_jwt_identity()
             data = request.json
-            
+
             plan_name = data.get('plan')
             duration = data.get('duration')
             pay_type = data.get('payType')
@@ -203,13 +255,9 @@ class CreateZPayOrder(Resource):
             signature = generate_zpay_signature(zpay_params, ZPAY_KEY)
             
             # Build payment URL
-            query_params = []
-            for k, v in zpay_params.items():
-                query_params.append(f"{k}={v}")
-            query_params.append(f"sign={signature}")
-            query_params.append("sign_type=MD5")
-            
-            payment_url = f"{ZPAY_SUBMIT_URL}?" + "&".join(query_params)
+            # Send exactly the parameters that were signed (empty values are skipped)
+            signed_params = {k: v for k, v in zpay_params.items() if v not in (None, '')}
+            payment_url = f"{ZPAY_SUBMIT_URL}?" + urlencode({**signed_params, 'sign': signature, 'sign_type': 'MD5'})
             
             # Store order data
             order_data = {
@@ -244,6 +292,59 @@ class CreateZPayOrder(Resource):
             logger.error(f"Error creating ZPAY order: {str(e)}")
             return {"error": "An error occurred while creating payment order"}, 500
 
+def grant_paid_order(order_id: str, trade_no: str, paid_money, source: str) -> dict:
+    """
+    Single entry point for turning a paid ZPAY order into a plan.
+    Used by the notify callback, the order-status check and the reconcile script.
+    The order is only marked paid after the plan update succeeds, so a failure
+    leaves it pending and ZPAY's callback retries (or reconcile) can finish it.
+    """
+    token = acquire_order_lock(order_id)
+    if not token:
+        return {"success": False, "error": "Payment already being processed"}
+
+    try:
+        order_data = get_zpay_order_data(order_id)
+        if not order_data:
+            return {"success": False, "error": "Order not found"}
+
+        if order_data.get('status') == ORDER_STATUS_PAID:
+            logger.info(f"Order {order_id} already processed")
+            return {"success": True, "message": "Already processed"}
+
+        expected_amount = order_data.get('amount')
+        if not amounts_match(expected_amount, paid_money):
+            logger.error(f"Amount mismatch for order {order_id}: expected {expected_amount}, received {paid_money}")
+            return {"success": False, "error": "Amount mismatch"}
+
+        # Guards against granting twice if a previous attempt updated the plan
+        # but failed before the order was saved as paid
+        if not plan_already_granted(order_data['user_email'], order_id):
+            try:
+                plan_data = update_user_plan(
+                    order_data['user_email'],
+                    order_data['plan_name'],
+                    int(order_data['duration']),
+                    False,  # ZPAY doesn't support recurring payments
+                    from_order=order_id
+                )
+            except Exception as e:
+                logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
+                return {"success": False, "error": "Plan update failed"}
+            order_data['plan_update_result'] = plan_data
+            logger.info(f"Updated plan for user {order_data['user_email']} from order {order_id} ({source}): {plan_data}")
+
+        order_data['status'] = ORDER_STATUS_PAID
+        order_data['trade_no'] = trade_no or ''
+        order_data['paid_at'] = int(datetime.now(timezone.utc).timestamp() * 1000)
+        order_data['paid_source'] = source
+        store_zpay_order_data(order_id, order_data)
+
+        return {"success": True}
+
+    finally:
+        release_order_lock(order_id, token)
+
 @payment_zpay_ns.route('/notify')
 class ZPayNotify(Resource):
     @payment_zpay_ns.doc(
@@ -256,132 +357,56 @@ class ZPayNotify(Resource):
     )
     def get(self):
         """Handle ZPAY payment notification callback"""
-        logger.info(f"Received ZPAY callback: {request.args.to_dict()}")
-        
+        callback_data = request.args.to_dict()
+        logger.info(f"Received ZPAY callback for order {callback_data.get('out_trade_no')}, status {callback_data.get('trade_status')}")
+
         try:
-            # Get callback data (query parameters)
-            callback_data = request.args.to_dict()
-            
+            if not zpay_configured():
+                logger.error("ZPAY_PID / ZPAY_KEY not configured")
+                return make_response("fail", 500)
+
             # Validate required fields
-            required_fields = ['trade_no', 'out_trade_no', 'type', 'name', 'money', 'trade_status', 'sign', 'sign_type']
+            required_fields = ['pid', 'trade_no', 'out_trade_no', 'type', 'name', 'money', 'trade_status', 'sign', 'sign_type']
             missing_fields = [field for field in required_fields if field not in callback_data]
             if missing_fields:
                 logger.error(f"Missing required fields: {missing_fields}")
-                return make_response("fail", 500)  # Return plain text response
-            
-            # Remove sign and sign_type for signature verification
-            received_sign = callback_data.pop('sign', '')
-            callback_data.pop('sign_type', '')
-            
-            # Sort parameters by key name (ASCII order)
-            sorted_params = sorted(callback_data.items())
-            
-            # Build query string (exclude empty values)
-            query_string = '&'.join([f"{k}={v}" for k, v in sorted_params if v])
-            
-            # Add key and generate MD5 hash
-            sign_string = query_string + ZPAY_KEY
-            expected_sign = hashlib.md5(sign_string.encode('utf-8')).hexdigest()
-            
-            # Verify signature
-            if expected_sign.lower() != received_sign.lower():
-                logger.error("Invalid ZPAY callback signature")
-                logger.error(f"Expected: {expected_sign}, Received: {received_sign}")
-                logger.error(f"Sign string: {sign_string}")
-                return make_response("fail", 500)  # Return plain text response
-            
-            # Extract data
+                return make_response("fail", 400)
+
+            if callback_data.get('pid') != ZPAY_PID:
+                logger.error(f"ZPAY callback pid mismatch: {callback_data.get('pid')}")
+                return make_response("fail", 400)
+
+            received_sign = callback_data.get('sign', '')
+            if not verify_zpay_signature(callback_data, ZPAY_KEY, received_sign):
+                logger.error(f"Invalid ZPAY callback signature for order {callback_data.get('out_trade_no')}")
+                return make_response("fail", 400)
+
             trade_no = callback_data.get('trade_no')
             out_trade_no = callback_data.get('out_trade_no')
             trade_status = callback_data.get('trade_status')
-            money = callback_data.get('money')
-            
-            # Check if payment is successful
+
             if trade_status != 'TRADE_SUCCESS':
                 logger.warning(f"Payment not successful for order {out_trade_no}, status: {trade_status}")
-                # Update order status to failed if payment failed
                 order_data = get_zpay_order_data(out_trade_no)
-                if order_data:
+                # Never downgrade an order that is already paid
+                if order_data and order_data.get('status') == ORDER_STATUS_PENDING:
                     order_data['status'] = ORDER_STATUS_FAILED
                     store_zpay_order_data(out_trade_no, order_data)
                 return make_response("success", 200)  # Return success to stop retries
-            
-            # Process payment with idempotency
-            result = process_zpay_payment_idempotent(out_trade_no, trade_no, callback_data)
-            
+
+            result = grant_paid_order(out_trade_no, trade_no, callback_data.get('money'), 'notify')
+
             if result['success']:
                 logger.info(f"Successfully processed ZPAY payment for order: {out_trade_no}")
-                return make_response("success", 200)  # Return plain text success
-            else:
-                logger.error(f"Failed to process ZPAY payment: {result['error']}")
-                return make_response("fail", 500)  # Return plain text response
-                
+                return make_response("success", 200)
+
+            # A non-success reply makes ZPAY retry the notification later
+            logger.error(f"Failed to process ZPAY payment for order {out_trade_no}: {result['error']}")
+            return make_response("fail", 500)
+
         except Exception as e:
             logger.error(f"Error processing ZPAY callback: {str(e)}")
-            return make_response("fail", 500)  # Return plain text response
-
-def process_zpay_payment_idempotent(order_id: str, trade_no: str, callback_data: dict) -> dict:
-    """Process ZPAY payment with idempotency"""
-    lock_key = f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}"
-    
-    try:
-        # Try to acquire lock (30 second timeout)
-        if not redis_user_client.set(lock_key, "1", nx=True, ex=30):
-            return {"success": False, "error": "Payment already being processed"}
-        
-        # Get order data
-        order_data = get_zpay_order_data(order_id)
-        if not order_data:
-            return {"success": False, "error": "Order not found"}
-        
-        # Check if already processed
-        if order_data.get('status') == ORDER_STATUS_PAID:
-            logger.info(f"Order {order_id} already processed")
-            return {"success": True, "message": "Already processed"}
-        
-        # Validate amount
-        expected_amount = order_data.get('amount')
-        received_amount = callback_data.get('money')
-        if expected_amount != received_amount:
-            logger.error(f"Amount mismatch for order {order_id}: expected {expected_amount}, received {received_amount}")
-            return {"success": False, "error": "Amount mismatch"}
-        
-        # Update order status BEFORE updating user plan
-        order_data['status'] = ORDER_STATUS_PAID
-        order_data['trade_no'] = trade_no
-        order_data['paid_at'] = int(datetime.now(timezone.utc).timestamp() * 1000)
-        order_data['callback_data'] = callback_data
-        
-        store_zpay_order_data(order_id, order_data)
-        
-        # Update user plan
-        try:
-            plan_data = update_user_plan(
-                order_data['user_email'],
-                order_data['plan_name'],
-                int(order_data['duration']),
-                False  # ZPAY doesn't support recurring payments
-            )
-            
-            order_data['plan_update_result'] = plan_data
-            store_zpay_order_data(order_id, order_data)
-            
-            logger.info(f"Successfully updated plan for user {order_data['user_email']}: {plan_data}")
-            
-        except Exception as e:
-            logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
-            # Store failed update for retry
-            store_failed_zpay_update(order_id, order_data, str(e))
-            # Start background retry task
-            retry_zpay_order_processing.apply_async(args=[order_id])
-            # Still return success since payment was processed
-            return {"success": True}
-        
-        return {"success": True}
-        
-    finally:
-        # Release lock
-        redis_user_client.delete(lock_key)
+            return make_response("fail", 500)
 
 @payment_zpay_ns.route('/order-status/<string:order_id>')
 class ZPayOrderStatus(Resource):
@@ -399,39 +424,20 @@ class ZPayOrderStatus(Resource):
         """Get ZPAY order status"""
         try:
             user_email = get_jwt_identity()
-            
-            # Get order data
+
             order_data = get_zpay_order_data(order_id)
-            if not order_data:
+            if not order_data or order_data.get('user_email') != user_email:
                 return {"error": "Order not found"}, 404
-            
-            # Verify order belongs to user
-            if order_data.get('user_email') != user_email:
-                return {"error": "Order not found"}, 404
-            
-            # If order is still pending, try to query ZPAY for latest status
+
+            # If the callback has not arrived yet, ask ZPAY directly
             if order_data.get('status') == ORDER_STATUS_PENDING:
                 zpay_status = query_zpay_order_status(order_id)
                 if zpay_status and zpay_status.get('status') == 'paid':
-                    # Update local status
-                    order_data['status'] = ORDER_STATUS_PAID
-                    order_data['trade_no'] = zpay_status.get('trade_no')
-                    order_data['paid_at'] = int(datetime.now(timezone.utc).timestamp() * 1000)
-                    store_zpay_order_data(order_id, order_data)
-                    
-                    # Update user plan
-                    try:
-                        plan_data = update_user_plan(
-                            order_data['user_email'],
-                            order_data['plan_name'],
-                            int(order_data['duration']),
-                            False
-                        )
-                        order_data['plan_update_result'] = plan_data
-                        store_zpay_order_data(order_id, order_data)
-                    except Exception as e:
-                        logger.error(f"Error updating user plan during status check: {str(e)}")
-            
+                    result = grant_paid_order(order_id, zpay_status.get('trade_no'), zpay_status.get('money'), 'status_check')
+                    if not result['success']:
+                        logger.error(f"Failed to grant order {order_id} during status check: {result['error']}")
+                    order_data = get_zpay_order_data(order_id)
+
             # Get updated user info if payment is successful
             user_info = None
             if order_data.get('status') == ORDER_STATUS_PAID:
@@ -445,7 +451,7 @@ class ZPayOrderStatus(Resource):
                                 user_info[k] = json.loads(v)
                             except json.JSONDecodeError:
                                 user_info[k] = v
-            
+
             return {
                 "orderId": order_id,
                 "status": order_data.get('status'),
@@ -457,31 +463,59 @@ class ZPayOrderStatus(Resource):
                 "paidAt": order_data.get('paid_at'),
                 "userInfo": user_info
             }, 200
-            
+
         except Exception as e:
             logger.error(f"Error getting order status: {str(e)}")
             return {"error": "An error occurred while getting order status"}, 500
 
-def query_zpay_order_status(order_id: str) -> dict:
-    """Query order status from ZPAY API"""
+def query_zpay_order_status(order_id: str) -> dict | None:
+    """Query order status from ZPAY API. ZPAY reports payment as status=1."""
+    if not zpay_configured():
+        return None
     try:
-        url = f"{ZPAY_API_URL}?act=order&pid={ZPAY_PID}&key={ZPAY_KEY}&out_trade_no={order_id}"
-        response = requests.get(url, timeout=10)
-        
+        response = requests.get(
+            ZPAY_API_URL,
+            params={'act': 'order', 'pid': ZPAY_PID, 'key': ZPAY_KEY, 'out_trade_no': order_id},
+            timeout=10
+        )
+
         if response.status_code == 200:
             result = response.json()
-            if result.get('code') == 1:
+            if str(result.get('code')) == '1':
                 return {
-                    'status': 'paid' if result.get('trade_status') == 'TRADE_SUCCESS' else 'pending',
+                    'status': 'paid' if str(result.get('status')) == '1' else 'pending',
                     'trade_no': result.get('trade_no'),
                     'money': result.get('money')
                 }
-        
+
         return None
-        
+
     except Exception as e:
-        logger.error(f"Error querying ZPAY order status: {str(e)}")
+        logger.error(f"Error querying ZPAY order status for {order_id}: {str(e)}")
         return None
+
+def list_user_orders(user_email: str) -> list:
+    """Collect a user's ZPAY orders, newest first"""
+    user_orders_key = f"{ZPAY_USER_ORDERS_PREFIX}{user_email}"
+    order_ids = redis_user_client.lrange(user_orders_key, 0, -1)
+
+    orders = []
+    for order_id in order_ids:
+        order_data = get_zpay_order_data(order_id)
+        if order_data:
+            orders.append({
+                "orderId": order_id,
+                "status": order_data.get('status'),
+                "planName": order_data.get('plan_name'),
+                "duration": order_data.get('duration'),
+                "amount": order_data.get('amount'),
+                "payType": order_data.get('pay_type'),
+                "createdAt": order_data.get('created_at'),
+                "paidAt": order_data.get('paid_at')
+            })
+
+    orders.sort(key=lambda x: int(x.get('createdAt') or 0), reverse=True)
+    return orders
 
 @payment_zpay_ns.route('/orders')
 class ZPayUserOrders(Resource):
@@ -497,35 +531,8 @@ class ZPayUserOrders(Resource):
     def get(self):
         """Get user ZPAY orders"""
         try:
-            user_email = get_jwt_identity()
-            
-            # Get user's order IDs
-            user_orders_key = f"{ZPAY_USER_ORDERS_PREFIX}{user_email}"
-            order_ids = redis_user_client.lrange(user_orders_key, 0, -1)
-            
-            orders = []
-            for order_id in order_ids:
-                order_data = get_zpay_order_data(order_id)
-                if order_data:
-                    orders.append({
-                        "orderId": order_id,
-                        "status": order_data.get('status'),
-                        "planName": order_data.get('plan_name'),
-                        "duration": order_data.get('duration'),
-                        "amount": order_data.get('amount'),
-                        "payType": order_data.get('pay_type'),
-                        "createdAt": order_data.get('created_at'),
-                        "paidAt": order_data.get('paid_at')
-                    })
-            
-            # Sort by creation time (newest first)
-            orders.sort(key=lambda x: x.get('createdAt', ''), reverse=True)
-            
-            return {
-                "orders": orders,
-                "count": len(orders)
-            }, 200
-            
+            orders = list_user_orders(get_jwt_identity())
+            return {"orders": orders, "count": len(orders)}, 200
         except Exception as e:
             logger.error(f"Error getting user orders: {str(e)}")
             return {"error": "An error occurred while getting orders"}, 500
@@ -544,157 +551,41 @@ class ZPayPaymentHistory(Resource):
     def get(self):
         """Get all ZPAY payment history for the current user"""
         try:
-            user_email = get_jwt_identity()
-            user_orders_key = f"{ZPAY_USER_ORDERS_PREFIX}{user_email}"
-            order_ids = redis_user_client.lrange(user_orders_key, 0, -1)
-            orders = []
-            for order_id in order_ids:
-                order_data = get_zpay_order_data(order_id)
-                if order_data:
-                    orders.append({
-                        "orderId": order_id,
-                        "status": order_data.get('status'),
-                        "planName": order_data.get('plan_name'),
-                        "duration": order_data.get('duration'),
-                        "amount": order_data.get('amount'),
-                        "payType": order_data.get('pay_type'),
-                        "createdAt": order_data.get('created_at'),
-                        "paidAt": order_data.get('paid_at')
-                    })
-            # Sort by creation time (newest first)
-            orders.sort(key=lambda x: x.get('createdAt', ''), reverse=True)
+            orders = list_user_orders(get_jwt_identity())
             return {"orders": orders, "count": len(orders)}, 200
         except Exception as e:
             logger.error(f"Error getting user payment history: {str(e)}")
             return {"error": "An error occurred while getting payment history"}, 500
 
-# Background tasks
-def store_failed_zpay_update(order_id: str, order_data: dict, error: str, retry_count: int = 0):
-    """Store failed ZPAY update for retry"""
-    try:
-        failed_update = {
-            'order_id': order_id,
-            'user_email': order_data['user_email'],
-            'plan_name': order_data['plan_name'],
-            'duration': order_data['duration'],
-            'error': str(error),
-            'retry_count': retry_count,
-            'timestamp': int(datetime.now(timezone.utc).timestamp() * 1000),
-            'next_retry': int((datetime.now(timezone.utc) + timedelta(seconds=PAYMENT_RETRY_DELAY_SECONDS)).timestamp() * 1000)
-        }
-        
-        key = f"failed_zpay_update:{order_id}"
-        redis_user_client.setex(
-            key,
-            PAYMENT_RETRY_KEY_EXPIRE_SECONDS,
-            json.dumps(failed_update)
-        )
-        
-        logger.error(f"Stored failed ZPAY update for order {order_id}, retry count: {retry_count}")
-    except Exception as e:
-        logger.error(f"Error storing failed ZPAY update: {str(e)}")
+def reconcile_pending_zpay_orders() -> dict:
+    """
+    Ask ZPAY about every pending order and grant the ones that were paid.
+    Covers lost callbacks and failed plan updates. Run periodically from cron
+    on the host via `docker exec dictation-studio-service python reconcile_zpay.py`.
+    """
+    checked = granted = 0
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-@shared_task(bind=True, max_retries=PAYMENT_MAX_RETRY_ATTEMPTS)
-def retry_zpay_order_processing(self, order_id: str):
-    """Background task to retry failed ZPAY order processing"""
-    try:
-        failed_key = f"failed_zpay_update:{order_id}"
-        failed_data = redis_user_client.get(failed_key)
-        
-        if not failed_data:
-            logger.info(f"No failed ZPAY update found for order {order_id}")
-            return
-        
-        failed_update = json.loads(failed_data)
-        retry_count = failed_update.get('retry_count', 0)
-        
-        if retry_count >= PAYMENT_MAX_RETRY_ATTEMPTS:
-            logger.error(f"Max retries reached for ZPAY order {order_id}")
-            return
-        
+    for key in redis_user_client.scan_iter(match=f"{ZPAY_ORDER_PREFIX}*"):
+        order_data = redis_user_client.hgetall(key)
+        order_id = order_data.get('order_id')
+        if not order_id or order_data.get('status') != ORDER_STATUS_PENDING:
+            continue
+
+        checked += 1
         try:
-            # Retry updating user plan
-            plan_data = update_user_plan(
-                failed_update['user_email'],
-                failed_update['plan_name'],
-                int(failed_update['duration']),
-                False
-            )
-            
-            # Update successful, delete failed record
-            redis_user_client.delete(failed_key)
-            
-            # Update order data with successful plan update
-            order_data = get_zpay_order_data(order_id)
-            if order_data:
-                order_data['plan_update_result'] = plan_data
-                store_zpay_order_data(order_id, order_data)
-            
-            logger.info(f"ZPAY retry successful for order {order_id}")
-            
+            zpay_status = query_zpay_order_status(order_id)
+            if zpay_status and zpay_status.get('status') == 'paid':
+                result = grant_paid_order(order_id, zpay_status.get('trade_no'), zpay_status.get('money'), 'reconcile')
+                if result['success']:
+                    granted += 1
+                    logger.info(f"Reconciled paid ZPAY order {order_id}")
+                else:
+                    logger.error(f"Failed to reconcile ZPAY order {order_id}: {result['error']}")
+            elif now_ms - int(order_data.get('created_at') or now_ms) > PENDING_ORDER_EXPIRE_SECONDS * 1000 // 2:
+                # Unpaid for a day: mark expired, the key itself expires a day later
+                redis_user_client.hset(key, 'status', ORDER_STATUS_EXPIRED)
         except Exception as e:
-            # Update failed record and schedule next retry
-            store_failed_zpay_update(
-                order_id,
-                failed_update,
-                str(e),
-                retry_count + 1
-            )
-            
-            # If not reached max retries, schedule next retry
-            if retry_count + 1 < PAYMENT_MAX_RETRY_ATTEMPTS:
-                self.retry(countdown=PAYMENT_RETRY_DELAY_SECONDS)
-                
-    except Exception as e:
-        logger.error(f"Error in ZPAY retry task: {str(e)}")
-        if self.request.retries < PAYMENT_MAX_RETRY_ATTEMPTS:
-            self.retry(countdown=PAYMENT_RETRY_DELAY_SECONDS)
+            logger.error(f"Error reconciling ZPAY order {order_id}: {str(e)}")
 
-@shared_task(name="sync_pending_zpay_orders")
-def sync_pending_zpay_orders():
-    """Sync pending ZPAY orders status"""
-    try:
-        # Find all pending orders
-        pattern = f"{ZPAY_ORDER_PREFIX}*"
-        pending_orders = []
-        
-        for key in redis_user_client.scan_iter(match=pattern):
-            order_data = redis_user_client.hgetall(key)
-            if order_data.get('status') == ORDER_STATUS_PENDING:
-                order_id = order_data.get('order_id')
-                if order_id:
-                    pending_orders.append(order_id)
-        
-        logger.info(f"Found {len(pending_orders)} pending ZPAY orders to sync")
-        
-        # Query status for each pending order
-        for order_id in pending_orders:
-            try:
-                zpay_status = query_zpay_order_status(order_id)
-                if zpay_status and zpay_status.get('status') == 'paid':
-                    # Process the payment
-                    order_data = get_zpay_order_data(order_id)
-                    if order_data:
-                        # Simulate callback data for processing
-                        callback_data = {
-                            'trade_no': zpay_status.get('trade_no'),
-                            'out_trade_no': order_id,
-                            'money': zpay_status.get('money'),
-                            'trade_status': 'TRADE_SUCCESS'
-                        }
-                        
-                        result = process_zpay_payment_idempotent(order_id, zpay_status.get('trade_no'), callback_data)
-                        if result['success']:
-                            logger.info(f"Successfully synced payment for order {order_id}")
-                        else:
-                            logger.error(f"Failed to sync payment for order {order_id}: {result['error']}")
-                            
-            except Exception as e:
-                logger.error(f"Error syncing order {order_id}: {str(e)}")
-                continue
-        
-        return {"message": f"Synced {len(pending_orders)} pending orders"}
-        
-    except Exception as e:
-        logger.error(f"Error syncing pending ZPAY orders: {str(e)}")
-        return {"error": f"An error occurred while syncing orders: {str(e)}"} 
+    return {"checked": checked, "granted": granted}
