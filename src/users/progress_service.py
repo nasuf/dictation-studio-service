@@ -1,0 +1,238 @@
+"""Dictation progress, practice duration and usage statistics."""
+import json
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+
+from users import repository
+from users.errors import UserError
+
+logger = logging.getLogger(__name__)
+
+EMPTY_DURATION_DATA = '{"duration": 0, "channels": {}, "date": {}}'
+
+
+def _require_user(email):
+    user_data = repository.get_user_data(email)
+    if not user_data:
+        raise UserError("User not found", 404)
+    return user_data
+
+
+def _today_start_ms():
+    """Epoch milliseconds for the start of today in UTC, as a string key."""
+    now_utc = datetime.now(timezone.utc)
+    today_start_utc = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
+    return str(int(today_start_utc.timestamp() * 1000))
+
+
+def save_progress(user_email, progress_data):
+    """Store progress for one video and add the practice duration to every counter."""
+    channel_id = progress_data['channelId']
+    video_id = progress_data['videoId']
+    if not repository.video_exists(channel_id, video_id):
+        raise UserError("Video not found", 404)
+    user_data = _require_user(user_email)
+
+    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
+    dictation_progress[f"{channel_id}:{video_id}"] = {
+        'userInput': progress_data['userInput'],
+        'currentTime': progress_data['currentTime'],
+        'overallCompletion': progress_data['overallCompletion']
+    }
+    repository.set_json_field(user_email, 'dictation_progress', dictation_progress)
+
+    duration_data = json.loads(user_data.get('duration_data', EMPTY_DURATION_DATA))
+    duration_increment = progress_data['duration']
+
+    duration_data['duration'] += duration_increment
+
+    channel = duration_data['channels'].setdefault(channel_id, {"duration": 0, "videos": {}})
+    channel['duration'] += duration_increment
+    channel['videos'][video_id] = channel['videos'].get(video_id, 0) + duration_increment
+
+    today = _today_start_ms()
+    duration_data['date'][today] = duration_data['date'].get(today, 0) + duration_increment
+
+    repository.set_json_field(user_email, 'duration_data', duration_data)
+
+    logger.info(f"Updated progress and duration for user: {user_email}, channel: {channel_id}, video: {video_id}")
+    return {
+        "videoDuration": channel['videos'][video_id],
+        "channelTotalDuration": channel['duration'],
+        "totalDuration": duration_data['duration'],
+        "dailyDuration": duration_data['date'][today]
+    }
+
+
+def get_video_progress(user_email, channel_id, video_id):
+    if not repository.video_exists(channel_id, video_id):
+        raise UserError("Video not found", 404)
+    user_data = _require_user(user_email)
+
+    progress = json.loads(user_data.get('dictation_progress', '{}')).get(f"{channel_id}:{video_id}")
+    if not progress:
+        return {"channelId": channel_id, "videoId": video_id, "userInput": "", "currentTime": 0, "overallCompletion": 0}
+
+    logger.info(f"Retrieved dictation progress for user: {user_email}, channel: {channel_id}, video: {video_id}")
+    return {
+        "channelId": channel_id,
+        "videoId": video_id,
+        "userInput": progress['userInput'],
+        "currentTime": progress['currentTime'],
+        "overallCompletion": progress['overallCompletion']
+    }
+
+
+def get_channel_completion(user_email, channel_id):
+    """{video_id: overallCompletion} for every video in the channel, 0 if not started."""
+    if not repository.channel_exists(channel_id):
+        raise UserError("Channel not found", 404)
+    user_data = _require_user(user_email)
+
+    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
+    channel_progress = {}
+    for video_id in repository.iter_channel_video_ids(channel_id):
+        channel_progress[video_id] = dictation_progress.get(f"{channel_id}:{video_id}", {}).get('overallCompletion', 0)
+
+    logger.info(f"Retrieved dictation progress for user: {user_email}, channel: {channel_id}")
+    return channel_progress
+
+
+def get_started_channel_progress(user_email, channel_id):
+    """[{videoId, overallCompletion}] for the videos in the channel the user has progress for."""
+    user_data = _require_user(user_email)
+    channel_progress = []
+    for key, value in json.loads(user_data.get('dictation_progress', '{}')).items():
+        if key.startswith(f"{channel_id}:"):
+            channel_progress.append({'videoId': key.split(':')[1], 'overallCompletion': value['overallCompletion']})
+
+    logger.info(f"Retrieved all dictation progress for user: {user_email}, channel: {channel_id}")
+    return channel_progress
+
+
+def get_all_progress(user_email):
+    """Every video with typed input, joined with channel and video details."""
+    user_data = _require_user(user_email)
+
+    all_progress = []
+    for key, value in json.loads(user_data.get('dictation_progress', '{}')).items():
+        # value['userInput'] could be {}, if so then skip it
+        if not value.get('userInput'):
+            continue
+        channel_id, video_id = key.split(':')
+
+        channel_info = repository.get_channel(channel_id)
+        if not channel_info:
+            continue
+        video_info = repository.get_video(channel_id, video_id)
+        if not video_info:
+            continue
+
+        all_progress.append({
+            'channelId': channel_id,
+            'channelName': channel_info.get('name', channel_id),
+            'videoId': video_id,
+            'videoTitle': video_info.get('title', 'Unknown Title'),
+            'videoLink': video_info.get('link', ''),
+            'overallCompletion': value.get('overallCompletion', 0)
+        })
+    return all_progress
+
+
+def get_durations(user_email):
+    user_data = _require_user(user_email)
+    duration_data = json.loads(user_data.get('duration_data', EMPTY_DURATION_DATA))
+    logger.info(f"Retrieved total and daily durations for user: {user_email}")
+    return {
+        "totalDuration": duration_data.get('duration', 0),
+        "dailyDurations": duration_data.get('date', {})
+    }
+
+
+def init_video_progress(user_email, channel_id, video_id):
+    """Create empty progress for a newly registered video, keeping any existing progress."""
+    user_data = repository.get_user_data(user_email)
+    if not user_data:
+        return
+
+    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
+    progress_key = f"{channel_id}:{video_id}"
+    if progress_key in dictation_progress:
+        return
+
+    dictation_progress[progress_key] = {
+        'userInput': {},  # Empty user input
+        'currentTime': int(time.time() * 1000),  # Current Unix epoch milliseconds
+        'overallCompletion': 0  # 0% completion
+    }
+    repository.set_json_field(user_email, 'dictation_progress', dictation_progress)
+    logger.info(f"Initialized empty dictation progress for user: {user_email}, channel: {channel_id}, video: {video_id}")
+
+
+def get_usage_stats(days):
+    """Daily active users, practice duration and sign-ups for the last `days` days (UTC)."""
+    now_utc = datetime.now(timezone.utc)
+    # From today going back (days-1) days, so exactly `days` days are covered
+    end_date_for_range = now_utc.date()
+    start_date_for_range = end_date_for_range - timedelta(days=days-1)
+    start_date = datetime.combine(start_date_for_range, datetime.min.time()).replace(tzinfo=timezone.utc)
+
+    daily_stats = {}
+    total_active_users = set()
+    total_duration = 0
+    daily_new_users = {}  # Track new user registrations by date
+
+    for user_email, user_data in repository.iter_users():
+        try:
+            if 'created_at' in user_data:
+                try:
+                    created_dt = datetime.fromtimestamp(int(user_data['created_at']) / 1000, tz=timezone.utc)
+                    if start_date <= created_dt <= now_utc:
+                        date_key = created_dt.strftime('%Y-%m-%d')
+                        daily_new_users[date_key] = daily_new_users.get(date_key, 0) + 1
+                except (ValueError, TypeError) as e:
+                    logger.warning(f"Error processing created_at timestamp for {user_email}: {str(e)}")
+
+            if 'duration_data' in user_data:
+                date_data = json.loads(user_data['duration_data']).get('date', {})
+                for date_timestamp_str, duration in date_data.items():
+                    try:
+                        date_dt = datetime.fromtimestamp(int(date_timestamp_str) / 1000, tz=timezone.utc)
+                        if not (start_date <= date_dt <= now_utc):
+                            continue
+                        date_key = date_dt.strftime('%Y-%m-%d')
+                        stats = daily_stats.setdefault(date_key, {'date': date_key, 'activeUsers': set(), 'totalDuration': 0})
+                        # Only count a user as active if they actually practised
+                        if duration > 0:
+                            stats['activeUsers'].add(user_email)
+                            stats['totalDuration'] += duration
+                            total_active_users.add(user_email)
+                            total_duration += duration
+                    except (ValueError, TypeError) as e:
+                        logger.warning(f"Error processing date timestamp {date_timestamp_str}: {str(e)}")
+                        continue
+        except Exception as e:
+            logger.error(f"Error processing user data for {user_email}: {str(e)}")
+            continue
+
+    # Fill in missing dates with zero values
+    current_date = start_date_for_range
+    while current_date <= end_date_for_range:
+        date_key = current_date.strftime('%Y-%m-%d')
+        daily_stats.setdefault(date_key, {'date': date_key, 'activeUsers': set(), 'totalDuration': 0})
+        current_date += timedelta(days=1)
+
+    dates = sorted(daily_stats.keys())
+    return {
+        'summary': {
+            'totalActiveUsers': len(total_active_users),
+            'totalDuration': total_duration,
+            'avgDailyDuration': total_duration / days if days > 0 else 0,
+            'totalNewUsers': sum(daily_new_users.values()),
+            'period': f'Last {days} days'
+        },
+        'dailyActiveUsers': [{'date': d, 'activeUsers': len(daily_stats[d]['activeUsers'])} for d in dates],
+        'dailyDuration': [{'date': d, 'duration': daily_stats[d]['totalDuration']} for d in dates],
+        'dailyNewUsers': [{'date': d, 'newUsers': daily_new_users.get(d, 0)} for d in dates]
+    }

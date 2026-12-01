@@ -1,19 +1,15 @@
+"""HTTP layer for /user: progress, duration, config, missed words, quota and usage stats.
+The logic lives in progress_service.py and settings_service.py."""
 from flask import request
 from flask_restx import Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 import json
 import logging
-from config import CHANNEL_PREFIX, USER_PREFIX, VIDEO_PREFIX
-from datetime import datetime, timezone, timedelta
-import time
 from core.auth_helpers import require_admin_role, admin_required
 from payments.plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
-from core.redis_manager import RedisManager
+from users import progress_service, repository, settings_service
+from users.errors import UserError
 from users.namespace import user_ns
-
-redis_manager = RedisManager()
-redis_resource_client = redis_manager.get_resource_client()
-redis_user_client = redis_manager.get_user_client()
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -50,13 +46,14 @@ missed_words_model = user_ns.model('MissedWords', {
 })
 
 # Add new structured missed words model
-# The only user fields a client may write through POST /user/config.
-# Everything else (role, plan, quota, progress...) is server-managed.
-USER_CONFIG_FIELDS = {'language', 'dictation_config'}
-
 structured_missed_words_model = user_ns.model('StructuredMissedWords', {
     'words': fields.Raw(required=True, description='Object of missed words grouped by language')
 })
+
+
+def _error(e):
+    return {"error": e.message}, e.status
+
 
 @user_ns.route('/progress')
 class DictationProgress(Resource):
@@ -66,122 +63,32 @@ class DictationProgress(Resource):
     def post(self):
         """Update user's dictation progress and video duration"""
         try:
-            user_email = get_jwt_identity()
             progress_data = request.json
-
             required_fields = ['channelId', 'videoId', 'userInput', 'currentTime', 'overallCompletion', 'duration']
             if not all(field in progress_data for field in required_fields):
                 return {"error": "Missing required fields"}, 400
 
-            video_key = f"{VIDEO_PREFIX}{progress_data['channelId']}:{progress_data['videoId']}"
-            if not redis_resource_client.exists(video_key):
-                return {"error": "Video not found"}, 404
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Update dictation progress
-            dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-            video_key = f"{progress_data['channelId']}:{progress_data['videoId']}"
-            dictation_progress[video_key] = {
-                'userInput': progress_data['userInput'],
-                'currentTime': progress_data['currentTime'],
-                'overallCompletion': progress_data['overallCompletion']
-            }
-            redis_user_client.hset(user_key, 'dictation_progress', json.dumps(dictation_progress))
-
-            # Update structured duration data
-            duration_data = json.loads(user_data.get('duration_data', '{"duration": 0, "channels": {}, "date": {}}'))
-
-            channel_id = progress_data['channelId']
-            video_id = progress_data['videoId']
-            duration_increment = progress_data['duration']
-
-            # Update total duration
-            duration_data['duration'] += duration_increment
-
-            # Update channel duration
-            if channel_id not in duration_data['channels']:
-                duration_data['channels'][channel_id] = {"duration": 0, "videos": {}}
-            duration_data['channels'][channel_id]['duration'] += duration_increment
-
-            # Update video duration
-            if video_id not in duration_data['channels'][channel_id]['videos']:
-                duration_data['channels'][channel_id]['videos'][video_id] = 0
-            duration_data['channels'][channel_id]['videos'][video_id] += duration_increment
-
-            # Update daily duration using epoch milliseconds for start of day in UTC
-            now_utc = datetime.now(timezone.utc)
-            today_start_utc = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
-            today_timestamp = str(int(today_start_utc.timestamp() * 1000))
-            
-            if today_timestamp not in duration_data['date']:
-                duration_data['date'][today_timestamp] = 0
-            duration_data['date'][today_timestamp] += duration_increment
-
-            redis_user_client.hset(user_key, 'duration_data', json.dumps(duration_data))
-
-            logger.info(f"Updated progress and duration for user: {user_email}, channel: {channel_id}, video: {video_id}")
-            return {
-                "message": "Dictation progress and video duration updated successfully",
-                "videoDuration": duration_data['channels'][channel_id]['videos'][video_id],
-                "channelTotalDuration": duration_data['channels'][channel_id]['duration'],
-                "totalDuration": duration_data['duration'],
-                "dailyDuration": duration_data['date'][today_timestamp]
-            }, 200
-
+            durations = progress_service.save_progress(get_jwt_identity(), progress_data)
+            return {"message": "Dictation progress and video duration updated successfully", **durations}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error updating progress and duration: {str(e)}")
             return {"error": "An error occurred while updating progress and duration"}, 500
 
     @jwt_required()
-    @user_ns.doc(params={'channelId': 'Channel ID', 'videoId': 'Video ID'}, 
+    @user_ns.doc(params={'channelId': 'Channel ID', 'videoId': 'Video ID'},
         responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
     def get(self):
         """Get user's dictation progress for a specific video"""
         try:
-            user_email = get_jwt_identity()
             channel_id = request.args.get('channelId')
             video_id = request.args.get('videoId')
-
             if not channel_id or not video_id:
                 return {"error": "channelId and videoId are required"}, 400
-
-            video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
-            if not redis_resource_client.exists(video_key):
-                return {"error": "Video not found"}, 404
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-            video_key = f"{channel_id}:{video_id}"
-            progress = dictation_progress.get(video_key)
-
-            if not progress:
-                return {
-                    "channelId": channel_id, 
-                    "videoId": video_id, 
-                    "userInput": "", 
-                    "currentTime": 0, 
-                    "overallCompletion": 0
-                }, 200
-
-            logger.info(f"Retrieved dictation progress for user: {user_email}, channel: {channel_id}, video: {video_id}")
-            return {
-                "channelId": channel_id,
-                "videoId": video_id,
-                "userInput": progress['userInput'],
-                "currentTime": progress['currentTime'],
-                "overallCompletion": progress['overallCompletion']
-            }, 200
-
+            return progress_service.get_video_progress(get_jwt_identity(), channel_id, video_id), 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving dictation progress: {str(e)}")
             return {"error": "An error occurred while retrieving dictation progress"}, 500
@@ -189,42 +96,18 @@ class DictationProgress(Resource):
 @user_ns.route('/progress/channel')
 class ChannelDictationProgress(Resource):
     @jwt_required()
-    @user_ns.doc(params={'channelId': 'Channel ID'}, 
+    @user_ns.doc(params={'channelId': 'Channel ID'},
             responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 404: 'Not Found', 500: 'Server Error'})
     def get(self):
         """Get user's dictation progress for all videos in a specific channel"""
         try:
-            user_email = get_jwt_identity()
             channel_id = request.args.get('channelId')
-
             if not channel_id:
                 return {"error": "channelId is required"}, 400
-
-            channel_key = f"{CHANNEL_PREFIX}{channel_id}"
-            if not redis_resource_client.exists(channel_key):
-                return {"error": "Channel not found"}, 404
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            pattern = f"{VIDEO_PREFIX}{channel_id}:*"
-            video_keys = redis_resource_client.scan_iter(pattern)
-            
-            dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-            
-            channel_progress = {}
-            for video_key in video_keys:
-                video_id = video_key.split(':')[-1]
-                progress_key = f"{channel_id}:{video_id}"
-                progress = dictation_progress.get(progress_key, {})
-                channel_progress[video_id] = progress.get('overallCompletion', 0)
-
-            logger.info(f"Retrieved dictation progress for user: {user_email}, channel: {channel_id}")
-            return {"channelId": channel_id, "progress": channel_progress}, 200
-
+            progress = progress_service.get_channel_completion(get_jwt_identity(), channel_id)
+            return {"channelId": channel_id, "progress": progress}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving dictation progress: {str(e)}")
             return {"error": "An error occurred while retrieving dictation progress"}, 500
@@ -236,33 +119,10 @@ class ChannelDictationProgressById(Resource):
     def get(self, channel_id):
         """Get all dictation progress for a specific channel"""
         try:
-            # Get user email from JWT token
-            user_email = get_jwt_identity()
-
-            # Get existing user data
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Get existing dictation progress
-            dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-
-            # Filter progress for the specific channel
-            channel_progress = []
-            for key, value in dictation_progress.items():
-                if key.startswith(f"{channel_id}:"):
-                    video_id = key.split(':')[1]
-                    overall_completion = value['overallCompletion']
-                    channel_progress.append({
-                        'videoId': video_id,
-                        'overallCompletion': overall_completion
-                    })
-
-            logger.info(f"Retrieved all dictation progress for user: {user_email}, channel: {channel_id}")
-            return {"channelId": channel_id, "progress": channel_progress}, 200
-
+            progress = progress_service.get_started_channel_progress(get_jwt_identity(), channel_id)
+            return {"channelId": channel_id, "progress": progress}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving channel dictation progress: {str(e)}")
             return {"error": "An error occurred while retrieving channel dictation progress"}, 500
@@ -275,26 +135,7 @@ class AllUsers(Resource):
     def get(self):
         """Get all users' information"""
         try:
-            # Get all user keys
-            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
-            users = []
-            for key in user_keys:
-                user_data = redis_user_client.hgetall(key)
-                user_info = {}
-                for k, v in user_data.items():
-                    key_str = k
-                    value_str = v
-                    try:
-                        # Attempt to parse each field as JSON
-                        user_info[key_str] = json.loads(value_str)
-                    except json.JSONDecodeError:
-                        # If parsing fails, keep it as a string
-                        user_info[key_str] = value_str
-                users.append(user_info)
-
-            logger.info(f"Retrieved information for {len(users)} users")
-            return {"users": users}, 200
-
+            return {"users": settings_service.list_all_users()}, 200
         except Exception as e:
             logger.error(f"Error retrieving all users' information: {str(e)}")
             return {"error": "An error occurred while retrieving users' information"}, 500
@@ -302,67 +143,31 @@ class AllUsers(Resource):
 @user_ns.route('/all-progress')
 class AllDictationProgress(Resource):
     @jwt_required()
-    @user_ns.doc(params={'userEmail': 'Target user email (admin only, optional)'}, 
+    @user_ns.doc(params={'userEmail': 'Target user email (admin only, optional)'},
         responses={200: 'Success', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Server Error'})
     def get(self):
         """Get all dictation progress for the user with channel and video details"""
         try:
             current_user_email = get_jwt_identity()
             target_user_email = request.args.get('userEmail')
-            
-            # If userEmail parameter is provided, check admin permission
+
+            # Only admins can view other users' progress
             if target_user_email:
-                # Check admin role - only admins can view other users' progress
                 admin_check_result = require_admin_role(current_user_email)
                 if admin_check_result:
                     return admin_check_result
-                    
                 user_email = target_user_email
             else:
-                # No userEmail parameter, user is viewing their own progress
                 user_email = current_user_email
 
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-
-            all_progress = []
-            for key, value in dictation_progress.items():
-                # value['userInput'] could be {}, if so then skip it
-                if not value.get('userInput'):
-                    continue
-                channel_id, video_id = key.split(':')
-                
-                channel_key = f"{CHANNEL_PREFIX}{channel_id}"
-                channel_info = redis_resource_client.hgetall(channel_key)
-                if not channel_info:
-                    continue
-                channel_name = channel_info.get('name', channel_id)
-
-                video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
-                video_info = redis_resource_client.hgetall(video_key)
-                if not video_info:
-                    continue
-
-                all_progress.append({
-                    'channelId': channel_id,
-                    'channelName': channel_name,
-                    'videoId': video_id,
-                    'videoTitle': video_info.get('title', 'Unknown Title'),
-                    'videoLink': video_info.get('link', ''),
-                    'overallCompletion': value.get('overallCompletion', 0)
-                })
-
+            all_progress = progress_service.get_all_progress(user_email)
             if target_user_email:
                 logger.info(f"Admin {current_user_email} retrieved dictation progress for user: {user_email}")
             else:
                 logger.info(f"Retrieved all dictation progress for user: {user_email}")
             return {"progress": all_progress}, 200
-
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving all dictation progress: {str(e)}")
             return {"error": "An error occurred while retrieving all dictation progress"}, 500
@@ -375,25 +180,9 @@ class UserDuration(Resource):
     def get(self):
         """Get user's total duration and daily durations"""
         try:
-            user_email = get_jwt_identity()
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            duration_data = json.loads(user_data.get('duration_data', '{"duration": 0, "channels": {}, "date": {}}'))
-
-            total_duration = duration_data.get('duration', 0)
-            daily_durations = duration_data.get('date', {})
-
-            logger.info(f"Retrieved total and daily durations for user: {user_email}")
-            return {
-                "totalDuration": total_duration,
-                "dailyDurations": daily_durations
-            }, 200
-
+            return progress_service.get_durations(get_jwt_identity()), 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving total and daily durations: {str(e)}")
             return {"error": "An error occurred while retrieving durations"}, 500
@@ -406,60 +195,10 @@ class UserConfig(Resource):
     def post(self):
         """Update user's configuration"""
         try:
-            user_email = get_jwt_identity()
-            config_data = request.json
-
-            if not isinstance(config_data, dict):
-                return {"error": "Invalid configuration"}, 400
-            forbidden = sorted(set(config_data) - USER_CONFIG_FIELDS)
-            if forbidden:
-                logger.warning(f"User {user_email} tried to write non-config fields: {forbidden}")
-                return {"error": f"Fields not allowed: {', '.join(forbidden)}"}, 400
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Helper function to update nested dictionaries
-            def update_nested_dict(d, u):
-                for k, v in u.items():
-                    if isinstance(v, dict):
-                        d[k] = update_nested_dict(d.get(k, {}), v)
-                    else:
-                        d[k] = v
-                return d
-
-            # Update user data with new values
-            for key, value in config_data.items():
-                if isinstance(value, (dict, list)):
-                    existing_value = user_data.get(key, '{}')
-                    try:
-                        existing_dict = json.loads(existing_value)
-                    except json.JSONDecodeError:
-                        existing_dict = {}
-                    updated_value = update_nested_dict(existing_dict, value) if isinstance(value, dict) else value
-                    redis_user_client.hset(user_key, key, json.dumps(updated_value))
-                else:
-                    redis_user_client.hset(user_key, key, value)
-
-            logger.info(f"Updated configuration for user: {user_email}")
-            
-            # Fetch updated user data
-            updated_user_data = redis_user_client.hgetall(user_key)
-            updated_config = {}
-            for k, v in updated_user_data.items():
-                if k != 'password':
-                    key = k
-                    value = v
-                    try:
-                        updated_config[key] = json.loads(value)
-                    except json.JSONDecodeError:
-                        updated_config[key] = value
-            
-            return {"message": "User configuration updated successfully", "config": updated_config}, 200
-
+            config = settings_service.update_config(get_jwt_identity(), request.json)
+            return {"message": "User configuration updated successfully", "config": config}, 200
+        except UserError as e:
+            return _error(e)
         except json.JSONDecodeError as e:
             logger.error(f"JSON Decode Error: {str(e)}")
             return {"error": "Invalid JSON format in configuration"}, 400
@@ -472,28 +211,9 @@ class UserConfig(Resource):
     def get(self):
         """Get user's configuration"""
         try:
-            user_email = get_jwt_identity()
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Convert all values to JSON, except for the password
-            config = {}
-            for k, v in user_data.items():
-                if k != 'password':
-                    key = k
-                    value = v
-                    try:
-                        config[key] = json.loads(value)
-                    except json.JSONDecodeError:
-                        config[key] = value
-
-            logger.info(f"Retrieved configuration for user: {user_email}")
-            return {"config": config}, 200
-
+            return {"config": settings_service.get_config(get_jwt_identity())}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving user configuration: {str(e)}")
             return {"error": "An error occurred while retrieving user configuration"}, 500
@@ -506,83 +226,17 @@ class MissedWords(Resource):
     def post(self):
         """Add new missed words to user's missed words list"""
         try:
-            user_email = get_jwt_identity()
             words_data = request.json
-
             if 'words' not in words_data or not isinstance(words_data['words'], list):
                 return {"error": "Invalid input format. Expected 'words' array"}, 400
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Detect language for each word
-            def detect_word_language(word):
-                if not word:
-                    return "other"
-                    
-                char_code = ord(word[0])
-                
-                # Chinese character range
-                if 0x4e00 <= char_code <= 0x9fff:
-                    return "zh"
-                # Japanese character ranges (Hiragana, Katakana)
-                elif (0x3040 <= char_code <= 0x309f) or (0x30a0 <= char_code <= 0x30ff):
-                    return "ja"
-                # Korean character range (Hangul)
-                elif 0xac00 <= char_code <= 0xd7a3:
-                    return "ko"
-                # Basic Latin alphabet and common English characters
-                elif (0x0020 <= char_code <= 0x007f) or (0x0080 <= char_code <= 0x00ff):
-                    return "en"
-                # Other languages/scripts
-                else:
-                    return "other"
-
-            # Get existing missed words structure or initialize empty object
-            missed_words_json = user_data.get('missed_words', '[]')
-            try:
-                # Try to parse as structured object first
-                missed_words_struct = json.loads(missed_words_json)
-                if not isinstance(missed_words_struct, dict):
-                    # If it's the old list format, convert to structured format
-                    old_words = missed_words_struct if isinstance(missed_words_struct, list) else []
-                    missed_words_struct = {}
-                    
-                    # Group existing words by language
-                    for word in old_words:
-                        lang = detect_word_language(word)
-                        if lang not in missed_words_struct:
-                            missed_words_struct[lang] = []
-                        if word not in missed_words_struct[lang]:
-                            missed_words_struct[lang].append(word)
-            except json.JSONDecodeError:
-                # Initialize empty structure if parsing fails
-                missed_words_struct = {}
-            
-            # Add new words to appropriate language categories
-            for word in words_data['words']:
-                lang = detect_word_language(word)
-                if lang not in missed_words_struct:
-                    missed_words_struct[lang] = []
-                if word not in missed_words_struct[lang]:
-                    missed_words_struct[lang].append(word)
-            
-            # Store the updated structure
-            redis_user_client.hset(user_key, 'missed_words', json.dumps(missed_words_struct))
-
-            # Create flattened list for backward compatibility
-            flattened_words = [word for lang_words in missed_words_struct.values() for word in lang_words]
-
-            logger.info(f"Updated missed words for user: {user_email}")
+            flat, structured = settings_service.add_missed_words(get_jwt_identity(), words_data['words'])
             return {
                 "message": "Missed words updated successfully",
-                "missed_words": flattened_words,
-                "structured_missed_words": missed_words_struct
+                "missed_words": flat,
+                "structured_missed_words": structured
             }, 200
-
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error updating missed words: {str(e)}")
             return {"error": "An error occurred while updating missed words"}, 500
@@ -592,76 +246,10 @@ class MissedWords(Resource):
     def get(self):
         """Get user's missed words list"""
         try:
-            user_email = get_jwt_identity()
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Get missed words data
-            missed_words_json = user_data.get('missed_words', '[]')
-            
-            try:
-                # Try to parse as structured object first
-                missed_words = json.loads(missed_words_json)
-                
-                # If it's not a dictionary (old format), convert to structured format
-                if not isinstance(missed_words, dict):
-                    old_words = missed_words if isinstance(missed_words, list) else []
-                    structured_words = {}
-                    
-                    # Function to detect language
-                    def detect_word_language(word):
-                        if not word:
-                            return "other"
-                            
-                        char_code = ord(word[0])
-                        
-                        # Chinese character range
-                        if 0x4e00 <= char_code <= 0x9fff:
-                            return "zh"
-                        # Japanese character ranges (Hiragana, Katakana)
-                        elif (0x3040 <= char_code <= 0x309f) or (0x30a0 <= char_code <= 0x30ff):
-                            return "ja"
-                        # Korean character range (Hangul)
-                        elif 0xac00 <= char_code <= 0xd7a3:
-                            return "ko"
-                        # Basic Latin alphabet and common English characters
-                        elif (0x0020 <= char_code <= 0x007f) or (0x0080 <= char_code <= 0x00ff):
-                            return "en"
-                        # Other languages/scripts
-                        else:
-                            return "other"
-                    
-                    # Group words by language
-                    for word in old_words:
-                        lang = detect_word_language(word)
-                        if lang not in structured_words:
-                            structured_words[lang] = []
-                        structured_words[lang].append(word)
-                    
-                    # Save the structured format
-                    redis_user_client.hset(user_key, 'missed_words', json.dumps(structured_words))
-                    missed_words = structured_words
-                
-                # Create flattened list for backward compatibility
-                flattened_words = [word for lang_words in missed_words.values() for word in lang_words]
-                
-                logger.info(f"Retrieved missed words for user: {user_email}")
-                return {
-                    "missed_words": flattened_words,
-                    "structured_missed_words": missed_words
-                }, 200
-                
-            except json.JSONDecodeError:
-                # Return empty structures if parsing fails
-                logger.warning(f"Failed to parse missed words for user: {user_email}")
-                return {
-                    "missed_words": [],
-                    "structured_missed_words": {}
-                }, 200
-                
+            flat, structured = settings_service.get_missed_words(get_jwt_identity())
+            return {"missed_words": flat, "structured_missed_words": structured}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error retrieving missed words: {str(e)}")
             return {"error": "An error occurred while retrieving missed words"}, 500
@@ -672,68 +260,17 @@ class MissedWords(Resource):
     def delete(self):
         """Delete specified words from user's missed words list"""
         try:
-            user_email = get_jwt_identity()
             words_data = request.json
-
             if 'words' not in words_data or not isinstance(words_data['words'], list):
                 return {"error": "Invalid input format. Expected 'words' array"}, 400
-
-            user_key = f"{USER_PREFIX}{user_email}"
-            user_data = redis_user_client.hgetall(user_key)
-
-            if not user_data:
-                return {"error": "User not found"}, 404
-
-            # Delete words from structured format
-            words_to_delete = set(words_data['words'])
-            
-            # Get current missed words structure
-            missed_words_json = user_data.get('missed_words', '[]')
-            
-            try:
-                missed_words_struct = json.loads(missed_words_json)
-                
-                # If it's the old list format, handle differently
-                if not isinstance(missed_words_struct, dict):
-                    old_words = set(missed_words_struct if isinstance(missed_words_struct, list) else [])
-                    updated_words = list(old_words - words_to_delete)
-                    redis_user_client.hset(user_key, 'missed_words', json.dumps(updated_words))
-                    return {
-                        "message": "Words deleted successfully",
-                        "missed_words": updated_words,
-                        "structured_missed_words": {}
-                    }, 200
-                
-                # Remove words from each language category
-                for lang in missed_words_struct:
-                    missed_words_struct[lang] = [word for word in missed_words_struct[lang] 
-                                                if word not in words_to_delete]
-                
-                # Clean up empty language categories
-                missed_words_struct = {lang: words for lang, words in missed_words_struct.items() if words}
-                
-                # Save the updated structure
-                redis_user_client.hset(user_key, 'missed_words', json.dumps(missed_words_struct))
-                
-                # Create flattened list for backward compatibility
-                flattened_words = [word for lang_words in missed_words_struct.values() for word in lang_words]
-                
-                logger.info(f"Deleted specified words for user: {user_email}")
-                return {
-                    "message": "Words deleted successfully",
-                    "missed_words": flattened_words,
-                    "structured_missed_words": missed_words_struct
-                }, 200
-                
-            except json.JSONDecodeError:
-                # Return empty if parsing fails
-                redis_user_client.hset(user_key, 'missed_words', json.dumps({}))
-                return {
-                    "message": "Words deleted successfully",
-                    "missed_words": [],
-                    "structured_missed_words": {}
-                }, 200
-                
+            flat, structured = settings_service.delete_missed_words(get_jwt_identity(), words_data['words'])
+            return {
+                "message": "Words deleted successfully",
+                "missed_words": flat,
+                "structured_missed_words": structured
+            }, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error deleting words: {str(e)}")
             return {"error": "An error occurred while deleting words"}, 500
@@ -749,47 +286,31 @@ class UpdateUserDuration(Resource):
     def post(self):
         """Update user membership duration (Admin only)"""
         try:
-            
-            # Get request data
             data = request.json
             emails = data.get('emails', [])
             days_duration = data.get('duration')
-            
+
             logger.info(f"Admin updating duration for users: {emails} to {days_duration} days")
-            
+
             if not emails:
                 return {"error": "No emails provided"}, 400
-                
             if days_duration is None:
                 return {"error": "Duration is required"}, 400
-            
-            # Use utility method to get plan name
+
             plan_name = get_plan_name_by_duration(days_duration)
-            
-            # Update plan for each user
             results = []
             for email in emails:
                 try:
-                    # Update user plan
                     plan_data = update_user_plan(email, plan_name, days_duration, False)
-                    results.append({
-                        "email": email,
-                        "success": True,
-                        "plan": plan_data
-                    })
+                    results.append({"email": email, "success": True, "plan": plan_data})
                 except Exception as e:
                     logger.error(f"Error updating plan for user {email}: {str(e)}")
-                    results.append({
-                        "email": email,
-                        "success": False,
-                        "error": "Failed to update plan"
-                    })
-            
+                    results.append({"email": email, "success": False, "error": "Failed to update plan"})
+
             return {
                 "message": f"Updated {sum(1 for r in results if r['success'])} of {len(results)} users",
                 "results": results
             }, 200
-            
         except Exception as e:
             logger.error(f"Error updating user durations: {str(e)}")
             return {"error": "An error occurred while updating user durations"}, 500
@@ -800,9 +321,7 @@ class InitQuota(Resource):
     def post(self):
         """Initialize user's dictation quota"""
         try:
-            user_email = get_jwt_identity()
-            quota = init_quota(user_email)
-            return quota, 200
+            return init_quota(get_jwt_identity()), 200
         except Exception as e:
             logger.error(f"Error initializing user's dictation quota: {str(e)}")
             return {"error": "An error occurred while initializing user's dictation quota"}, 500
@@ -810,21 +329,16 @@ class InitQuota(Resource):
 @user_ns.route('/dictation_quota')
 class DictationQuota(Resource):
     @jwt_required()
-    @user_ns.doc(params={'channelId': 'Channel ID', 'videoId': 'Video ID'}, 
+    @user_ns.doc(params={'channelId': 'Channel ID', 'videoId': 'Video ID'},
         responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 500: 'Server Error'})
     def get(self):
         """Check user's dictation quota"""
         try:
-            user_email = get_jwt_identity()
             channel_id = request.args.get('channelId')
             video_id = request.args.get('videoId')
-            
             if not channel_id or not video_id:
                 return {"error": "Missing channelId or videoId"}, 400
-            
-            quota_info = check_dictation_quota(user_email, channel_id, video_id)
-            return quota_info, 200
-            
+            return check_dictation_quota(get_jwt_identity(), channel_id, video_id), 200
         except Exception as e:
             logger.error(f"Error checking dictation quota: {str(e)}")
             return {"error": "An error occurred"}, 500
@@ -842,48 +356,19 @@ class RegisterDictation(Resource):
         try:
             user_email = get_jwt_identity()
             data = request.json
-            
             channel_id = data.get('channelId')
             video_id = data.get('videoId')
-            
+
             if not channel_id or not video_id:
                 return {"error": "Missing channelId or videoId"}, 400
-            
-            # Check if video exists
-            video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
-            if not redis_resource_client.exists(video_key):
+            if not repository.video_exists(channel_id, video_id):
                 return {"error": "Video not found"}, 404
-            
-            # Register the video to user's quota
-            success = register_dictation_video(user_email, channel_id, video_id)
-            
-            if success:
-                # Initialize empty dictation progress for this video
-                user_key = f"{USER_PREFIX}{user_email}"
-                user_data = redis_user_client.hgetall(user_key)
-                
-                if user_data:
-                    # Get existing dictation progress or initialize empty object
-                    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-                    progress_key = f"{channel_id}:{video_id}"
-                    
-                    # Initialize empty progress if not exists
-                    if progress_key not in dictation_progress:
-                        dictation_progress[progress_key] = {
-                            'userInput': {},  # Empty user input
-                            'currentTime': int(time.time() * 1000),  # Current Unix epoch milliseconds
-                            'overallCompletion': 0  # 0% completion
-                        }
-                        
-                        # Save updated dictation progress
-                        redis_user_client.hset(user_key, 'dictation_progress', json.dumps(dictation_progress))
-                        
-                        logger.info(f"Initialized empty dictation progress for user: {user_email}, channel: {channel_id}, video: {video_id}")
-                
-                return {"status": "success", "message": "Video registered and progress initialized"}, 200
-            else:
+
+            if not register_dictation_video(user_email, channel_id, video_id):
                 return {"error": "Failed to register video, quota exceeded"}, 403
-                
+
+            progress_service.init_video_progress(user_email, channel_id, video_id)
+            return {"status": "success", "message": "Video registered and progress initialized"}, 200
         except Exception as e:
             logger.error(f"Error registering dictation video: {str(e)}")
             return {"error": "An error occurred"}, 500
@@ -893,149 +378,15 @@ class RegisterDictation(Resource):
 class UserUsageStats(Resource):
     @jwt_required()
     @admin_required()
-    @user_ns.doc(params={'days': 'Number of days to get statistics for (1, 7, 30, 60 or any positive integer)'}, 
+    @user_ns.doc(params={'days': 'Number of days to get statistics for (1, 7, 30, 60 or any positive integer)'},
         responses={200: 'Success', 401: 'Unauthorized', 403: 'Forbidden', 500: 'Server Error'})
     def get(self):
         """Get user usage statistics for the specified number of days (Admin only)"""
         try:
-            
-            # Get days parameter
             days = request.args.get('days', 1, type=int)
-            
-            # Calculate date range in UTC milliseconds
-            now_utc = datetime.now(timezone.utc)
-            # Fix: Calculate correct date range - from today going back (days-1) days
-            # This ensures we get exactly the requested number of days
-            end_date_for_range = now_utc.date()
-            start_date_for_range = end_date_for_range - timedelta(days=days-1)
-            # Convert back to datetime for comparison
-            start_date = datetime.combine(start_date_for_range, datetime.min.time()).replace(tzinfo=timezone.utc)
-            
-            # Get all user keys
-            user_keys = redis_user_client.scan_iter(f"{USER_PREFIX}*")
-            
-            # Initialize daily stats
-            daily_stats = {}
-            total_active_users = set()
-            total_duration = 0
-            daily_new_users = {}  # Track new user registrations by date
-            
-            # Process each user's duration data and registration date
-            for user_key in user_keys:
-                try:
-                    user_data = redis_user_client.hgetall(user_key)
-                    user_email = user_key.replace(USER_PREFIX, '')
-                    
-                    # Process user registration date
-                    if 'created_at' in user_data:
-                        try:
-                            created_timestamp = int(user_data['created_at'])
-                            created_dt = datetime.fromtimestamp(created_timestamp / 1000, tz=timezone.utc)
-                            
-                            # Check if user was created within our date range
-                            if start_date <= created_dt <= now_utc:
-                                date_key = created_dt.strftime('%Y-%m-%d')
-                                if date_key not in daily_new_users:
-                                    daily_new_users[date_key] = 0
-                                daily_new_users[date_key] += 1
-                        except (ValueError, TypeError) as e:
-                            logger.warning(f"Error processing created_at timestamp for {user_email}: {str(e)}")
-                    
-                    if 'duration_data' in user_data:
-                        duration_data = json.loads(user_data['duration_data'])
-                        date_data = duration_data.get('date', {})
-                        
-                        # Process each date entry
-                        for date_timestamp_str, duration in date_data.items():
-                            try:
-                                # Convert timestamp string to datetime
-                                date_timestamp = int(date_timestamp_str)
-                                date_dt = datetime.fromtimestamp(date_timestamp / 1000, tz=timezone.utc)
-                                
-                                # Check if date is within our range
-                                if start_date <= date_dt <= now_utc:
-                                    date_key = date_dt.strftime('%Y-%m-%d')
-                                    
-                                    if date_key not in daily_stats:
-                                        daily_stats[date_key] = {
-                                            'date': date_key,
-                                            'activeUsers': set(),
-                                            'totalDuration': 0
-                                        }
-                                    
-                                    # Add user to active users for this date if they have meaningful duration
-                                    if duration > 0:
-                                        daily_stats[date_key]['activeUsers'].add(user_email)
-                                        daily_stats[date_key]['totalDuration'] += duration
-                                        total_active_users.add(user_email)
-                                        total_duration += duration
-                                        
-                            except (ValueError, TypeError) as e:
-                                logger.warning(f"Error processing date timestamp {date_timestamp_str}: {str(e)}")
-                                continue
-                                
-                except Exception as e:
-                    logger.error(f"Error processing user data from {user_key}: {str(e)}")
-                    continue
-            
-            # Fill in missing dates with zero values
-            # Use the corrected date range
-            current_date = start_date_for_range
-            end_date = end_date_for_range
-            
-            while current_date <= end_date:
-                date_key = current_date.strftime('%Y-%m-%d')
-                if date_key not in daily_stats:
-                    daily_stats[date_key] = {
-                        'date': date_key,
-                        'activeUsers': set(),
-                        'totalDuration': 0
-                    }
-                current_date += timedelta(days=1)
-            
-            # Convert sets to counts and sort by date
-            daily_active_users = []
-            daily_duration = []
-            daily_registrations = []
-            
-            for date_key in sorted(daily_stats.keys()):
-                stats = daily_stats[date_key]
-                
-                daily_active_users.append({
-                    'date': date_key,
-                    'activeUsers': len(stats['activeUsers'])
-                })
-                
-                daily_duration.append({
-                    'date': date_key,
-                    'duration': stats['totalDuration']
-                })
-                
-                daily_registrations.append({
-                    'date': date_key,
-                    'newUsers': daily_new_users.get(date_key, 0)
-                })
-            
-            # Calculate summary statistics
-            avg_daily_duration = total_duration / days if days > 0 else 0
-            total_new_users = sum(daily_new_users.values())
-            
-            result = {
-                'summary': {
-                    'totalActiveUsers': len(total_active_users),
-                    'totalDuration': total_duration,
-                    'avgDailyDuration': avg_daily_duration,
-                    'totalNewUsers': total_new_users,
-                    'period': f'Last {days} days'
-                },
-                'dailyActiveUsers': daily_active_users,
-                'dailyDuration': daily_duration,
-                'dailyNewUsers': daily_registrations
-            }
-            
+            result = progress_service.get_usage_stats(days)
             logger.info(f"Admin retrieved usage statistics for {days} days")
             return result, 200
-            
         except Exception as e:
             logger.error(f"Error retrieving usage statistics: {str(e)}")
             return {"error": "An error occurred while retrieving usage statistics"}, 500
