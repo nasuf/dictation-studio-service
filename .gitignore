@@ -63,7 +63,7 @@ startup.sh
 sync_youtube_cookies.sh
 
 *.md
-test*.py
+/test*.py
 # Credentials and cookie exports - never commit
 *cookie*.txt
 *cookies*
