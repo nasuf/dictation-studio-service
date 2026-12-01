@@ -7,7 +7,7 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, create_access_token
 from flask_restx import Api
 
-from content import channel
+from content import channel, repository  # noqa: F401  channel registers routes on ns
 from content.namespace import ns
 
 ADMIN_EMAIL = 'admin@example.test'
@@ -135,7 +135,7 @@ def test_concurrent_upload_does_not_lose_channel_list_entries(service_client, re
         time.sleep(0.02)  # widen the gap between reading the list and writing it back
         return json.loads(raw, *a, **kw)
 
-    monkeypatch.setattr(channel, 'json', types.SimpleNamespace(loads=slow_loads, dumps=json.dumps))
+    monkeypatch.setattr(repository, 'json', types.SimpleNamespace(loads=slow_loads, dumps=json.dumps))
     n = 10
     resp = _upload(client, headers, [_video(i) for i in range(n)], [f'{_vid(i)}.srt' for i in range(n)])
     assert resp.json['success_count'] == n

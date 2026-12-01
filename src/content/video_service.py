@@ -1,0 +1,464 @@
+"""Channels and videos: saving, listing, SRT batch uploads, visibility and random picks."""
+import json
+import logging
+import os
+import random
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+from config import LANGUAGE_ALL, VISIBILITY_ALL
+from content import repository
+from content.errors import ContentError
+from content.transcript_utils import get_video_id, parse_srt_file
+from core.batch import run_video_batch
+
+logger = logging.getLogger(__name__)
+
+# Thread lock for file operations
+file_operation_lock = threading.Lock()
+
+SRT_VIDEO_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
+VIDEO_UPLOAD_MAX_WORKERS = 5
+VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS = 300
+REDIS_SAVE_MAX_RETRIES = 3
+
+
+def _now_ms():
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+# Channels
+
+def save_channels(channels):
+    """Create or overwrite each channel. Stops at the first invalid one (earlier ones stay saved)."""
+    if not channels:
+        logger.warning("Invalid input: 'channels' list is empty")
+        raise ContentError("Invalid input. 'channels' list is required.", 400)
+
+    for channel in channels:
+        channel_id = channel.get('id')
+        channel_name = channel.get('name')
+        channel_image_url = channel.get('image_url')
+        if not channel_name or not channel_image_url or not channel_id:
+            logger.warning(f"Invalid input for channel {channel_id}")
+            raise ContentError(f"Invalid input for channel {channel_id}. Name, id, and image_url are required.", 400)
+
+        repository.save_channel(channel_id, {
+            'id': channel_id,
+            'name': channel_name,
+            'image_url': channel_image_url,
+            'visibility': channel.get('visibility', 'public'),  # Default to 'public' if not provided
+            'link': channel.get('link'),
+            'language': channel.get('language', 'en')
+        })
+        logger.info(f"Saved/updated channel: {channel_id}")
+
+    logger.info(f"Successfully saved/updated {len(channels)} channel(s)")
+    return len(channels)
+
+
+def list_channels(visibility=VISIBILITY_ALL, language=LANGUAGE_ALL):
+    all_channels = []
+    for _, channel_data in repository.iter_channels():
+        if visibility != VISIBILITY_ALL and channel_data.get('visibility') != visibility:
+            continue
+        if language != LANGUAGE_ALL and channel_data.get('language') != language:
+            continue
+        if 'videos' in channel_data:
+            try:
+                channel_data['videos'] = json.loads(channel_data['videos'])
+            except Exception:
+                channel_data['videos'] = []
+        all_channels.append(channel_data)
+
+    logger.info(f"Retrieved {len(all_channels)} channels from Redis")
+    return all_channels
+
+
+def get_channel(channel_id):
+    if not repository.channel_exists(channel_id):
+        logger.warning(f"Channel not found: {channel_id}")
+        raise ContentError("Channel not found", 404)
+    channel_data = repository.get_channel(channel_id)
+    logger.info(f"Retrieved channel information for: {channel_id}")
+    return channel_data
+
+
+def update_channel(channel_id, data):
+    """Overwrite only the fields given with a non-null value."""
+    if not data:
+        logger.warning("No update data provided")
+        raise ContentError("No update data provided", 400)
+    if not repository.channel_exists(channel_id):
+        logger.warning(f"Channel not found: {channel_id}")
+        raise ContentError("Channel not found", 404)
+
+    channel_info = repository.get_channel(channel_id)
+    channel_info.update({k: v for k, v in data.items() if v is not None})
+    repository.save_channel(channel_id, channel_info)
+    logger.info(f"Successfully updated channel: {channel_id}")
+
+
+# SRT batch uploads
+
+def map_transcript_files(transcript_files):
+    """Map uploaded '<video_id>.srt' files to their video ID, skipping invalid names."""
+    file_mapping = {}
+    logger.info(f"Processing {len(transcript_files)} transcript files")
+    for file in transcript_files:
+        if not (file and file.filename):
+            logger.warning(f"Invalid file: {file}")
+            continue
+        original_filename = file.filename
+        if not original_filename.endswith('.srt'):
+            logger.warning(f"Invalid file type: {original_filename}")
+            continue
+        video_id_from_file = original_filename.replace('.srt', '')
+        if not SRT_VIDEO_ID_PATTERN.match(video_id_from_file):
+            logger.warning(f"Invalid video ID format: {video_id_from_file}")
+            continue
+        file_mapping[video_id_from_file] = file
+        logger.info(f"Mapped file: {original_filename} -> video_id: {video_id_from_file}")
+    logger.info(f"File mapping created: {list(file_mapping.keys())}")
+    return file_mapping
+
+
+def _upload_failure(video_id, message, **extra):
+    return {"video_id": video_id, "success": False, "message": message, **extra}
+
+
+def _video_id_for_log(video_data):
+    video_link = video_data.get('video_link', 'unknown')
+    return video_link, (get_video_id(video_link) if video_link != 'unknown' else 'unknown')
+
+
+def _parse_uploaded_srt(video_id, file, uploads_dir):
+    """Save the uploaded SRT and parse it. Returns (transcript, error_result)."""
+    try:
+        file_path = os.path.join(uploads_dir, f"{video_id}.srt")
+        with file_operation_lock:
+            file.save(file_path)
+            logger.info(f"File saved successfully: {file_path}")
+            transcript = parse_srt_file(file_path)
+    except Exception as e:
+        logger.error(f"Error processing uploaded SRT file for video {video_id}: {str(e)}")
+        return None, _upload_failure(video_id, f"Error processing SRT file for video {video_id}")
+    if not transcript:
+        logger.error(f"Failed to parse uploaded SRT file for video {video_id}")
+        return None, _upload_failure(video_id, f"Failed to parse SRT file for video {video_id}")
+    logger.info(f"Successfully parsed uploaded SRT file for video {video_id}")
+    return transcript, None
+
+
+def _save_video(channel_id, video_id, video_info):
+    """Save the video hash and add it to the channel list, retrying transient Redis errors."""
+    for attempt in range(REDIS_SAVE_MAX_RETRIES):
+        try:
+            repository.save_video(channel_id, video_id, video_info)
+            repository.add_video_to_channel_list(channel_id, video_id)
+            return None
+        except Exception as redis_error:
+            if attempt == REDIS_SAVE_MAX_RETRIES - 1:
+                logger.error(f"Redis operation failed after {REDIS_SAVE_MAX_RETRIES} attempts for video {video_id}: {str(redis_error)}")
+                return _upload_failure(video_id, f"Database operation failed: {str(redis_error)}")
+            logger.warning(f"Redis operation attempt {attempt + 1} failed for video {video_id}: {str(redis_error)}, retrying...")
+            time.sleep(1)
+
+
+def save_uploaded_video(video_data, file_mapping, uploads_dir):
+    """Validate one uploaded video, parse its SRT and save it. Returns a per-video result dict."""
+    channel_id = video_data.get('channel_id')
+    video_link = video_data.get('video_link')
+    title = video_data.get('title')
+    visibility = video_data.get('visibility', 'hidden')
+
+    video_id = None
+    try:
+        if not channel_id or not video_link:
+            logger.warning(f"Invalid input for video: {video_link}")
+            return _upload_failure(None, f"Invalid input for video: {video_link}. channel_id and video_link are required.")
+
+        if not repository.channel_exists(channel_id):
+            logger.warning(f"Channel with id {channel_id} does not exist")
+            return _upload_failure(None, f"Channel with id {channel_id} does not exist.")
+
+        video_id = get_video_id(video_link)
+        logger.info(f"Extracted video_id: '{video_id}' from URL: {video_link}")
+        if not video_id:
+            logger.warning(f"Invalid YouTube URL: {video_link}")
+            return _upload_failure(None, f"Invalid YouTube URL: {video_link}")
+
+        if repository.video_exists(channel_id, video_id):
+            logger.info(f"Duplicate video: {video_id} in channel {channel_id}, skipping update.")
+            return _upload_failure(video_id, f"Video {video_id} already exists in channel {channel_id}", duplicate=True)
+
+        if video_id not in file_mapping:
+            logger.error(f"No SRT file provided for video {video_id}")
+            return _upload_failure(video_id, f"SRT file is required for video {video_id}")
+
+        if not title:
+            logger.error(f"Title is required for video {video_id}")
+            return _upload_failure(video_id, f"Title is required for video {video_id}")
+
+        transcript, error = _parse_uploaded_srt(video_id, file_mapping[video_id], uploads_dir)
+        if error:
+            return error
+
+        transcript_source = "uploaded_srt"
+        video_info = {
+            "link": video_link,
+            "video_id": video_id,
+            "title": title,
+            "visibility": visibility,
+            "transcript": json.dumps(transcript),
+            "transcript_source": transcript_source,
+            "created_at": _now_ms()
+        }
+        error = _save_video(channel_id, video_id, video_info)
+        if error:
+            return error
+
+        logger.info(f"Successfully saved video {video_id} for channel {channel_id} with transcript source: {transcript_source}")
+        return {
+            "video_id": video_id,
+            "success": True,
+            "message": f"Video {video_id} saved successfully for channel {channel_id}",
+            "transcript_source": transcript_source,
+            "transcript_count": len(transcript)
+        }
+    except Exception as e:
+        logger.error(f"Error processing video {video_link}: {str(e)}")
+        return _upload_failure(video_id, "Error processing video")
+
+
+def process_video_uploads(data, file_mapping, uploads_dir):
+    """Save all videos concurrently. Returns (results sorted by video_id, success_count, error_count, duplicate_ids)."""
+    results = []
+    duplicate_video_ids = []
+    success_count = 0
+    error_count = 0
+    total = len(data)
+
+    max_workers = min(VIDEO_UPLOAD_MAX_WORKERS, total)
+    logger.info(f"Starting concurrent processing with {max_workers} workers for {total} videos")
+    start_time = datetime.now()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_video = {
+            executor.submit(save_uploaded_video, video_data, file_mapping, uploads_dir): video_data
+            for video_data in data
+        }
+        logger.info(f"Submitted {len(future_to_video)} tasks to thread pool")
+
+        completed_count = 0
+        try:
+            for future in as_completed(future_to_video, timeout=VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS):
+                completed_count += 1
+                try:
+                    result = future.result()
+                except Exception as e:
+                    video_link, video_id = _video_id_for_log(future_to_video[future])
+                    results.append(_upload_failure(video_id, "Thread execution error"))
+                    error_count += 1
+                    logger.error(f"[{completed_count}/{total}] Thread execution error for video {video_link}: {str(e)}")
+                    continue
+
+                results.append(result)
+                video_id = result.get("video_id", "unknown")
+                if result.get("duplicate"):
+                    duplicate_video_ids.append(result["video_id"])
+                    logger.info(f"[{completed_count}/{total}] Duplicate video: {video_id}")
+                elif result.get("success"):
+                    success_count += 1
+                    logger.info(f"[{completed_count}/{total}] Successfully processed video: {video_id}")
+                else:
+                    error_count += 1
+                    logger.warning(f"[{completed_count}/{total}] Failed to process video: {video_id} - {result.get('message', 'Unknown error')}")
+        except TimeoutError:
+            logger.error(f"Batch processing timeout after {VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS} seconds. Completed {completed_count}/{total} videos")
+            for future, video_data in future_to_video.items():
+                if not future.done():
+                    future.cancel()
+                    _, video_id = _video_id_for_log(video_data)
+                    results.append(_upload_failure(video_id, "Processing timeout - operation cancelled"))
+                    error_count += 1
+                    logger.warning(f"Cancelled video processing due to timeout: {video_id}")
+
+    processing_time = (datetime.now() - start_time).total_seconds()
+    logger.info(f"Concurrent processing completed in {processing_time:.2f} seconds. Success: {success_count}, Errors: {error_count}, Duplicates: {len(duplicate_video_ids)}")
+    results.sort(key=lambda x: x.get('video_id') or '')
+    return results, success_count, error_count, duplicate_video_ids
+
+
+# Video lists
+
+def list_all_videos():
+    """[{channel_id, videos: [...]}] with the transcript of every video."""
+    video_lists = {}
+    for channel_id, video_data in repository.iter_all_videos():
+        if not video_data:
+            continue
+        video_lists.setdefault(channel_id, []).append({
+            'link': video_data['link'],
+            'video_id': video_data['video_id'],
+            'title': video_data['title'],
+            'transcript': json.loads(video_data['transcript']),
+            'created_at': video_data['created_at']
+        })
+
+    result = [{"channel_id": channel_id, "videos": videos} for channel_id, videos in video_lists.items()]
+    logger.info(f"Retrieved video lists for {len(result)} channels")
+    return result
+
+
+def _decode_video(video_data):
+    """Parse the JSON, timestamp and flag fields stored as strings in the video hash."""
+    if 'transcript' in video_data:
+        video_data['transcript'] = json.loads(video_data['transcript'])
+    if 'original_transcript' in video_data:
+        video_data['original_transcript'] = json.loads(video_data['original_transcript'])
+    if 'created_at' in video_data:
+        video_data['created_at'] = int(video_data['created_at'])
+    if 'updated_at' in video_data:
+        video_data['updated_at'] = int(video_data['updated_at'])
+    video_data['is_refined'] = video_data.get('is_refined', 'false').lower() == 'true'
+    if 'refined_at' in video_data:
+        video_data['refined_at'] = int(video_data['refined_at'])
+    return video_data
+
+
+def list_channel_videos(channel_id, visibility=VISIBILITY_ALL):
+    videos = []
+    for _, video_data in repository.iter_channel_videos(channel_id):
+        if not video_data:
+            continue
+        if visibility != VISIBILITY_ALL and video_data['visibility'] != visibility:
+            continue
+        videos.append(_decode_video(video_data))
+
+    logger.info(f"Retrieved {len(videos)} videos for channel: {channel_id}")
+    return videos
+
+
+def delete_video(channel_id, video_id):
+    """Delete the video, drop it from the channel list and from every user's progress."""
+    if not repository.video_exists(channel_id, video_id):
+        logger.warning(f"Video {video_id} not found in channel {channel_id}")
+        raise ContentError("Video not found", 404)
+
+    repository.delete_video(channel_id, video_id)
+    repository.remove_video_from_channel_list(channel_id, video_id)
+    for user_key in repository.remove_progress_for_video(channel_id, video_id):
+        logger.info(f"Removed dictation progress for video {video_id} from user {user_key}")
+
+    logger.info(f"Successfully deleted video {video_id} from channel {channel_id}")
+
+
+def update_video(channel_id, video_id, data):
+    """Update title, visibility and link if given; every other field is kept."""
+    video_info = repository.get_video(channel_id, video_id)
+    if not video_info:
+        logger.warning(f"Video {video_id} not found in channel {channel_id}")
+        raise ContentError("Video not found", 404)
+    if not data:
+        logger.warning("No update data provided")
+        raise ContentError("No update data provided", 400)
+
+    for field in ('title', 'visibility', 'link'):
+        if data.get(field) is not None:
+            video_info[field] = data[field]
+    video_info['updated_at'] = _now_ms()
+
+    repository.save_video(channel_id, video_id, video_info)
+    logger.info(f"Successfully updated video {video_id} in channel {channel_id}")
+
+
+# Visibility
+
+def update_video_visibility(channel_id, video_id, visibility):
+    """Returns (success, message, status_code)"""
+    try:
+        video_info = repository.get_video(channel_id, video_id)
+        if not video_info:
+            return False, f"Video {video_id} not found in channel {channel_id}", 404
+
+        video_info['visibility'] = visibility
+        video_info['updated_at'] = _now_ms()
+        repository.save_video(channel_id, video_id, video_info)
+        logger.info(f"Successfully updated visibility for video {video_id} in channel {channel_id} to {visibility}")
+        return True, f"Video {video_id} visibility updated successfully", 200
+
+    except Exception as e:
+        logger.error(f"Error updating visibility for video {video_id}: {str(e)}")
+        return False, f"Error updating visibility for video {video_id}", 500
+
+
+def process_single_video_visibility_update(channel_id, video_id, visibility):
+    """Process a single video visibility update in a thread"""
+    success, message, status_code = update_video_visibility(channel_id, video_id, visibility)
+    return {"video_id": video_id, "success": success, "message": message, "status_code": status_code}
+
+
+def batch_update_visibility(channel_id, new_visibility):
+    """Returns (video_ids, results, success_count, error_count)."""
+    if not new_visibility:
+        logger.warning("Visibility parameter is required")
+        raise ContentError("Visibility parameter is required", 400)
+
+    video_ids = [video_id for video_id, _ in repository.iter_channel_videos(channel_id)]
+    if not video_ids:
+        logger.warning(f"No videos found in channel {channel_id}")
+        raise ContentError(f"No videos found in channel {channel_id}", 404)
+
+    results, success_count, error_count = run_video_batch(
+        video_ids, lambda video_id: process_single_video_visibility_update(channel_id, video_id, new_visibility),
+        max_workers=10)
+    logger.info(f"Batch visibility update completed for channel {channel_id}: {success_count} success, {error_count} errors")
+    return video_ids, results, success_count, error_count
+
+
+# Random video
+
+def pick_random_video():
+    """Pick a channel weighted by its number of public videos, then a public video from it.
+    Returns (video, total public videos)."""
+    public_channels = []
+    for channel_id, channel_data in repository.iter_channels():
+        if not channel_data or channel_data.get('visibility', '').lower() != 'public':
+            continue
+        channel_videos = [
+            {'video_id': video_id, 'video_data': video_data}
+            for video_id, video_data in repository.iter_channel_videos(channel_id)
+            if video_data and video_data.get('visibility', '').lower() == 'public'
+        ]
+        if channel_videos:
+            public_channels.append({
+                'channel_id': channel_id,
+                'channel_data': channel_data,
+                'video_count': len(channel_videos),
+                'videos': channel_videos
+            })
+
+    if not public_channels:
+        logger.warning("No public channels with videos found for random selection")
+        raise ContentError("No public videos available for random selection", 404)
+
+    total_videos = sum(ch['video_count'] for ch in public_channels)
+    weights = [ch['video_count'] for ch in public_channels]
+    selected_channel = random.choices(public_channels, weights=weights, k=1)[0]
+    selected_video_info = random.choice(selected_channel['videos'])
+
+    random_video = {
+        'channel_id': selected_channel['channel_id'],
+        'video_id': selected_video_info['video_id'],
+        'video_title': selected_video_info['video_data'].get('title', 'Unknown Title'),
+        'video_link': selected_video_info['video_data'].get('link', ''),
+        'channel_name': selected_channel['channel_data'].get('name', 'Unknown Channel'),
+        'channel_image_url': selected_channel['channel_data'].get('image_url', ''),
+        'language': selected_channel['channel_data'].get('language', 'en')
+    }
+    logger.info(f"Selected random video: {random_video['video_id']} from channel {random_video['channel_id']} (total available: {total_videos})")
+    return random_video, total_videos

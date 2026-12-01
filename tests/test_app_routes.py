@@ -65,13 +65,13 @@ def test_logged_out_token_is_rejected(redis):
 
 
 def test_unhandled_errors_do_not_leak_exception_text(monkeypatch):
-    from content import channel
+    from content import repository
 
     class Boom:
         def scan_iter(self, *a, **kw):
             raise RuntimeError('redis://secret-host:6380 AUTH failed')
 
-    monkeypatch.setattr(channel, 'redis_resource_client', Boom())
+    monkeypatch.setattr(repository, 'redis_resource_client', Boom())
     resp = service.app.test_client().get('/dictation-studio/service/channel')
     assert resp.status_code == 500
     assert 'secret-host' not in resp.get_data(as_text=True)
