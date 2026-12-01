@@ -116,7 +116,8 @@ def admin_required(include_user_data=False):
             
             # If admin user data is requested, pass it as additional parameter
             if include_user_data:
-                return func(*args, admin_data, **kwargs)
+                # By keyword, so it can't collide with URL parameters such as recommendation_id
+                return func(*args, admin_data=admin_data, **kwargs)
             else:
                 return func(*args, **kwargs)
                 
