@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import random
+import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -175,6 +177,230 @@ class YouTubeChannelOperations(Resource):
             logger.error(f"Error retrieving channel information: {str(e)}")
             return {"error": f"Error retrieving channel information: {str(e)}"}, 500
 
+SRT_VIDEO_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
+VIDEO_UPLOAD_MAX_WORKERS = 5
+VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS = 300
+REDIS_SAVE_MAX_RETRIES = 3
+
+
+def _update_channel_video_list(channel_key, update):
+    """Atomically read-modify-write the channel's 'videos' JSON list.
+
+    Uses WATCH/MULTI so concurrent uploads (threads or gunicorn workers) can't overwrite each other.
+    `update` gets the current list and returns the new one, or None to leave it unchanged.
+    """
+    def txn(pipe):
+        videos_json = pipe.hget(channel_key, 'videos')
+        try:
+            videos_list = json.loads(videos_json) if videos_json else []
+        except Exception:
+            videos_list = []
+        new_list = update(videos_list)
+        if new_list is not None:
+            pipe.multi()
+            pipe.hset(channel_key, 'videos', json.dumps(new_list))
+    redis_resource_client.transaction(txn, channel_key)
+
+
+def add_video_to_channel_list(channel_key, video_id):
+    _update_channel_video_list(channel_key, lambda videos: None if video_id in videos else videos + [video_id])
+
+
+def remove_video_from_channel_list(channel_key, video_id):
+    _update_channel_video_list(channel_key, lambda videos: [v for v in videos if v != video_id] if video_id in videos else None)
+
+
+def map_transcript_files(transcript_files):
+    """Map uploaded '<video_id>.srt' files to their video ID, skipping invalid names."""
+    file_mapping = {}
+    logger.info(f"Processing {len(transcript_files)} transcript files")
+    for file in transcript_files:
+        if not (file and file.filename):
+            logger.warning(f"Invalid file: {file}")
+            continue
+        original_filename = file.filename
+        if not original_filename.endswith('.srt'):
+            logger.warning(f"Invalid file type: {original_filename}")
+            continue
+        video_id_from_file = original_filename.replace('.srt', '')
+        if not SRT_VIDEO_ID_PATTERN.match(video_id_from_file):
+            logger.warning(f"Invalid video ID format: {video_id_from_file}")
+            continue
+        file_mapping[video_id_from_file] = file
+        logger.info(f"Mapped file: {original_filename} -> video_id: {video_id_from_file}")
+    logger.info(f"File mapping created: {list(file_mapping.keys())}")
+    return file_mapping
+
+
+def _upload_failure(video_id, message, **extra):
+    return {"video_id": video_id, "success": False, "message": message, **extra}
+
+
+def _video_id_for_log(video_data):
+    video_link = video_data.get('video_link', 'unknown')
+    return video_link, (get_video_id(video_link) if video_link != 'unknown' else 'unknown')
+
+
+def _parse_uploaded_srt(video_id, file, uploads_dir):
+    """Save the uploaded SRT and parse it. Returns (transcript, error_result)."""
+    try:
+        file_path = os.path.join(uploads_dir, f"{video_id}.srt")
+        with file_operation_lock:
+            file.save(file_path)
+            logger.info(f"File saved successfully: {file_path}")
+            transcript = parse_srt_file(file_path)
+    except Exception as e:
+        logger.error(f"Error processing uploaded SRT file for video {video_id}: {str(e)}")
+        return None, _upload_failure(video_id, f"Error processing SRT file for video {video_id}: {str(e)}")
+    if not transcript:
+        logger.error(f"Failed to parse uploaded SRT file for video {video_id}")
+        return None, _upload_failure(video_id, f"Failed to parse SRT file for video {video_id}")
+    logger.info(f"Successfully parsed uploaded SRT file for video {video_id}")
+    return transcript, None
+
+
+def _save_video(channel_key, video_key, video_id, video_info):
+    """Save the video hash and add it to the channel list, retrying transient Redis errors."""
+    for attempt in range(REDIS_SAVE_MAX_RETRIES):
+        try:
+            redis_resource_client.hset(video_key, mapping=video_info)
+            add_video_to_channel_list(channel_key, video_id)
+            return None
+        except Exception as redis_error:
+            if attempt == REDIS_SAVE_MAX_RETRIES - 1:
+                logger.error(f"Redis operation failed after {REDIS_SAVE_MAX_RETRIES} attempts for video {video_id}: {str(redis_error)}")
+                return _upload_failure(video_id, f"Database operation failed: {str(redis_error)}")
+            logger.warning(f"Redis operation attempt {attempt + 1} failed for video {video_id}: {str(redis_error)}, retrying...")
+            time.sleep(1)
+
+
+def save_uploaded_video(video_data, file_mapping, uploads_dir):
+    """Validate one uploaded video, parse its SRT and save it. Returns a per-video result dict."""
+    channel_id = video_data.get('channel_id')
+    video_link = video_data.get('video_link')
+    title = video_data.get('title')
+    visibility = video_data.get('visibility', 'hidden')
+
+    video_id = None
+    try:
+        if not channel_id or not video_link:
+            logger.warning(f"Invalid input for video: {video_link}")
+            return _upload_failure(None, f"Invalid input for video: {video_link}. channel_id and video_link are required.")
+
+        channel_key = f"{CHANNEL_PREFIX}{channel_id}"
+        if not redis_resource_client.exists(channel_key):
+            logger.warning(f"Channel with id {channel_id} does not exist")
+            return _upload_failure(None, f"Channel with id {channel_id} does not exist.")
+
+        video_id = get_video_id(video_link)
+        logger.info(f"Extracted video_id: '{video_id}' from URL: {video_link}")
+        if not video_id:
+            logger.warning(f"Invalid YouTube URL: {video_link}")
+            return _upload_failure(None, f"Invalid YouTube URL: {video_link}")
+
+        video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
+        if redis_resource_client.exists(video_key):
+            logger.info(f"Duplicate video: {video_id} in channel {channel_id}, skipping update.")
+            return _upload_failure(video_id, f"Video {video_id} already exists in channel {channel_id}", duplicate=True)
+
+        if video_id not in file_mapping:
+            logger.error(f"No SRT file provided for video {video_id}")
+            return _upload_failure(video_id, f"SRT file is required for video {video_id}")
+
+        if not title:
+            logger.error(f"Title is required for video {video_id}")
+            return _upload_failure(video_id, f"Title is required for video {video_id}")
+
+        transcript, error = _parse_uploaded_srt(video_id, file_mapping[video_id], uploads_dir)
+        if error:
+            return error
+
+        transcript_source = "uploaded_srt"
+        video_info = {
+            "link": video_link,
+            "video_id": video_id,
+            "title": title,
+            "visibility": visibility,
+            "transcript": json.dumps(transcript),
+            "transcript_source": transcript_source,
+            "created_at": int(datetime.now(timezone.utc).timestamp() * 1000)
+        }
+        error = _save_video(channel_key, video_key, video_id, video_info)
+        if error:
+            return error
+
+        logger.info(f"Successfully saved video {video_id} for channel {channel_id} with transcript source: {transcript_source}")
+        return {
+            "video_id": video_id,
+            "success": True,
+            "message": f"Video {video_id} saved successfully for channel {channel_id}",
+            "transcript_source": transcript_source,
+            "transcript_count": len(transcript)
+        }
+    except Exception as e:
+        logger.error(f"Error processing video {video_link}: {str(e)}")
+        return _upload_failure(video_id, f"Error processing video: {str(e)}")
+
+
+def process_video_uploads(data, file_mapping, uploads_dir):
+    """Save all videos concurrently. Returns (results sorted by video_id, success_count, error_count, duplicate_ids)."""
+    results = []
+    duplicate_video_ids = []
+    success_count = 0
+    error_count = 0
+    total = len(data)
+
+    max_workers = min(VIDEO_UPLOAD_MAX_WORKERS, total)
+    logger.info(f"Starting concurrent processing with {max_workers} workers for {total} videos")
+    start_time = datetime.now()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_video = {
+            executor.submit(save_uploaded_video, video_data, file_mapping, uploads_dir): video_data
+            for video_data in data
+        }
+        logger.info(f"Submitted {len(future_to_video)} tasks to thread pool")
+
+        completed_count = 0
+        try:
+            for future in as_completed(future_to_video, timeout=VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS):
+                completed_count += 1
+                try:
+                    result = future.result()
+                except Exception as e:
+                    video_link, video_id = _video_id_for_log(future_to_video[future])
+                    results.append(_upload_failure(video_id, f"Thread execution error: {str(e)}"))
+                    error_count += 1
+                    logger.error(f"[{completed_count}/{total}] Thread execution error for video {video_link}: {str(e)}")
+                    continue
+
+                results.append(result)
+                video_id = result.get("video_id", "unknown")
+                if result.get("duplicate"):
+                    duplicate_video_ids.append(result["video_id"])
+                    logger.info(f"[{completed_count}/{total}] Duplicate video: {video_id}")
+                elif result.get("success"):
+                    success_count += 1
+                    logger.info(f"[{completed_count}/{total}] Successfully processed video: {video_id}")
+                else:
+                    error_count += 1
+                    logger.warning(f"[{completed_count}/{total}] Failed to process video: {video_id} - {result.get('message', 'Unknown error')}")
+        except TimeoutError:
+            logger.error(f"Batch processing timeout after {VIDEO_UPLOAD_BATCH_TIMEOUT_SECONDS} seconds. Completed {completed_count}/{total} videos")
+            for future, video_data in future_to_video.items():
+                if not future.done():
+                    future.cancel()
+                    _, video_id = _video_id_for_log(video_data)
+                    results.append(_upload_failure(video_id, "Processing timeout - operation cancelled"))
+                    error_count += 1
+                    logger.warning(f"Cancelled video processing due to timeout: {video_id}")
+
+    processing_time = (datetime.now() - start_time).total_seconds()
+    logger.info(f"Concurrent processing completed in {processing_time:.2f} seconds. Success: {success_count}, Errors: {error_count}, Duplicates: {len(duplicate_video_ids)}")
+    results.sort(key=lambda x: x.get('video_id') or '')
+    return results, success_count, error_count, duplicate_video_ids
+
+
 @ns.route('/video-list')
 class YouTubeVideoList(Resource):
     @jwt_required()
@@ -193,283 +419,21 @@ class YouTubeVideoList(Resource):
                 logger.warning("Invalid input: data is required")
                 return {"error": "Invalid input. Data is required."}, 400
 
-            results = []
-            duplicate_video_ids = []
-            file_mapping = {}
-            logger.info(f"Processing {len(transcript_files)} transcript files")
-            for file in transcript_files:
-                if file and file.filename:
-                    original_filename = file.filename
-                    
-                    # Validate file extension
-                    if not original_filename.endswith('.srt'):
-                        logger.warning(f"Invalid file type: {original_filename}")
-                        continue
-                    
-                    # Extract video ID directly from original filename
-                    video_id_from_file = original_filename.replace('.srt', '')
-                    
-                    # Basic validation for YouTube video ID format
-                    import re
-                    if not re.match(r'^[a-zA-Z0-9_-]+$', video_id_from_file):
-                        logger.warning(f"Invalid video ID format: {video_id_from_file}")
-                        continue
-                    
-                    file_mapping[video_id_from_file] = file
-                    logger.info(f"Mapped file: {original_filename} -> video_id: {video_id_from_file}")
-                else:
-                    logger.warning(f"Invalid file: {file}")
-            
-            logger.info(f"File mapping created: {list(file_mapping.keys())}")
+            file_mapping = map_transcript_files(transcript_files)
+            results, success_count, error_count, duplicate_video_ids = process_video_uploads(data, file_mapping, uploads_dir)
 
-            def process_single_video(video_data):
-                channel_id = video_data.get('channel_id')
-                video_link = video_data.get('video_link')
-                title = video_data.get('title')
-                visibility = video_data.get('visibility', 'hidden')
-
-                video_id = None
-                try:
-                    if not channel_id or not video_link:
-                        logger.warning(f"Invalid input for video: {video_link}")
-                        return {
-                            "video_id": None,
-                            "success": False,
-                            "message": f"Invalid input for video: {video_link}. channel_id and video_link are required."
-                        }
-
-                    channel_key = f"{CHANNEL_PREFIX}{channel_id}"
-                    if not redis_resource_client.exists(channel_key):
-                        logger.warning(f"Channel with id {channel_id} does not exist")
-                        return {
-                            "video_id": None,
-                            "success": False,
-                            "message": f"Channel with id {channel_id} does not exist."
-                        }
-
-                    video_id = get_video_id(video_link)
-                    logger.info(f"Extracted video_id: '{video_id}' from URL: {video_link}")
-                    if not video_id:
-                        logger.warning(f"Invalid YouTube URL: {video_link}")
-                        return {
-                            "video_id": None,
-                            "success": False,
-                            "message": f"Invalid YouTube URL: {video_link}"
-                        }
-
-                    video_key = f"{VIDEO_PREFIX}{channel_id}:{video_id}"
-                    if redis_resource_client.exists(video_key):
-                        logger.info(f"Duplicate video: {video_id} in channel {channel_id}, skipping update.")
-                        return {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": f"Video {video_id} already exists in channel {channel_id}",
-                            "duplicate": True
-                        }
-
-                    # SRT file is required for all videos
-                    if video_id not in file_mapping:
-                        logger.error(f"No SRT file provided for video {video_id}")
-                        return {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": f"SRT file is required for video {video_id}"
-                        }
-                    
-                    # Title is required
-                    if not title:
-                        logger.error(f"Title is required for video {video_id}")
-                        return {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": f"Title is required for video {video_id}"
-                        }
-                    
-                    # Process uploaded SRT file
-                    transcript = None
-                    transcript_source = "uploaded_srt"
-                    try:
-                        filename = f"{video_id}.srt"
-                        file_path = os.path.join(uploads_dir, filename)
-                        
-                        # Use thread lock for file operations to prevent conflicts
-                        with file_operation_lock:
-                            file_mapping[video_id].save(file_path)
-                            logger.info(f"File saved successfully: {file_path}")
-                            transcript = parse_srt_file(file_path)
-                        if transcript:
-                            logger.info(f"Successfully parsed uploaded SRT file for video {video_id}")
-                        else:
-                            logger.error(f"Failed to parse uploaded SRT file for video {video_id}")
-                            return {
-                                "video_id": video_id,
-                                "success": False,
-                                "message": f"Failed to parse SRT file for video {video_id}"
-                            }
-                    except Exception as e:
-                        logger.error(f"Error processing uploaded SRT file for video {video_id}: {str(e)}")
-                        return {
-                            "video_id": video_id,
-                            "success": False,
-                            "message": f"Error processing SRT file for video {video_id}: {str(e)}"
-                        }
-                    # Save video info to Redis with retry mechanism
-                    video_info = {
-                        "link": video_link,
-                        "video_id": video_id,
-                        "title": title,
-                        "visibility": visibility,
-                        "transcript": json.dumps(transcript),
-                        "transcript_source": transcript_source,
-                        "created_at": int(datetime.now(timezone.utc).timestamp() * 1000)
-                    }
-                    
-                    # Retry Redis operations up to 3 times
-                    max_retries = 3
-                    for attempt in range(max_retries):
-                        try:
-                            redis_resource_client.hset(video_key, mapping=video_info)
-                            
-                            # Update channel's video list
-                            videos_json = redis_resource_client.hget(channel_key, 'videos')
-                            try:
-                                videos_list = json.loads(videos_json) if videos_json else []
-                            except Exception:
-                                videos_list = []
-                            if video_id not in videos_list:
-                                videos_list.append(video_id)
-                                redis_resource_client.hset(channel_key, 'videos', json.dumps(videos_list))
-                            break  # Success, exit retry loop
-                            
-                        except Exception as redis_error:
-                            if attempt == max_retries - 1:  # Last attempt
-                                logger.error(f"Redis operation failed after {max_retries} attempts for video {video_id}: {str(redis_error)}")
-                                return {
-                                    "video_id": video_id,
-                                    "success": False,
-                                    "message": f"Database operation failed: {str(redis_error)}"
-                                }
-                            else:
-                                logger.warning(f"Redis operation attempt {attempt + 1} failed for video {video_id}: {str(redis_error)}, retrying...")
-                                import time
-                                time.sleep(1)  # Wait 1 second before retry
-                    
-                    success_message = f"Video {video_id} saved successfully for channel {channel_id}"
-                    
-                    logger.info(f"Successfully saved video {video_id} for channel {channel_id} with transcript source: {transcript_source}")
-                    return {
-                        "video_id": video_id,
-                        "success": True,
-                        "message": success_message,
-                        "transcript_source": transcript_source,
-                        "transcript_count": len(transcript) if transcript else 0
-                    }
-                    
-                except Exception as e:
-                    logger.error(f"Error processing video {video_link}: {str(e)}")
-                    return {
-                        "video_id": video_id,
-                        "success": False,
-                        "message": f"Error processing video: {str(e)}"
-                    }
-
-            # Process all videos concurrently with ThreadPoolExecutor
-            results = []
-            duplicate_video_ids = []
-            success_count = 0
-            error_count = 0
-            
-            # Use ThreadPoolExecutor for concurrent processing
-            max_workers = min(5, len(data))  # Limit to 5 concurrent threads
-            logger.info(f"Starting concurrent processing with {max_workers} workers for {len(data)} videos")
-            
-            start_time = datetime.now()
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit all tasks
-                future_to_video = {
-                    executor.submit(process_single_video, video_data): video_data
-                    for video_data in data
-                }
-                
-                logger.info(f"Submitted {len(future_to_video)} tasks to thread pool")
-                
-                # Collect results as they complete with timeout
-                completed_count = 0
-                timeout_seconds = 300  # 5 minutes timeout per batch
-                
-                try:
-                    for future in as_completed(future_to_video, timeout=timeout_seconds):
-                        completed_count += 1
-                        try:
-                            result = future.result(timeout=60)  # 1 minute timeout per video
-                            results.append(result)
-                            
-                            video_id = result.get("video_id", "unknown")
-                            
-                            if result.get("duplicate"):
-                                duplicate_video_ids.append(result["video_id"])
-                                logger.info(f"[{completed_count}/{len(data)}] Duplicate video: {video_id}")
-                            elif result.get("success"):
-                                success_count += 1
-                                logger.info(f"[{completed_count}/{len(data)}] Successfully processed video: {video_id}")
-                            else:
-                                error_count += 1
-                                logger.warning(f"[{completed_count}/{len(data)}] Failed to process video: {video_id} - {result.get('message', 'Unknown error')}")
-                                
-                        except Exception as e:
-                            video_data = future_to_video[future]
-                            video_link = video_data.get('video_link', 'unknown')
-                            video_id = get_video_id(video_link) if video_link != 'unknown' else 'unknown'
-                            
-                            error_result = {
-                                "video_id": video_id,
-                                "success": False,
-                                "message": f"Thread execution error: {str(e)}"
-                            }
-                            results.append(error_result)
-                            error_count += 1
-                            logger.error(f"[{completed_count}/{len(data)}] Thread execution error for video {video_link}: {str(e)}")
-                            
-                except TimeoutError:
-                    logger.error(f"Batch processing timeout after {timeout_seconds} seconds. Completed {completed_count}/{len(data)} videos")
-                    # Cancel remaining futures
-                    for future in future_to_video:
-                        if not future.done():
-                            future.cancel()
-                            video_data = future_to_video[future]
-                            video_link = video_data.get('video_link', 'unknown')
-                            video_id = get_video_id(video_link) if video_link != 'unknown' else 'unknown'
-                            
-                            timeout_result = {
-                                "video_id": video_id,
-                                "success": False,
-                                "message": "Processing timeout - operation cancelled"
-                            }
-                            results.append(timeout_result)
-                            error_count += 1
-                            logger.warning(f"Cancelled video processing due to timeout: {video_id}")
-            
-            processing_time = (datetime.now() - start_time).total_seconds()
-            logger.info(f"Concurrent processing completed in {processing_time:.2f} seconds. Success: {success_count}, Errors: {error_count}, Duplicates: {len(duplicate_video_ids)}")
-
-            # Sort results by video_id for consistent ordering
-            results.sort(key=lambda x: x.get('video_id') or '')
-
-            # Prepare response
             response = {
                 "results": results,
                 "total_videos": len(data),
                 "success_count": success_count,
                 "error_count": error_count
             }
-            
             if duplicate_video_ids:
                 response["message"] = "partially success"
                 response["duplicate_video_ids"] = duplicate_video_ids
             else:
                 response["message"] = "success" if error_count == 0 else "partially success"
-            
+
             logger.info(f"Video upload completed: {success_count} success, {error_count} errors, {len(duplicate_video_ids)} duplicates")
             return response, 200
         except Exception as e:
@@ -570,15 +534,7 @@ class YouTubeVideoDelete(Resource):
             redis_resource_client.delete(video_key)
 
             # Remove video_id from channel's 'videos' field (JSON array in hash)
-            channel_key = f"{CHANNEL_PREFIX}{channel_id}"
-            videos_json = redis_resource_client.hget(channel_key, 'videos')
-            try:
-                videos_list = json.loads(videos_json) if videos_json else []
-            except Exception:
-                videos_list = []
-            if video_id in videos_list:
-                videos_list.remove(video_id)
-                redis_resource_client.hset(channel_key, 'videos', json.dumps(videos_list))
+            remove_video_from_channel_list(f"{CHANNEL_PREFIX}{channel_id}", video_id)
 
             for user_key in redis_user_client.scan_iter(f"{USER_PREFIX}*"):
                 user_data = redis_user_client.hgetall(user_key)
