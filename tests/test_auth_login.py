@@ -12,7 +12,6 @@ VALID_SUPABASE_TOKEN = 'valid-supabase-token'
 
 @pytest.fixture
 def auth_client(redis, monkeypatch):
-    monkeypatch.setattr(auth, 'redis_user_client', redis)
     monkeypatch.setattr(auth, 'get_supabase_user_email',
                         lambda token: VERIFIED_EMAIL if token == VALID_SUPABASE_TOKEN else None)
     flask_app = Flask(__name__)

@@ -12,18 +12,15 @@ import fakeredis
 import pytest
 import redis_manager
 
-_fake = fakeredis.FakeRedis(decode_responses=True)
-redis_manager.RedisManager.get_user_client = classmethod(lambda cls: _fake)
+# Every module gets its Redis clients from RedisManager at import time, so swapping the
+# factory here (before anything else is imported) puts the whole app on one in-memory server.
+_server = fakeredis.FakeServer()
+redis_manager.RedisManager._get_client = classmethod(
+    lambda cls, db, max_connections: cls._clients.setdefault(
+        db, fakeredis.FakeRedis(server=_server, db=db, decode_responses=True)))
 
-import auth_helpers  # noqa: E402
-import plans  # noqa: E402
 import payment_zpay  # noqa: E402
 import payment  # noqa: E402
-
-plans.redis_user_client = _fake
-auth_helpers.redis_user_client = _fake
-payment_zpay.redis_user_client = _fake
-payment.redis_user_client = _fake
 
 from flask import Flask  # noqa: E402
 from flask_jwt_extended import JWTManager, create_access_token  # noqa: E402
@@ -34,9 +31,17 @@ TEST_EMAIL = 'user@example.test'
 
 @pytest.fixture
 def redis():
-    _fake.flushall()
-    yield _fake
-    _fake.flushall()
+    """The user DB (0). Flushes every DB before and after the test."""
+    client = redis_manager.RedisManager.get_user_client()
+    client.flushall()
+    yield client
+    client.flushall()
+
+
+@pytest.fixture
+def resource_redis(redis):
+    """The resource DB (1): channels and videos."""
+    return redis_manager.RedisManager.get_resource_client()
 
 
 @pytest.fixture

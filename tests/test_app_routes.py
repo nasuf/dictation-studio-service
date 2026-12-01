@@ -49,11 +49,9 @@ def test_register_endpoint_is_gone():
     assert '/dictation-studio/auth/register' not in _rules()
 
 
-def test_logged_out_token_is_rejected(monkeypatch):
-    import fakeredis
+def test_logged_out_token_is_rejected(redis):
     from flask_jwt_extended import create_access_token, decode_token
     import auth_helpers
-    monkeypatch.setattr(auth_helpers, 'redis_blacklist_client', fakeredis.FakeRedis(decode_responses=True))
     with service.app.app_context():
         token = create_access_token(identity='x@example.test')
         jti = decode_token(token)['jti']

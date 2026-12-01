@@ -2,7 +2,6 @@
 import io
 import json
 
-import fakeredis
 import pytest
 from flask import Flask
 from flask_jwt_extended import JWTManager, create_access_token
@@ -14,16 +13,6 @@ from service_ns import ns
 ADMIN_EMAIL = 'admin@example.test'
 CHANNEL_ID = 'test_channel'
 SRT = "1\n00:00:01,000 --> 00:00:02,500\nHello world\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond line\n"
-
-
-@pytest.fixture
-def resource_redis(redis):
-    fake = fakeredis.FakeRedis(db=1, decode_responses=True)
-    original = channel.redis_resource_client
-    channel.redis_resource_client = fake
-    channel.redis_user_client = redis
-    yield fake
-    channel.redis_resource_client = original
 
 
 @pytest.fixture
