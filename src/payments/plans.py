@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+from config import USER_PLAN_DEFAULT
 from payments import repository
 
 logger = logging.getLogger(__name__)
@@ -30,30 +31,8 @@ def get_plan_name_by_duration(days_duration):
     else:  # 0 or negative (except -1)
         return "Free"
 
-def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_order=None, from_code=None):
-    """
-    Update user's membership plan with comprehensive handling of existing plans
-    
-    Args:
-        user_email (str): User's email
-        plan_name (str): Plan name (Premium/Pro/Basic/Free)
-        duration (int): Number of days to add
-        isRecurring (bool): Whether the plan is recurring
-        from_order (str, optional): Order number that triggered this update
-        from_code (str, optional): Verification code that triggered this update
-    
-    Returns:
-        dict: Updated plan data
-    """
-    # 获取用户当前计划
-    user_data = repository.get_user_data(user_email)
-    current_plan = None
-    if 'plan' in user_data:
-        try:
-            current_plan = json.loads(user_data['plan'])
-        except json.JSONDecodeError:
-            current_plan = None
-
+def _granted_plan(current_plan, plan_name, duration, isRecurring, user_email):
+    """The plan after adding `duration` days to current_plan (None if the user has none)."""
     # 计算新的过期时间
     now = datetime.now(timezone.utc)
     new_expire_time = now + timedelta(days=duration)
@@ -62,7 +41,7 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
     if current_plan and current_plan.get('expireTime'):
         try:
             expire_time_value = current_plan['expireTime']
-            
+
             # Handle only millisecond timestamp format
             if isinstance(expire_time_value, (int, float)):
                 current_expire_timestamp_ms = int(expire_time_value)
@@ -73,76 +52,110 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
             # 如果当前计划未过期，从当前过期时间开始累加
             if current_expire_time > now:
                 new_expire_time = current_expire_time + timedelta(days=duration)
-            else:
-                new_expire_time = now + timedelta(days=duration)
-            
+
             # 确定最终的计划名称（保留较高级别的计划）
             current_plan_name = current_plan.get('name', 'Free')
             plan_levels = {'Premium': 3, 'Pro': 2, 'Basic': 1, 'Free': 0}
-            current_level = plan_levels.get(current_plan_name, 0)
-            new_level = plan_levels.get(plan_name, 0)
-            final_plan_name = current_plan_name if current_level >= new_level else plan_name
+            if plan_levels.get(current_plan_name, 0) >= plan_levels.get(plan_name, 0):
+                plan_name = current_plan_name
 
             # 保持原有的recurring状态，如果当前是recurring的话
-            isRecurring = current_plan.get('isRecurring', isRecurring)
-            
-            plan_data = {
-                "name": final_plan_name,
-                "expireTime": int(new_expire_time.timestamp() * 1000) if not isRecurring else None,
-                "nextPaymentTime": int(new_expire_time.timestamp() * 1000) if isRecurring else None,
-                "isRecurring": isRecurring,
-                "status": "active"
-            }
+            # Older plans store it as the string 'false', which is truthy
+            isRecurring = str(current_plan.get('isRecurring', isRecurring)).lower() == 'true'
         except (ValueError, TypeError, OSError) as e:
             logger.warning(f"Error parsing current expire time for user {user_email}: {str(e)}")
             # 如果解析当前过期时间失败，使用新计算的值
-            plan_data = {
-                "name": plan_name,
-                "expireTime": int(new_expire_time.timestamp() * 1000) if not isRecurring else None,
-                "nextPaymentTime": int(new_expire_time.timestamp() * 1000) if isRecurring else None,
-                "isRecurring": isRecurring,
-                "status": "active"
-            }
-    else:
-        # 如果没有当前计划，创建新的计划数据
-        plan_data = {
-            "name": plan_name,
-            "expireTime": int(new_expire_time.timestamp() * 1000) if not isRecurring else None,
-            "nextPaymentTime": int(new_expire_time.timestamp() * 1000) if isRecurring else None,
-            "isRecurring": isRecurring,
-            "status": "active"
-        }
 
-    # 记录计划更新历史
-    update_history = []
-    if 'plan_update_history' in user_data:
-        try:
-            update_history = json.loads(user_data['plan_update_history'])
-        except json.JSONDecodeError:
-            update_history = []
-
-    # 创建更新记录
-    update_record = {
-        'time': int(datetime.now(timezone.utc).timestamp() * 1000),
-        'days_added': duration
+    return {
+        "name": plan_name,
+        "expireTime": int(new_expire_time.timestamp() * 1000) if not isRecurring else None,
+        "nextPaymentTime": int(new_expire_time.timestamp() * 1000) if isRecurring else None,
+        "isRecurring": isRecurring,
+        "status": "active"
     }
 
-    if from_order:
-        update_record['order_id'] = from_order
-    if from_code:
-        update_record['code'] = from_code
 
-    update_history.append(update_record)
+def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_order=None, from_code=None,
+                     source='admin'):
+    """
+    Add `duration` days of `plan_name` to the user's plan, keeping the higher tier, and record it.
+
+    Args:
+        user_email (str): User's email
+        plan_name (str): Plan name (Premium/Pro/Basic/Free)
+        duration (int): Number of days to add
+        isRecurring (bool): Whether the plan is recurring
+        from_order (str, optional): Order number that triggered this update (at most one grant per order)
+        from_code (str, optional): Verification code that triggered this update
+        source (str): What granted it: zpay_order, code, stripe or admin
+
+    Returns:
+        dict: Updated plan data
+    """
+    history = {
+        'time': _now_ms(),
+        'days_added': duration,
+        'order_id': from_order,
+        'code': from_code,
+        'source': source,
+    }
+    # The user's row stays locked from the read to the write, so concurrent grants stack
+    plan_data = repository.grant_plan(
+        user_email, lambda current: (_granted_plan(current, plan_name, duration, isRecurring, user_email), history))
 
     # 如果用户获得了付费计划（不是Free），删除quota信息
     if plan_name != 'Free':
         repository.delete_quota(user_email)
         logger.info(f"Deleted quota information for user {user_email} after upgrading to {plan_name} plan")
 
-    # 存储计划数据和历史记录到Redis
-    repository.save_plan_and_history(user_email, plan_data, update_history)
-
     return plan_data
+
+
+def _now_ms():
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def get_plan(user_email):
+    """The user's plan dict, or None if they have none."""
+    return repository.get_plan(user_email)
+
+
+def ensure_plan(user_email):
+    """The user's plan, giving them the default plan first if they have none (new users)."""
+    return repository.ensure_plan(user_email, json.loads(USER_PLAN_DEFAULT))
+
+
+def set_plan(user_email, plan_data, source):
+    """Replace the plan as is (admin set). update_user_plan is for adding days."""
+    repository.save_plan(user_email, plan_data, {'time': _now_ms(), 'source': source})
+
+
+def with_plan(user_info, plan):
+    """Put the stored plan into a user dict built from the Redis hash, whose own 'plan' field is stale."""
+    user_info.pop('plan', None)
+    if plan is not None:
+        user_info['plan'] = plan
+    return user_info
+
+
+def attach_plan(user_info, user_email):
+    """with_plan for one user (one query); {} stays {}."""
+    if not user_info:
+        return user_info
+    return with_plan(user_info, repository.get_plan(user_email))
+
+
+def get_all_plans():
+    """{email: plan} for every user with a plan."""
+    return repository.get_all_plans()
+
+
+def attach_plans(users):
+    """with_plan for a list of user dicts with an 'email' key (one query for all)."""
+    plans = repository.get_all_plans()
+    for user_info in users:
+        with_plan(user_info, plans.get(user_info.get('email')))
+    return users
 
 def is_plan_valid(user_info):
     """Check if user's plan is valid"""
@@ -193,15 +206,8 @@ def check_dictation_quota(user_id, channel_id, video_id):
         dict: Dictionary containing quota information
     """
     user_data = repository.get_user_data(user_id)
-    
-    # Get user plan information
-    plan_info = None
-    if user_data and 'plan' in user_data:
-        try:
-            plan_info = json.loads(user_data['plan'])
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            plan_info = None
-    
+    plan_info = repository.get_plan(user_id)
+
     # If user has any plan, no limit
     if plan_info and plan_info.get("name"):
         return {
@@ -323,15 +329,8 @@ def register_dictation_video(user_id, channel_id, video_id):
     logger.info(f"Registering video for user {user_id}")
     
     user_data = repository.get_user_data(user_id)
-    
-    # Get user plan information
-    plan_info = None
-    if user_data and 'plan' in user_data:
-        try:
-            plan_info = json.loads(user_data['plan'])
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            plan_info = None
-    
+    plan_info = repository.get_plan(user_id)
+
     # If user has any plan, no need to register, return success directly
     if plan_info and plan_info.get("name"):
         return True
@@ -417,8 +416,7 @@ def check_expired_plans():
         permanent_threshold_ms = current_timestamp_ms + (365 * 50 * 24 * 60 * 60 * 1000)
         expired_count = 0
 
-        for user_email, plan_raw in repository.iter_user_plans():
-            plan_data = json.loads(plan_raw)
+        for user_email, plan_data in repository.iter_user_plans():
 
             expire_time_value = plan_data.get('expireTime')
             if not expire_time_value:
@@ -437,7 +435,8 @@ def check_expired_plans():
             if str(plan_data.get('isRecurring')).lower() == 'true' and 'cancelAt' not in plan_data:
                 continue
 
-            repository.save_plan(user_email, {'name': 'Free', 'expireTime': None, 'isRecurring': 'false'})
+            repository.save_plan(user_email, {'name': 'Free', 'expireTime': None, 'isRecurring': 'false'},
+                                 {'time': current_timestamp_ms, 'source': 'expired'})
             logger.info(f"Plan expired for user {user_email}, reset to Free plan")
             expired_count += 1
         return {"message": "Expired plans check completed", "expired": expired_count}

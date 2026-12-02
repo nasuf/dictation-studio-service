@@ -7,7 +7,7 @@ from unittest import mock
 import stripe
 from flask_jwt_extended import create_access_token
 
-from conftest import TEST_EMAIL
+from conftest import TEST_EMAIL, code_exists, get_plan, plan_history, set_plan
 
 DAY_MS = 86400 * 1000
 ADMIN_EMAIL = 'admin@example.test'
@@ -20,7 +20,7 @@ def _admin_headers(app, redis):
 
 
 def _plan(redis, email=TEST_EMAIL):
-    return json.loads(redis.hget(f'user:{email}', 'plan'))
+    return get_plan(email)
 
 
 def test_generated_code_can_be_redeemed_once(app, client, redis, auth_headers):
@@ -52,7 +52,7 @@ def test_verify_code_rejects_bad_codes(app, client, redis, auth_headers):
                        json={'code': f'{random_part}-00000000'}).status_code == 400
     assert client.post('/payment/verify-code', headers=auth_headers,
                        json={'code': 'unknown-00000000'}).status_code == 404
-    assert redis.exists(f'verification_code:{random_part}')
+    assert code_exists(random_part)
 
 
 def test_generate_code_validates_input_and_role(app, client, redis, auth_headers):
@@ -73,8 +73,8 @@ def test_custom_code_assigns_its_days(app, client, redis):
     plan = _plan(redis)
     assert plan['name'] == 'Basic'
     assert abs(plan['expireTime'] - (int(time.time() * 1000) + 45 * DAY_MS)) < 60_000
-    history = json.loads(redis.hget(f'user:{TEST_EMAIL}', 'plan_update_history'))
-    assert history[-1]['code'] == code
+    history = plan_history()
+    assert history[-1]['code'] == code and history[-1]['source'] == 'code'
 
 
 def test_assign_code_to_unknown_user_is_404(app, client, redis):
@@ -134,7 +134,8 @@ def test_webhook_ignores_unpaid_and_rejects_bad_signature(client, redis):
 
 
 def test_verify_session_returns_user_info_without_password(client, redis, auth_headers):
-    redis.hset(f'user:{TEST_EMAIL}', mapping={'plan': json.dumps({'name': 'Pro'}), 'username': 'u', 'password': 'x'})
+    redis.hset(f'user:{TEST_EMAIL}', mapping={'plan': json.dumps({'name': 'Stale'}), 'username': 'u', 'password': 'x'})
+    set_plan({'name': 'Pro'})
     session = SimpleNamespace(payment_status='paid', metadata={'user_email': TEST_EMAIL})
     with mock.patch.object(stripe.checkout.Session, 'retrieve', return_value=session):
         resp = client.post('/payment/verify-session/cs_1', headers=auth_headers)
@@ -144,8 +145,8 @@ def test_verify_session_returns_user_info_without_password(client, redis, auth_h
 
 def test_cancel_subscription_moves_next_payment_to_expire_time(client, redis, auth_headers):
     next_payment = int(time.time() * 1000) + 10 * DAY_MS
-    redis.hset(f'user:{TEST_EMAIL}', 'plan', json.dumps(
-        {'name': 'Pro', 'isRecurring': True, 'nextPaymentTime': next_payment, 'expireTime': None}))
+    redis.hset(f'user:{TEST_EMAIL}', 'email', TEST_EMAIL)
+    set_plan({'name': 'Pro', 'isRecurring': True, 'nextPaymentTime': next_payment, 'expireTime': None})
     customers = SimpleNamespace(data=[SimpleNamespace(id='cus_1')])
     subs = SimpleNamespace(data=[SimpleNamespace(id='sub_1')])
     with mock.patch.object(stripe.Customer, 'list', return_value=customers), \
@@ -160,7 +161,8 @@ def test_cancel_subscription_moves_next_payment_to_expire_time(client, redis, au
 
 
 def test_cancel_subscription_without_recurring_plan_is_404(client, redis, auth_headers):
-    redis.hset(f'user:{TEST_EMAIL}', 'plan', json.dumps({'name': 'Pro', 'isRecurring': False}))
+    redis.hset(f'user:{TEST_EMAIL}', 'email', TEST_EMAIL)
+    set_plan({'name': 'Pro', 'isRecurring': False})
     assert client.post('/payment/cancel-subscription', headers=auth_headers).status_code == 404
     redis.delete(f'user:{TEST_EMAIL}')
     assert client.post('/payment/cancel-subscription', headers=auth_headers).status_code == 404

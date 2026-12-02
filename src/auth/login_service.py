@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from auth import repository
 from auth.errors import AuthError
 from auth.supabase import get_supabase_user_email
+from payments import plans
 from config import (SUPABASE_AUTH_REQUIRED, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT,
                     USER_PLAN_DEFAULT, USER_ROLE_DEFAULT)
 
@@ -17,7 +18,8 @@ def _now_ms():
 
 
 def parse_user_data(user_data):
-    """The user hash without the password, with JSON fields (plan, config, ...) decoded."""
+    """The user hash without the password, with JSON fields (config, ...) decoded.
+    Its 'plan' field is stale (plans moved to Postgres); callers overlay the real one."""
     user_info = {}
     for k, v in user_data.items():
         if k != 'password':
@@ -59,7 +61,7 @@ def save_userinfo(email, data):
             'username': data['username'],
             'updated_at': _now_ms()
         })
-        return parse_user_data(repository.get_user(email))
+        return _with_plan(parse_user_data(repository.get_user(email)), email)
 
     now = _now_ms()
     user_info = {
@@ -78,7 +80,7 @@ def save_userinfo(email, data):
     redis_data['plan'] = USER_PLAN_DEFAULT
     redis_data['dictation_config'] = USER_DICTATION_CONFIG_DEFAULT
     repository.save_user(email, redis_data)
-    return user_info
+    return plans.with_plan(user_info, plans.ensure_plan(email))
 
 
 def login(email, username, avatar):
@@ -105,11 +107,16 @@ def login(email, username, avatar):
         logger.info(f"Updating existing user: {email}")
 
     repository.save_user(email, user_data)
-    return parse_user_data(repository.get_user(email))
+    return _with_plan(parse_user_data(repository.get_user(email)), email)
+
+
+def _with_plan(user_info, email):
+    """The plan lives in Postgres; users created before it get the default plan here."""
+    return plans.with_plan(user_info, plans.ensure_plan(email))
 
 
 def get_user_info(email):
-    return parse_user_data(repository.get_user(email))
+    return plans.attach_plan(parse_user_data(repository.get_user(email)), email)
 
 
 def email_exists(email):

@@ -7,7 +7,7 @@ import stripe
 from config import STRIPE_CANCEL_URL, STRIPE_SECRET_KEY, STRIPE_SUCCESS_URL, STRIPE_WEBHOOK_SECRET
 from payments import repository
 from payments.errors import PaymentError
-from payments.plans import update_user_plan
+from payments.plans import attach_plan, update_user_plan
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ def handle_webhook(payload, sig_header):
         raise PaymentError("Missing required metadata", 400)
 
     try:
-        plan_data = update_user_plan(user_email, plan_name, duration, isRecurring)
+        plan_data = update_user_plan(user_email, plan_name, duration, isRecurring, source='stripe')
     except Exception as e:
         # A non-2xx reply makes Stripe redeliver the webhook later
         logger.error(f"Error updating user plan for session {session.id}: {str(e)}")
@@ -105,7 +105,8 @@ def verify_session(session_id):
     """Returns (payment_status, user_info) for a checkout session."""
     session = stripe.checkout.Session.retrieve(session_id)
     logger.info(f"Session verification successful: {session}")
-    return session.payment_status, repository.get_public_user_info(session.metadata.get('user_email'))
+    user_email = session.metadata.get('user_email')
+    return session.payment_status, attach_plan(repository.get_public_user_info(user_email), user_email)
 
 
 def cancel_subscription(user_email):
@@ -132,7 +133,7 @@ def cancel_subscription(user_email):
     plan_data['status'] = 'cancelled'
     plan_data['expireTime'] = plan_data['nextPaymentTime']
     plan_data.pop('nextPaymentTime', None)
-    repository.save_plan(user_email, plan_data)
+    repository.save_plan(user_email, plan_data, {'time': plan_data['cancelledAt'], 'source': 'stripe_cancel'})
 
     logger.info(f"Subscription cancelled for user: {user_email}")
     return plan_data

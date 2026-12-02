@@ -9,6 +9,7 @@ from flask_restx import Api
 
 import admin.stats  # noqa: F401  registers routes on the service ns
 from auth import login_service, routes as auth
+from conftest import get_plan, plan_history, set_plan
 from content.namespace import ns
 
 ADMIN = 'admin@example.test'
@@ -46,7 +47,9 @@ def test_userinfo_creates_then_updates_user(env, redis):
     assert user['role'] == 'User' and isinstance(user['plan'], dict) and isinstance(user['dictation_config'], dict)
     assert user['created_at'] == user['updated_at'] and resp.headers['x-ds-refresh-token']
     stored = redis.hgetall(f'user:{USER}')
-    assert isinstance(json.loads(stored['plan']), dict) and stored['language'] == user['language']
+    assert get_plan(USER) == user['plan'] == {'name': 'Free', 'expireTime': None, 'isRecurring': False,
+                                              'status': 'active'}
+    assert stored['language'] == user['language']
 
     redis.hset(f'user:{USER}', mapping={'role': 'Admin', 'password': 'p'})
     user = client.post('/auth/userinfo', json=_login_body(username='new', avatar='b')).json['user']
@@ -81,7 +84,8 @@ def test_check_email(env):
 
 def test_users_list_is_admin_only_and_hides_passwords(env, redis):
     client, admin, _ = env
-    redis.hset(f'user:{USER}', mapping={'email': USER, 'role': 'User', 'plan': '{"name": "Pro"}', 'created_at': '5'})
+    redis.hset(f'user:{USER}', mapping={'email': USER, 'role': 'User', 'plan': '{"name": "Stale"}', 'created_at': '5'})
+    set_plan({'name': 'Pro'}, USER)
     with client.application.app_context():
         user = {'Authorization': 'Bearer ' + create_access_token(identity=USER)}
     assert client.get('/auth/users', headers=user).status_code == 403
@@ -97,12 +101,13 @@ def test_admin_sets_plan_with_expiry(env, redis):
     resp = client.put('/auth/user/plan', headers=admin, json={'emails': [USER, 'nope@x'], 'plan': 'Pro', 'duration': 30})
     assert resp.status_code == 200 and resp.json['message'] == 'Plan update completed. 1 successful, 1 failed.'
     assert [(r['email'], r['success']) for r in resp.json['results']] == [(USER, True), ('nope@x', False)]
-    plan = json.loads(redis.hget(f'user:{USER}', 'plan'))
+    plan = get_plan(USER)
     assert plan['name'] == 'Pro' and plan['expireTime'] - before >= 30 * 86400 * 1000 - 5000
     assert redis.hget(f'user:{USER}', 'updated_at')
 
     client.put('/auth/user/plan', headers=admin, json={'emails': [USER], 'plan': 'Free'})
-    assert json.loads(redis.hget(f'user:{USER}', 'plan')) == {'name': 'Free', 'expireTime': None}
+    assert get_plan(USER) == {'name': 'Free', 'expireTime': None}
+    assert [h['source'] for h in plan_history(USER)] == ['admin_set', 'admin_set']
     assert client.put('/auth/user/plan', headers=admin, json={'emails': [], 'plan': 'Pro'}).status_code == 400
 
 

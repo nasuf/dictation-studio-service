@@ -1,19 +1,18 @@
-import json
 import time
 from unittest import mock
 
 from payments import zpay_service as pz
-from conftest import TEST_EMAIL
+from conftest import TEST_EMAIL, get_plan, order_field
 
 DAY_MS = 86400 * 1000
 
 
 def _plan(redis):
-    return json.loads(redis.hget(f'user:{TEST_EMAIL}', 'plan') or 'null')
+    return get_plan()
 
 
 def _status(redis, order_id):
-    return redis.hget(f'zpay_order:{order_id}', 'status')
+    return order_field(order_id, 'status')
 
 
 def _create(client, headers, plan='Basic', duration=30):
@@ -53,7 +52,7 @@ def test_notify_grants_plan_and_persists_order(client, auth_headers, redis):
     assert _notify(client, order_id, '19.00').data == b'success'
     assert _plan(redis)['name'] == 'Basic'
     assert _status(redis, order_id) == 'paid'
-    assert redis.ttl(f'zpay_order:{order_id}') == -1
+    assert order_field(order_id, 'paid_at') > 0 and order_field(order_id, 'trade_no') == f'T{order_id}'
 
 
 def test_duplicate_notify_does_not_grant_twice(client, auth_headers, redis):
@@ -91,12 +90,14 @@ def test_failed_trade_status_never_downgrades_paid_order(client, auth_headers, r
 
 
 def test_status_check_grants_once_when_zpay_reports_paid(client, auth_headers, redis):
+    redis.hset(f'user:{TEST_EMAIL}', mapping={'email': TEST_EMAIL, 'password': 'x'})
     order_id = _create(client, auth_headers, 'Pro', 90)
     reply = _zpay_reply(code=1, status=1, trade_no='X', money='49.00')
     with mock.patch.object(pz.requests, 'get', return_value=reply):
         first = client.get(f'/zpay/order-status/{order_id}', headers=auth_headers).json
         client.get(f'/zpay/order-status/{order_id}', headers=auth_headers)
-    assert first['status'] == 'paid' and first['userInfo'] is not None
+    assert first['status'] == 'paid' and first['userInfo']['plan']['name'] == 'Pro'
+    assert 'password' not in first['userInfo']
     expire = _plan(redis)['expireTime']
     assert abs(expire - (int(time.time() * 1000) + 90 * DAY_MS)) < 60_000
     _notify(client, order_id, '49.00')
@@ -118,10 +119,11 @@ def test_status_check_hides_other_users_orders(client, auth_headers, redis, app)
     assert client.get(f'/zpay/order-status/{order_id}', headers=other).status_code == 404
 
 
-def test_reconcile_grants_paid_and_expires_stale(client, auth_headers, redis):
+def test_reconcile_grants_paid_and_expires_stale(client, auth_headers, redis, pg):
     paid_id = _create(client, auth_headers)
     stale_id = _create(client, auth_headers)
-    redis.hset(f'zpay_order:{stale_id}', 'created_at', int(time.time() * 1000) - 2 * DAY_MS)
+    pg.execute("update billing.zpay_orders set created_at = %s where order_id = %s",
+               (int(time.time() * 1000) - 2 * DAY_MS, stale_id))
 
     def fake_get(url, params, timeout):
         return _zpay_reply(code=1, status=1 if params['out_trade_no'] == paid_id else 0,
@@ -145,7 +147,10 @@ def test_lock_is_only_released_by_owner(redis):
 def test_history_lists_user_orders(client, auth_headers, redis):
     _create(client, auth_headers)
     _create(client, auth_headers)
-    assert client.get('/zpay/history', headers=auth_headers).json['count'] == 2
+    history = client.get('/zpay/history', headers=auth_headers).json
+    assert history['count'] == 2
+    assert history['orders'][0]['createdAt'] >= history['orders'][1]['createdAt']
+    assert history['orders'][0]['amount'] == '19' and history['orders'][0]['duration'] == 30
 
 
 def test_create_order_returns_503_when_unconfigured(client, auth_headers):

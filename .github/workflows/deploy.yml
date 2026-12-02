@@ -8,6 +8,17 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-24.04
+    services:
+      # Throwaway database for the billing tests
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ds_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v2
@@ -18,6 +29,8 @@ jobs:
           python-version: "3.12"
 
       - name: Run tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/ds_test
         run: |
           pip install -r requirements-dev.txt
           python -m pytest -q
@@ -34,17 +47,34 @@ jobs:
           # Clear the target first so files deleted from the repo don't linger in the image
           rm: true
 
-      - name: Build and run Docker container on VPS
+      - name: Build, migrate and run Docker container on VPS
         uses: appleboy/ssh-action@master
+        env:
+          # Passed as an environment variable so the password never appears in a command line
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         with:
+          envs: DATABASE_URL
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
           port: ${{ secrets.PORT }}
           script: |
             cd /app/dictation-studio-service
+            set -e
             docker build -t dictation-studio-service .
+            # Stop the old container first so nothing writes billing data to Redis while it's copied
             docker stop dictation-studio-service || true
+            if ! docker run --rm \
+              -e DATABASE_URL \
+              -e JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }} \
+              -e REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }} \
+              -e REDIS_HOST=${{ secrets.REDIS_HOST }} \
+              -e REDIS_PORT=${{ secrets.REDIS_PORT }} \
+              dictation-studio-service python -m jobs.migrate; then
+              echo "Migration failed: restarting the previous container"
+              docker start dictation-studio-service || true
+              exit 1
+            fi
             docker rm dictation-studio-service || true
             docker run -d --name dictation-studio-service -p 4001:4001 \
               -v ${{ secrets.UPLOADS_DIR }}:${{ secrets.UPLOADS_DIR }} \
@@ -61,6 +91,7 @@ jobs:
               -e ZPAY_KEY=${{ secrets.ZPAY_KEY }} \
               -e ZPAY_NOTIFY_URL=${{ secrets.ZPAY_NOTIFY_URL }} \
               -e ZPAY_RETURN_URL=${{ secrets.ZPAY_RETURN_URL }} \
+              -e DATABASE_URL \
               dictation-studio-service
 
       - name: Verify container is serving traffic

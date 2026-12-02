@@ -4,6 +4,8 @@ from flask import Flask
 from flask_jwt_extended import JWTManager, decode_token
 from flask_restx import Api
 
+from conftest import set_plan
+
 from auth import login_service, routes as auth
 
 VERIFIED_EMAIL = 'real@example.test'
@@ -57,7 +59,8 @@ def test_missing_supabase_token_is_rejected_when_required(auth_client, monkeypat
 
 def test_login_keeps_existing_user_data(auth_client, redis):
     flask_app, client = auth_client
-    redis.hset(f'user:{VERIFIED_EMAIL}', mapping={'role': 'Admin', 'plan': '{"name": "Pro"}'})
+    redis.hset(f'user:{VERIFIED_EMAIL}', mapping={'role': 'Admin', 'plan': '{"name": "Stale"}'})
+    set_plan({'name': 'Pro'}, VERIFIED_EMAIL)
     resp = client.post('/auth/login', json={'username': 'u', 'avatar': 'a',
                                             'supabase_access_token': VALID_SUPABASE_TOKEN})
     assert resp.status_code == 200, resp.json

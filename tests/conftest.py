@@ -1,4 +1,4 @@
-"""Shared fixtures: an in-memory Redis and a Flask app with the payment namespaces."""
+"""Shared fixtures: an in-memory Redis, a local Postgres for billing, and a Flask app with the payment namespaces."""
 import os
 
 # Must be set before config.py is imported by any module under test
@@ -7,6 +7,10 @@ os.environ.setdefault('ZPAY_PID', 'testpid')
 os.environ.setdefault('ZPAY_KEY', 'testkey')
 os.environ.setdefault('ZPAY_NOTIFY_URL', 'https://example.test/notify')
 os.environ.setdefault('ZPAY_RETURN_URL', 'https://example.test/')
+# Billing tests need a throwaway Postgres, e.g.
+#   docker run -d --name ds-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ds_test -p 5433:5432 postgres:15-alpine
+os.environ['DATABASE_URL'] = os.environ.get('TEST_DATABASE_URL',
+                                            'postgresql://postgres:postgres@localhost:5433/ds_test')
 
 import fakeredis
 import pytest
@@ -22,11 +26,38 @@ redis_manager.RedisManager._get_client = classmethod(
 from payments import zpay as payment_zpay  # noqa: E402
 from payments import routes as payment  # noqa: E402
 
+import psycopg  # noqa: E402
+from psycopg.rows import dict_row  # noqa: E402
+from core import db  # noqa: E402
+from jobs import migrate  # noqa: E402
+
 from flask import Flask  # noqa: E402
 from flask_jwt_extended import JWTManager, create_access_token  # noqa: E402
 from flask_restx import Api  # noqa: E402
 
 TEST_EMAIL = 'user@example.test'
+
+
+BILLING_TABLES = 'billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes'
+
+
+@pytest.fixture(scope='session')
+def _billing_schema():
+    """A fresh billing schema, built by the real migrations."""
+    with psycopg.connect(db.conninfo(), autocommit=True, row_factory=dict_row) as conn:
+        conn.execute("drop schema if exists billing cascade")
+        conn.execute("drop schema if exists ds_meta cascade")
+        migrate.apply_migrations(conn)
+    yield
+    db.close()
+
+
+@pytest.fixture(autouse=True)
+def pg(_billing_schema):
+    """Empty billing tables for every test; yields a connection for direct checks."""
+    with db.connection() as conn:
+        conn.execute(f"truncate {BILLING_TABLES}")
+        yield conn
 
 
 @pytest.fixture
@@ -65,3 +96,35 @@ def auth_headers(app):
     with app.app_context():
         token = create_access_token(identity=TEST_EMAIL)
     return {'Authorization': f'Bearer {token}'}
+
+
+# Billing data helpers (Postgres), for tests that set up or check plans, orders and codes directly
+
+def get_plan(email=TEST_EMAIL):
+    from payments import repository
+    return repository.get_plan(email)
+
+
+def set_plan(plan, email=TEST_EMAIL):
+    from payments import repository
+    repository.save_plan(email, plan, {'time': 0, 'source': 'test'})
+
+
+def plan_history(email=TEST_EMAIL):
+    from payments import repository
+    return repository.get_plan_history(email)
+
+
+def order_field(order_id, field):
+    from payments import repository
+    return repository.get_order(order_id).get(field)
+
+
+def code_exists(random_part):
+    from payments import repository
+    return repository.get_verification_code(random_part) is not None
+
+
+def save_code(random_part, code_data):
+    from payments import repository
+    repository.save_verification_code(random_part, code_data)

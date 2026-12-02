@@ -1,13 +1,13 @@
-import json
 import time
 
+from conftest import get_plan, plan_history, set_plan
 from payments import plans as payment_plans
 
 DAY_MS = 86400 * 1000
 
 
 def _plan(redis, email):
-    return json.loads(redis.hget(f'user:{email}', 'plan'))
+    return get_plan(email)
 
 
 def test_resets_only_expired_non_recurring_plans(redis):
@@ -21,13 +21,14 @@ def test_resets_only_expired_non_recurring_plans(redis):
         'free@example.test': {'name': 'Free', 'expireTime': None},
     }
     for email, plan in plans.items():
-        redis.hset(f'user:{email}', 'plan', json.dumps(plan))
+        set_plan(plan, email)
 
     result = payment_plans.check_expired_plans()
 
     assert result['expired'] == 2
     assert _plan(redis, 'expired@example.test')['name'] == 'Free'
     assert _plan(redis, 'cancelled@example.test')['name'] == 'Free'
+    assert plan_history('expired@example.test')[-1]['source'] == 'expired'
     for email in ('active@example.test', 'recurring@example.test', 'recurring_bool@example.test'):
         assert _plan(redis, email) == plans[email]
 

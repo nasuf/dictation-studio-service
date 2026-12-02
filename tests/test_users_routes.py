@@ -13,6 +13,7 @@ import users.error_reports  # noqa: F401  registers routes on user_ns
 import users.feedback  # noqa: F401
 import users.recommendations  # noqa: F401
 import users.routes  # noqa: F401
+from conftest import get_plan, set_plan
 from users.namespace import user_ns
 
 EMAIL = 'user@example.test'
@@ -134,7 +135,8 @@ def test_register_dictation_initializes_progress_and_enforces_quota(env, redis, 
 
 def test_paid_plan_has_no_quota(env, redis):
     client, user, _ = env
-    redis.hset(f'user:{EMAIL}', 'plan', json.dumps({'name': 'Pro'}))
+    redis.hset(f'user:{EMAIL}', 'email', EMAIL)
+    set_plan({'name': 'Pro'}, EMAIL)
     quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': VID}).json
     assert quota == {'used': 0, 'limit': -1, 'canProceed': True, 'notifyQuota': False}
 
@@ -153,7 +155,7 @@ def test_update_duration_grants_plans(env, redis):
     assert client.post('/user/update-duration', headers=user, json=body).status_code == 403
     resp = client.post('/user/update-duration', headers=admin, json=body)
     assert resp.status_code == 200 and resp.json['message'] == 'Updated 1 of 1 users'
-    assert _field(redis, 'plan')['name'] == 'Pro'
+    assert get_plan(EMAIL)['name'] == 'Pro' and resp.json['results'][0]['plan']['name'] == 'Pro'
     assert client.post('/user/update-duration', headers=admin, json={'emails': []}).status_code == 400
 
 

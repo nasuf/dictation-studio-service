@@ -42,12 +42,23 @@ def _check_code(code):
     return random_part, code_data
 
 
+def _grant_with_code(random_part, code_data, grant):
+    """Use the code up first, so two requests can't both redeem it; put it back if the grant fails."""
+    if not repository.claim_verification_code(random_part):
+        raise PaymentError("Verification code not found or expired", 404)
+    try:
+        return grant()
+    except Exception:
+        repository.restore_verification_code(random_part, code_data)
+        raise
+
+
 def redeem_code(user_email, code):
     """A user redeems a code for themselves: always a Premium plan."""
     random_part, code_data = _check_code(code)
-    plan_data = update_user_plan(user_email, "Premium", code_data.get('days'), False)
-    repository.delete_verification_code(random_part)
-    return plan_data
+    return _grant_with_code(random_part, code_data,
+                            lambda: update_user_plan(user_email, "Premium", code_data.get('days'), False,
+                                                     from_code=code, source='code'))
 
 
 def assign_code(user_email, code):
@@ -57,9 +68,9 @@ def assign_code(user_email, code):
     random_part, code_data = _check_code(code)
     days = code_data.get('days')
     # 续期、保留较高级别计划、记录历史都由 update_user_plan 统一处理
-    plan_data = update_user_plan(user_email, get_plan_name_by_duration(days), days, False, from_code=code)
-    repository.delete_verification_code(random_part)
-    return plan_data
+    return _grant_with_code(random_part, code_data,
+                            lambda: update_user_plan(user_email, get_plan_name_by_duration(days), days, False,
+                                                     from_code=code, source='code'))
 
 
 def list_active_codes():

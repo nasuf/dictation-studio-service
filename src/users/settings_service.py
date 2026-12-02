@@ -2,6 +2,7 @@
 import json
 import logging
 
+from payments import plans
 from users import repository
 from users.errors import UserError
 
@@ -51,26 +52,27 @@ def update_config(user_email, config_data):
             repository.set_field(user_email, key, value)
 
     logger.info(f"Updated configuration for user: {user_email}")
-    return repository.get_public_user_info(user_email)
+    return plans.attach_plan(repository.get_public_user_info(user_email), user_email)
 
 
 def get_config(user_email):
     _require_user(user_email)
     logger.info(f"Retrieved configuration for user: {user_email}")
-    return repository.get_public_user_info(user_email)
+    return plans.attach_plan(repository.get_public_user_info(user_email), user_email)
 
 
 def list_all_users():
     """Every user hash with JSON fields decoded (admin view)."""
     users = []
-    for _, user_data in repository.iter_users():
+    all_plans = plans.get_all_plans()
+    for email, user_data in repository.iter_users():
         user_info = {}
         for k, v in user_data.items():
             try:
                 user_info[k] = json.loads(v)
             except json.JSONDecodeError:
                 user_info[k] = v
-        users.append(user_info)
+        users.append(plans.with_plan(user_info, all_plans.get(email)))
     logger.info(f"Retrieved information for {len(users)} users")
     return users
 

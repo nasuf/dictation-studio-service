@@ -1,11 +1,11 @@
 """Admin user management: list users, set plans and roles for a list of emails."""
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 
 from auth import repository
 from auth.errors import AuthError
 from auth.login_service import parse_user_data
+from payments import plans
 
 logger = logging.getLogger(__name__)
 
@@ -15,13 +15,13 @@ def _now_ms():
 
 
 def list_users():
-    users = [parse_user_data(user_data) for user_data in repository.iter_users()]
+    users = plans.attach_plans([parse_user_data(user_data) for user_data in repository.iter_users()])
     logger.info(f"Retrieved {len(users)} users")
     return users
 
 
-def _update_each(emails, field, value, what, success_message):
-    """Set one field on every existing user. Returns (results, success_count, failure_count)."""
+def _update_each(emails, update, what, success_message):
+    """Run update(email) for every existing user. Returns (results, success_count, failure_count)."""
     results = []
     for email in emails:
         if not repository.user_exists(email):
@@ -29,9 +29,9 @@ def _update_each(emails, field, value, what, success_message):
             results.append({"email": email, "success": False, "message": "User not found"})
             continue
         try:
-            repository.set_user_field(email, field, value)
+            update(email)
             repository.set_user_field(email, 'updated_at', _now_ms())
-            logger.info(f"Updated {what} for user {email} to {value}")
+            logger.info(f"Updated {what} for user {email}: {success_message}")
             results.append({"email": email, "success": True, "message": success_message})
         except Exception as e:
             logger.error(f"Error updating {what} for user {email}: {str(e)}")
@@ -42,16 +42,18 @@ def _update_each(emails, field, value, what, success_message):
 
 
 def set_plans(emails, new_plan, duration):
-    """Set {name, expireTime} on each user; expireTime is now + duration days, or None."""
+    """Set the plan {name, expireTime} of each user; expireTime is now + duration days, or None."""
     if not emails or not new_plan:
         raise AuthError("Emails list and plan are required", 400)
 
     expire_time = int((datetime.now(timezone.utc) + timedelta(days=duration)).timestamp() * 1000) if duration else None
-    plan_json = json.dumps({"name": new_plan, "expireTime": expire_time})
-    return _update_each(emails, 'plan', plan_json, 'plan', f"Plan updated to {new_plan} with expiration {expire_time}")
+    plan_data = {"name": new_plan, "expireTime": expire_time}
+    return _update_each(emails, lambda email: plans.set_plan(email, plan_data, 'admin_set'), 'plan',
+                        f"Plan updated to {new_plan} with expiration {expire_time}")
 
 
 def set_roles(emails, new_role):
     if not emails or not new_role:
         raise AuthError("Emails list and role are required", 400)
-    return _update_each(emails, 'role', new_role, 'role', f"Role updated to {new_role}")
+    return _update_each(emails, lambda email: repository.set_user_field(email, 'role', new_role), 'role',
+                        f"Role updated to {new_role}")

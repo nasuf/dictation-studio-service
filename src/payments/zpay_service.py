@@ -13,7 +13,7 @@ import requests
 from config import ZPAY_KEY, ZPAY_NOTIFY_URL, ZPAY_PID, ZPAY_RETURN_URL
 from payments import repository
 from payments.errors import PaymentError
-from payments.plans import update_user_plan
+from payments.plans import attach_plan, update_user_plan
 from payments.repository import PENDING_ORDER_EXPIRE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ def amounts_match(expected, received) -> bool:
         return False
 
 def store_order(order_id, order_data: dict):
-    repository.save_order(order_id, order_data, paid=order_data.get('status') == ORDER_STATUS_PAID)
+    repository.save_order(order_id, order_data)
 
 def acquire_order_lock(order_id: str):
     """Acquire the per-order processing lock, returns the lock token or None"""
@@ -88,10 +88,9 @@ def release_order_lock(order_id: str, token: str):
     """Release the lock only if this caller still owns it"""
     repository.release_order_lock(order_id, token)
 
-def plan_already_granted(user_email: str, order_id: str) -> bool:
-    """Check the user's plan history for a grant from this order"""
-    return any(record.get('order_id') == order_id
-               for record in repository.get_plan_history(user_email) if isinstance(record, dict))
+def plan_already_granted(order_id: str) -> bool:
+    """Check the plan history for a grant from this order"""
+    return repository.order_already_granted(order_id)
 
 
 def create_order(user_email, plan_name, duration, pay_type) -> dict:
@@ -141,7 +140,6 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
         }
     }
     store_order(order_id, order_data)
-    repository.add_order_to_user(user_email, order_id)
     logger.info(f"Created ZPAY order for user: {user_email}, order: {order_id}, plan: {plan_name}")
     return order_data
 
@@ -172,14 +170,15 @@ def grant_paid_order(order_id, trade_no, paid_money, source: str) -> dict:
 
         # Guards against granting twice if a previous attempt updated the plan
         # but failed before the order was saved as paid
-        if not plan_already_granted(order_data['user_email'], order_id):
+        if not plan_already_granted(order_id):
             try:
                 plan_data = update_user_plan(
                     order_data['user_email'],
                     order_data['plan_name'],
                     int(order_data['duration']),
                     False,  # ZPAY doesn't support recurring payments
-                    from_order=order_id
+                    from_order=order_id,
+                    source='zpay_order'
                 )
             except Exception as e:
                 logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
@@ -223,11 +222,7 @@ def handle_notify(callback_data: dict):
 
     if trade_status != 'TRADE_SUCCESS':
         logger.warning(f"Payment not successful for order {out_trade_no}, status: {trade_status}")
-        order_data = repository.get_order(out_trade_no)
-        # Never downgrade an order that is already paid
-        if order_data and order_data.get('status') == ORDER_STATUS_PENDING:
-            order_data['status'] = ORDER_STATUS_FAILED
-            store_order(out_trade_no, order_data)
+        repository.mark_order_failed_if_pending(out_trade_no)
         return "success", 200  # Return success to stop retries
 
     result = grant_paid_order(out_trade_no, callback_data.get('trade_no'), callback_data.get('money'), 'notify')
@@ -281,7 +276,7 @@ def get_order_status(user_email: str, order_id: str) -> dict:
 
     user_info = None
     if order_data.get('status') == ORDER_STATUS_PAID:
-        user_info = repository.get_public_user_info(user_email) or None
+        user_info = attach_plan(repository.get_public_user_info(user_email), user_email) or None
 
     return {
         "orderId": order_id,
@@ -298,23 +293,16 @@ def get_order_status(user_email: str, order_id: str) -> dict:
 
 def list_user_orders(user_email: str) -> list:
     """Collect a user's ZPAY orders, newest first"""
-    orders = []
-    for order_id in repository.get_user_order_ids(user_email):
-        order_data = repository.get_order(order_id)
-        if order_data:
-            orders.append({
-                "orderId": order_id,
-                "status": order_data.get('status'),
-                "planName": order_data.get('plan_name'),
-                "duration": order_data.get('duration'),
-                "amount": order_data.get('amount'),
-                "payType": order_data.get('pay_type'),
-                "createdAt": order_data.get('created_at'),
-                "paidAt": order_data.get('paid_at')
-            })
-
-    orders.sort(key=lambda x: int(x.get('createdAt') or 0), reverse=True)
-    return orders
+    return [{
+        "orderId": order_data['order_id'],
+        "status": order_data['status'],
+        "planName": order_data['plan_name'],
+        "duration": order_data['duration'],
+        "amount": order_data['amount'],
+        "payType": order_data['pay_type'],
+        "createdAt": order_data['created_at'],
+        "paidAt": order_data['paid_at']
+    } for order_data in repository.list_user_orders(user_email)]
 
 
 def reconcile_pending_zpay_orders() -> dict:
@@ -326,11 +314,8 @@ def reconcile_pending_zpay_orders() -> dict:
     checked = granted = 0
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-    for order_data in repository.iter_orders():
-        order_id = order_data.get('order_id')
-        if not order_id or order_data.get('status') != ORDER_STATUS_PENDING:
-            continue
-
+    for order_data in repository.iter_pending_orders():
+        order_id = order_data['order_id']
         checked += 1
         try:
             zpay_status = query_zpay_order_status(order_id)
@@ -341,9 +326,9 @@ def reconcile_pending_zpay_orders() -> dict:
                     logger.info(f"Reconciled paid ZPAY order {order_id}")
                 else:
                     logger.error(f"Failed to reconcile ZPAY order {order_id}: {result['error']}")
-            elif now_ms - int(order_data.get('created_at') or now_ms) > PENDING_ORDER_EXPIRE_SECONDS * 1000 // 2:
-                # Unpaid for a day: mark expired, the key itself expires a day later
-                repository.set_order_status(order_id, ORDER_STATUS_EXPIRED)
+            elif now_ms - order_data['created_at'] > PENDING_ORDER_EXPIRE_SECONDS * 1000 // 2:
+                # Unpaid for a day: mark expired (kept for the order history)
+                repository.expire_order_if_pending(order_id)
         except Exception as e:
             logger.error(f"Error reconciling ZPAY order {order_id}: {str(e)}")
 

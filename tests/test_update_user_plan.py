@@ -1,14 +1,17 @@
-import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from conftest import TEST_EMAIL
+import psycopg
+import pytest
+
+from conftest import TEST_EMAIL, get_plan, plan_history, set_plan
 from payments.plans import update_user_plan
 
 DAY_MS = 86400 * 1000
 
 
 def _set_plan(redis, plan):
-    redis.hset(f'user:{TEST_EMAIL}', 'plan', json.dumps(plan))
+    set_plan(plan)
 
 
 def _now_ms():
@@ -41,6 +44,29 @@ def test_expired_plan_restarts_from_now(redis):
 
 
 def test_history_records_order(redis):
-    update_user_plan(TEST_EMAIL, 'Basic', 30, from_order='ORDER1')
-    history = json.loads(redis.hget(f'user:{TEST_EMAIL}', 'plan_update_history'))
-    assert history[-1]['order_id'] == 'ORDER1'
+    update_user_plan(TEST_EMAIL, 'Basic', 30, from_order='ORDER1', source='zpay_order')
+    history = plan_history()
+    assert history[-1]['order_id'] == 'ORDER1' and history[-1]['source'] == 'zpay_order'
+
+
+def test_an_order_grants_at_most_once(redis):
+    update_user_plan(TEST_EMAIL, 'Basic', 30, from_order='ORDER1', source='zpay_order')
+    expire = get_plan()['expireTime']
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        update_user_plan(TEST_EMAIL, 'Basic', 30, from_order='ORDER1', source='zpay_order')
+    assert get_plan()['expireTime'] == expire
+
+
+def test_concurrent_grants_stack(redis):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda _: update_user_plan(TEST_EMAIL, 'Basic', 30), range(3)))
+    assert abs(get_plan()['expireTime'] - (_now_ms() + 90 * DAY_MS)) < 60_000
+    assert len(plan_history()) == 3
+
+
+def test_renewal_of_plan_with_string_is_recurring_keeps_expire_time(redis):
+    # check_expired_plans and old records store isRecurring as the string 'false'
+    _set_plan(redis, {'name': 'Free', 'expireTime': _now_ms() + 5 * DAY_MS, 'isRecurring': 'false'})
+    plan = update_user_plan(TEST_EMAIL, 'Basic', 30)
+    assert plan['isRecurring'] is False and plan['nextPaymentTime'] is None
+    assert abs(plan['expireTime'] - (_now_ms() + 35 * DAY_MS)) < 60_000
