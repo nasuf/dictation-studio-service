@@ -92,3 +92,18 @@ def test_backfill_copies_redis_billing_data_and_is_idempotent(redis, pg):
     # A copied code still redeems: its timestamp (part of the hash) survived the round trip
     redis.hset('user:a@x', 'email', 'a@x')
     assert codes.assign_code('a@x', code)['name'] == 'Premium'
+
+
+def test_iso_time_history_is_backfilled_once(redis, pg):
+    redis.hset('user:a@x', mapping={
+        'plan': json.dumps({'name': 'Premium', 'expireTime': 1800000000000}),
+        'plan_update_history': json.dumps([{'time': '2025-06-17T13:05:51.375954', 'days_added': 36500},
+                                           {'time': 1765929165921, 'days_added': 36500}]),
+    })
+    redis.hset('user:noplan@x', 'plan_update_history', json.dumps([{'time': '2025-06-17T13:05:51', 'days_added': 1}]))
+    for _ in range(2):
+        with pg.transaction():
+            migrate._run_python(BACKFILL, pg)
+            migrate._run_python(migrate.MIGRATIONS_DIR / '003_backfill_iso_time_plan_history.py', pg)
+    assert sorted(h['time'] for h in plan_history('a@x')) == [1750165551375, 1765929165921]
+    assert plan_history('noplan@x') == []
