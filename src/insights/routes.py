@@ -8,6 +8,7 @@ from flask_restx import Namespace, Resource
 from content.errors import ContentError
 from insights import service
 from payments import entitlements
+from shadowing import tokens
 
 logger = logging.getLogger(__name__)
 
@@ -82,3 +83,24 @@ class AiAccess(Resource):
         except Exception as e:
             logger.error(f"Error getting AI access: {str(e)}")
             return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/voice-token')
+class VoiceToken(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 403: 'Quota used up', 503: 'Unavailable'})
+    def post(self):
+        """A short-lived token for one voice-input utterance, streamed from the browser to DashScope.
+        Counts one use of the voice-input quota."""
+        headers = {'Cache-Control': 'no-store'}
+        try:
+            credentials, quota = tokens.issue(get_jwt_identity())
+        except tokens.TokenError as e:
+            logger.error(f"Voice token unavailable: {e}")
+            return {"error": "Voice input is unavailable"}, 503, headers
+        except Exception as e:
+            logger.error(f"Error issuing a voice token: {type(e).__name__}")
+            return {"error": "An error occurred"}, 500, headers
+        if credentials is None:
+            return {"error": "Voice input quota used up", "quota": quota}, 403, headers
+        return {**credentials, "quota": quota}, 200, headers

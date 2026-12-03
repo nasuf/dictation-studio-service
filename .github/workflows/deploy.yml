@@ -95,6 +95,7 @@ jobs:
               -e ZPAY_RETURN_URL=${{ secrets.ZPAY_RETURN_URL }} \
               -e DATABASE_URL \
               -e DEEPSEEK_API_KEY \
+              -e DASHSCOPE_API_KEY \
               dictation-studio-service
             # Shadowing websocket (nginx /ds/shadowing): same image, its own asyncio process
             docker rm -f dictation-studio-shadowing || true
