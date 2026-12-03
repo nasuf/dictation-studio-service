@@ -175,21 +175,27 @@ def test_bad_tokens_and_revoked_tokens_are_rejected(token, redis):
     assert upstreams == []
 
 
-def test_one_session_per_user(token):
+def test_new_session_replaces_the_old_one(token):
+    from websockets.exceptions import ConnectionClosed
+
     async def scenario(url, upstreams):
         first = await _open(url, token)
         await _recv(first)
         second = await _open(url, token)
-        busy = await _recv(second)
-        await first.close()
+        ready = await _recv(second)
+        try:
+            await first.recv()
+        except ConnectionClosed:
+            pass
+        code = first.close_code
+        await second.close()
         await asyncio.sleep(0.1)
-        third = await _open(url, token)
-        ready = await _recv(third)
-        await third.close()
-        return busy, ready
+        return ready, code, upstreams
 
-    busy, ready = run(scenario)
-    assert busy['code'] == 'busy' and ready['type'] == 'ready'
+    ready, code, upstreams = run(scenario)
+    assert ready['type'] == 'ready' and code == 4002
+    assert all(u.closed for u in upstreams)
+    assert server._active == {}
 
 
 def test_upstream_failure_is_reported(token):
@@ -201,7 +207,7 @@ def test_upstream_failure_is_reported(token):
         return await _recv(ws)
 
     assert run(scenario, open_upstream=failing_open)['code'] == 'upstream'
-    assert server._active == set()
+    assert server._active == {}
 
 
 def test_session_closes_upstream_when_client_leaves(token):
@@ -213,3 +219,28 @@ def test_session_closes_upstream_when_client_leaves(token):
         return upstreams[0].closed
 
     assert run(scenario) is True
+
+
+def test_upstream_connect_retries_slow_handshakes(monkeypatch):
+    from shadowing import upstream as up
+
+    calls = []
+
+    async def connect(url, **kwargs):
+        calls.append(kwargs['open_timeout'])
+        if len(calls) < 3:
+            raise TimeoutError()
+        return 'ws'
+
+    assert asyncio.run(up._connect(connect, 'k')) == 'ws'
+    assert calls == [up.CONNECT_TIMEOUT_S] * 3
+
+    calls.clear()
+
+    async def never(url, **kwargs):
+        calls.append(1)
+        raise TimeoutError()
+
+    with pytest.raises(UpstreamError):
+        asyncio.run(up._connect(never, 'k'))
+    assert len(calls) == up.CONNECT_ATTEMPTS

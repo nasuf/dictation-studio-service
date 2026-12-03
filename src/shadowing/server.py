@@ -10,9 +10,10 @@ Protocol (JSON text frames unless noted):
   client → binary frames: 16 kHz mono PCM16 little-endian
   client → {"type": "commit"}                the utterance is over
   server → {"type": "partial", "text"} ... {"type": "final", "text", "quota"}
-  server → {"type": "error", "code": "auth"|"quota"|"busy"|"upstream"|"bad_request", "message"}
+  server → {"type": "error", "code": "auth"|"quota"|"upstream"|"bad_request", "message"}
 
 The token goes in the first message rather than the URL so it never lands in access logs.
+A user has one session: a new connection closes the previous one (code 4002).
 One utterance counts as one use of the 'shadowing' quota once its final transcript arrives.
 """
 import asyncio
@@ -36,7 +37,7 @@ MAX_FRAME_BYTES = 64 * 1024
 BYTES_PER_SECOND = 16000 * 2
 QUOTA_KIND = 'shadowing'
 
-_active = set()                # emails with an open session: one at a time per user
+_active = {}                   # email -> its open websocket: one session per user
 
 
 class ClientError(Exception):
@@ -155,10 +156,12 @@ async def handler(ws, open_upstream=Upstream.open):
     try:
         message = await _first_message(ws)
         email = await asyncio.to_thread(authenticate, message['token'])
-        if email in _active:
-            email = None
-            raise ClientError('busy', 'Shadowing is already open in another window')
-        _active.add(email)
+        # A newer connection (a reload, another tab) takes over: the old one may still be
+        # setting up and would otherwise hold the slot until it times out
+        previous = _active.get(email)
+        _active[email] = ws
+        if previous is not None:
+            await previous.close(4002, 'replaced')
         status = await asyncio.to_thread(quota, email)
         try:
             upstream = await open_upstream(str(message.get('language') or 'en'))
@@ -193,8 +196,8 @@ async def handler(ws, open_upstream=Upstream.open):
         if not isinstance(e, ConnectionClosed):
             logger.error(f"Shadowing session failed: {type(e).__name__}: {e}")
     finally:
-        if email:
-            _active.discard(email)
+        if email and _active.get(email) is ws:
+            del _active[email]
 
 
 def _health(connection, request):

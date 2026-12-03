@@ -14,6 +14,10 @@ URL = f'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={MODEL}'
 SAMPLE_RATE = 16000
 LANGUAGES = ('en', 'ja', 'zh', 'ko')
 SETUP_TIMEOUT_S = 10
+# The route from the VPS to Beijing sometimes stalls a TCP/TLS handshake for 10 s or more while
+# a fresh attempt connects in under a second, so give up on a slow handshake early and retry.
+CONNECT_TIMEOUT_S = 3.5
+CONNECT_ATTEMPTS = 3
 
 
 class UpstreamError(Exception):
@@ -38,11 +42,7 @@ class Upstream:
         api_key = api_key or os.environ.get('DASHSCOPE_API_KEY')
         if not api_key:
             raise UpstreamError('DASHSCOPE_API_KEY is not set')
-        try:
-            ws = await connect(URL, additional_headers={'Authorization': f'Bearer {api_key}'},
-                               open_timeout=SETUP_TIMEOUT_S, close_timeout=3, proxy=None)
-        except Exception as e:
-            raise UpstreamError(f'connect failed: {type(e).__name__}') from e
+        ws = await _connect(connect, api_key)
         upstream = cls(ws, language)
         try:
             await upstream._configure()
@@ -100,6 +100,17 @@ class Upstream:
             await self._ws.close()
         except Exception:
             pass
+
+
+async def _connect(connect, api_key):
+    for attempt in range(CONNECT_ATTEMPTS):
+        try:
+            return await connect(URL, additional_headers={'Authorization': f'Bearer {api_key}'},
+                                 open_timeout=CONNECT_TIMEOUT_S, close_timeout=3, proxy=None)
+        except Exception as e:
+            # A rejected handshake (bad key, quota) won't succeed on retry
+            if type(e).__name__ == 'InvalidStatus' or attempt == CONNECT_ATTEMPTS - 1:
+                raise UpstreamError(f'connect failed: {type(e).__name__}') from e
 
 
 def _error_message(event):
