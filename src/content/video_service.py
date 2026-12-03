@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from config import LANGUAGE_ALL, VISIBILITY_ALL
-from content import repository
+from content import difficulty, repository
 from content.errors import ContentError
 from content.transcript_utils import get_video_id, parse_srt_file
 from core.batch import run_video_batch
@@ -331,13 +331,20 @@ def _decode_video(video_data):
 
 
 def list_channel_videos(channel_id, visibility=VISIBILITY_ALL):
+    language = repository.get_channel(channel_id).get('language')
     videos = []
-    for _, video_data in repository.iter_channel_videos(channel_id):
+    for video_id, video_data in repository.iter_channel_videos(channel_id):
         if not video_data:
             continue
         if visibility != VISIBILITY_ALL and video_data['visibility'] != visibility:
             continue
-        videos.append(_decode_video(video_data))
+        # Graded once per transcript version, then read from the video hash
+        grade, new_value = difficulty.cached_grade(video_data, language)
+        if new_value:
+            repository.set_video_field(channel_id, video_id, 'difficulty', new_value)
+        video_data = _decode_video(video_data)
+        video_data['difficulty'] = grade
+        videos.append(video_data)
 
     logger.info(f"Retrieved {len(videos)} videos for channel: {channel_id}")
     return videos
