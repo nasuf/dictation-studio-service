@@ -148,9 +148,20 @@ def grant_plan(email, compute):
 
 
 def order_already_granted(order_id):
+    """True if the order already granted a plan or an add-on."""
     with db.connection() as conn:
-        return conn.execute("select 1 from billing.plan_history where order_id = %s",
-                            (order_id,)).fetchone() is not None
+        return conn.execute("""select 1 from billing.plan_history where order_id = %(id)s
+                               union all
+                               select 1 from billing.entitlement_history where order_id = %(id)s""",
+                            {'id': order_id}).fetchone() is not None
+
+
+def has_paid_ai_year(email):
+    """True if the user ever got a yearly AI pack from an order (the first-year price is used up)."""
+    with db.connection() as conn:
+        return conn.execute("""select 1 from billing.entitlement_history
+                               where email = %s and feature = 'ai' and source = 'zpay_order' and days_added >= 365""",
+                            (email,)).fetchone() is not None
 
 
 def get_plan_history(email):

@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import requests
 
 from config import ZPAY_KEY, ZPAY_NOTIFY_URL, ZPAY_PID, ZPAY_RETURN_URL
-from payments import repository
+from payments import entitlements, repository
 from payments.errors import PaymentError
 from payments.plans import attach_plan, update_user_plan
 from payments.repository import PENDING_ORDER_EXPIRE_SECONDS
@@ -35,15 +35,19 @@ ZPAY_PAYMENT_TYPES = {
     'wxpay': '微信支付'
 }
 
-# Plan pricing (in CNY)
-ZPAY_PLAN_PRICING = {
-    'Basic': '19',    # 1 month
-    'Pro': '49.00',      # 3 months
-    'Premium': '89.00'   # 6 months
+# Products (CNY), see the pricing plan of 2026-12-03. Memberships include every AI feature;
+# the AI pack is sold only to lifetime members, whose membership doesn't.
+MEMBERSHIP_PRODUCTS = {
+    ('Basic', 30): '29.00',
+    ('Premium', 365): '239.00',
 }
-
-# Each plan is sold for exactly one duration (days)
-ZPAY_PLAN_DURATIONS = {'Basic': 30, 'Pro': 90, 'Premium': 180}
+AI_PACK = 'AI'
+AI_PACK_PRODUCTS = {
+    30: '15.00',
+    365: '119.00',
+}
+# A lifetime member's first yearly AI pack
+AI_PACK_FIRST_YEAR_PRICE = '79.00'
 
 CALLBACK_REQUIRED_FIELDS = ['pid', 'trade_no', 'out_trade_no', 'type', 'name', 'money', 'trade_status', 'sign', 'sign_type']
 
@@ -93,6 +97,21 @@ def plan_already_granted(order_id: str) -> bool:
     return repository.order_already_granted(order_id)
 
 
+def products_for(user_email) -> list:
+    """What this user can buy: [{plan, duration, price, kind, regularPrice?}]."""
+    if entitlements.is_lifetime(repository.get_plan(user_email)):
+        first_year = not repository.has_paid_ai_year(user_email)
+        products = []
+        for duration, price in AI_PACK_PRODUCTS.items():
+            product = {'plan': AI_PACK, 'duration': duration, 'price': price, 'kind': 'ai_pack'}
+            if duration == 365 and first_year:
+                product.update(price=AI_PACK_FIRST_YEAR_PRICE, regularPrice=price)
+            products.append(product)
+        return products
+    return [{'plan': plan, 'duration': duration, 'price': price, 'kind': 'membership'}
+            for (plan, duration), price in MEMBERSHIP_PRODUCTS.items()]
+
+
 def create_order(user_email, plan_name, duration, pay_type) -> dict:
     """Store a pending order and return it; payment_url is the ZPAY checkout page."""
     if not zpay_configured():
@@ -100,18 +119,19 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
         raise PaymentError("Payment is temporarily unavailable", 503)
     if not all([plan_name, duration, pay_type]):
         raise PaymentError("Plan, duration, and payType are required", 400)
-    if plan_name not in ZPAY_PLAN_PRICING:
-        raise PaymentError("Invalid plan selected", 400)
-    if plan_name in ZPAY_PLAN_DURATIONS and duration != ZPAY_PLAN_DURATIONS[plan_name]:
-        raise PaymentError(f"Invalid duration for {plan_name} plan. Expected {ZPAY_PLAN_DURATIONS[plan_name]} days", 400)
     if pay_type not in ZPAY_PAYMENT_TYPES:
         raise PaymentError("Invalid payment type", 400)
+    product = next((p for p in products_for(user_email) if p['plan'] == plan_name and p['duration'] == duration),
+                   None)
+    if not product:
+        raise PaymentError("This plan is not available for your account", 400)
 
-    amount = ZPAY_PLAN_PRICING[plan_name]
+    amount = product['price']
     order_id = generate_order_id()
     zpay_params = {
         'money': amount,
-        'name': f"Dictation Studio - {plan_name} Plan - {duration} Days",
+        'name': (f"Dictation Studio - AI Pack - {duration} Days" if plan_name == AI_PACK
+                 else f"Dictation Studio - {plan_name} Plan - {duration} Days"),
         'notify_url': ZPAY_NOTIFY_URL,
         'out_trade_no': order_id,
         'pid': ZPAY_PID,
@@ -172,14 +192,18 @@ def grant_paid_order(order_id, trade_no, paid_money, source: str) -> dict:
         # but failed before the order was saved as paid
         if not plan_already_granted(order_id):
             try:
-                plan_data = update_user_plan(
-                    order_data['user_email'],
-                    order_data['plan_name'],
-                    int(order_data['duration']),
-                    False,  # ZPAY doesn't support recurring payments
-                    from_order=order_id,
-                    source='zpay_order'
-                )
+                if order_data['plan_name'] == AI_PACK:
+                    plan_data = {'aiPackExpireTime': entitlements.grant_ai(
+                        order_data['user_email'], int(order_data['duration']), 'zpay_order', order_id=order_id)}
+                else:
+                    plan_data = update_user_plan(
+                        order_data['user_email'],
+                        order_data['plan_name'],
+                        int(order_data['duration']),
+                        False,  # ZPAY doesn't support recurring payments
+                        from_order=order_id,
+                        source='zpay_order'
+                    )
             except Exception as e:
                 logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
                 return {"success": False, "error": "Plan update failed"}

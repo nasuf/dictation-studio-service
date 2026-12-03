@@ -16,10 +16,23 @@ payment_zpay_ns = Namespace('payment/zpay', description='ZPAY payment operations
 
 # Define models
 zpay_order_model = payment_zpay_ns.model('ZPayOrder', {
-    'plan': fields.String(required=True, description='Plan name (Premium/Pro/Basic)', enum=['Premium', 'Pro', 'Basic']),
-    'duration': fields.Integer(required=True, description='Duration in days', enum=[30, 90, 180]),
+    'plan': fields.String(required=True, description='Plan name, AI for the AI pack (see /products)',
+                          enum=['Basic', 'Premium', 'AI']),
+    'duration': fields.Integer(required=True, description='Duration in days', enum=[30, 365]),
     'payType': fields.String(required=True, description='Payment type', enum=['alipay', 'wxpay'])
 })
+
+@payment_zpay_ns.route('/products')
+class ZPayProducts(Resource):
+    @jwt_required()
+    @payment_zpay_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """Plans this user can buy, with prices (lifetime members: the AI pack; others: memberships)"""
+        try:
+            return {"products": zpay_service.products_for(get_jwt_identity()), "currency": "CNY"}, 200
+        except Exception as e:
+            logger.error(f"Error listing ZPAY products: {str(e)}")
+            return {"error": "An error occurred while listing plans"}, 500
 
 @payment_zpay_ns.route('/create-order')
 class CreateZPayOrder(Resource):
