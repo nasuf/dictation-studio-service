@@ -53,8 +53,9 @@ jobs:
           # Passed as an environment variable so the password never appears in a command line
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
         with:
-          envs: DATABASE_URL,DEEPSEEK_API_KEY
+          envs: DATABASE_URL,DEEPSEEK_API_KEY,DASHSCOPE_API_KEY
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
@@ -95,6 +96,16 @@ jobs:
               -e DATABASE_URL \
               -e DEEPSEEK_API_KEY \
               dictation-studio-service
+            # Shadowing websocket (nginx /ds/shadowing): same image, its own asyncio process
+            docker rm -f dictation-studio-shadowing || true
+            docker run -d --name dictation-studio-shadowing --restart unless-stopped -p 127.0.0.1:4002:4002 \
+              -e JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }} \
+              -e REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }} \
+              -e REDIS_HOST=${{ secrets.REDIS_HOST }} \
+              -e REDIS_PORT=${{ secrets.REDIS_PORT }} \
+              -e DATABASE_URL \
+              -e DASHSCOPE_API_KEY \
+              dictation-studio-service python -m shadowing.server
 
       - name: Verify container is serving traffic
         uses: appleboy/ssh-action@master
@@ -106,15 +117,17 @@ jobs:
           script: |
             for i in $(seq 1 20); do
               code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:4001/ || true)
-              if [ "$code" = "200" ]; then
+              ws=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:4002/health || true)
+              if [ "$code" = "200" ] && [ "$ws" = "200" ]; then
                 echo "Health check passed after ${i} attempt(s)."
                 exit 0
               fi
-              echo "Attempt ${i}/20: HTTP ${code:-no response}, retrying in 3s..."
+              echo "Attempt ${i}/20: HTTP ${code:-no response}, shadowing ${ws:-no response}, retrying in 3s..."
               sleep 3
             done
             echo "Health check FAILED: container did not serve traffic within 60s."
-            docker ps -a --filter name=dictation-studio-service --format 'status: {{.Status}}'
+            docker ps -a --filter name=dictation-studio --format '{{.Names}} status: {{.Status}}'
             echo '--- container logs ---'
             docker logs --tail 50 dictation-studio-service 2>&1 || true
+            docker logs --tail 20 dictation-studio-shadowing 2>&1 || true
             exit 1
