@@ -1,0 +1,98 @@
+"""Pre-generate AI insights for videos. Run inside the container:
+
+docker exec dictation-studio-service python -m jobs.generate_insights --dry-run
+docker exec dictation-studio-service python -m jobs.generate_insights --visibility public --limit 5
+docker exec dictation-studio-service python -m jobs.generate_insights --channel bbc_learning_english
+
+Videos already generated from the same transcript are skipped, so a rerun only fills the gaps.
+"""
+import argparse
+import json
+import logging
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from config import VISIBILITY_ALL
+from content import repository as content_repository
+from content.difficulty import transcript_hash
+from insights import generator, repository
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+logger = logging.getLogger('generate_insights')
+
+VIDEOS_IN_PARALLEL = 2
+
+
+def _pending(channel_filter, visibility, min_sentences):
+    """[(channel_id, video_id, title, transcript, language, hash)] still to generate."""
+    languages = {channel_id: data.get('language') for channel_id, data in content_repository.iter_channels()}
+    done = repository.insight_hashes()
+    pending = []
+    for channel_id, language in sorted(languages.items()):
+        if channel_filter and channel_id != channel_filter:
+            continue
+        if language not in generator.SUPPORTED_LANGUAGES:
+            continue
+        for video_id, video in content_repository.iter_channel_videos(channel_id):
+            if not video or not video.get('transcript'):
+                continue
+            if visibility != VISIBILITY_ALL and video.get('visibility') != visibility:
+                continue
+            transcript = json.loads(video['transcript'])
+            if len(transcript) < min_sentences:
+                continue
+            current = transcript_hash(video['transcript'])
+            if done.get((channel_id, video_id)) == current:
+                continue
+            pending.append((channel_id, video_id, video.get('title') or video_id, transcript, language, current))
+    return pending
+
+
+def _generate_one(job):
+    channel_id, video_id, title, transcript, language, current_hash = job
+    result = generator.generate(title, transcript, language)
+    repository.save_insight(channel_id, video_id, current_hash, language, result['model'],
+                            result['overview'], result['sentences'], result['usage'])
+    missing = sum(1 for s in result['sentences'] if s is None)
+    return {'video': f"{channel_id}/{video_id}", 'sentences': len(transcript), 'missing': missing, **result['usage']}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--channel')
+    parser.add_argument('--visibility', default='public', help="public, private or all")
+    parser.add_argument('--limit', type=int, help="stop after this many videos")
+    parser.add_argument('--min-sentences', type=int, default=10)
+    parser.add_argument('--dry-run', action='store_true', help="only list what would be generated")
+    args = parser.parse_args(argv)
+
+    pending = _pending(args.channel, args.visibility, args.min_sentences)
+    sentences = sum(len(job[3]) for job in pending)
+    logger.info(f"{len(pending)} videos pending, {sentences} sentences")
+    if args.dry_run:
+        for channel_id, video_id, title, transcript, language, _ in pending[:20]:
+            logger.info(f"  {channel_id}/{video_id} {language} {len(transcript):4d} {title[:60]}")
+        return 0
+
+    pending = pending[:args.limit] if args.limit else pending
+    done = failed = 0
+    totals = {}
+    with ThreadPoolExecutor(max_workers=VIDEOS_IN_PARALLEL) as pool:
+        futures = {pool.submit(_generate_one, job): job for job in pending}
+        for future in as_completed(futures):
+            channel_id, video_id = futures[future][0], futures[future][1]
+            try:
+                stats = future.result()
+                done += 1
+                for key in ('prompt_tokens', 'completion_tokens'):
+                    totals[key] = totals.get(key, 0) + stats.get(key, 0)
+                logger.info(f"[{done + failed}/{len(pending)}] {stats}")
+            except Exception as e:
+                failed += 1
+                logger.error(f"[{done + failed}/{len(pending)}] {channel_id}/{video_id} failed: {e}")
+    logger.info(f"Generated {done}, failed {failed}, tokens {totals}")
+    return 1 if failed and not done else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

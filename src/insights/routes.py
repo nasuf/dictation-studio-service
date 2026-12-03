@@ -1,0 +1,66 @@
+"""HTTP layer for /ai: video insights and the user's AI access. The logic lives in insights/service.py."""
+import logging
+
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from flask_restx import Namespace, Resource
+
+from content.errors import ContentError
+from insights import service
+from payments import entitlements
+
+logger = logging.getLogger(__name__)
+
+ai_ns = Namespace('ai', description='AI features: video insights')
+
+
+@ai_ns.route('/insights/<string:channel_id>/<string:video_id>')
+class VideoInsights(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found', 500: 'Server Error'})
+    def get(self, channel_id, video_id):
+        """The video's overview and sentence analysis, trimmed to the user's AI access.
+        status 'unavailable' when nothing was generated for the current transcript."""
+        try:
+            return service.get_video_insights(get_jwt_identity(), channel_id, video_id), 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error getting insights for {channel_id}/{video_id}: {str(e)}")
+            return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/insights/<string:channel_id>/<string:video_id>/unlock-overview')
+class UnlockOverview(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 403: 'Trial used up', 404: 'Video not found',
+                          500: 'Server Error'})
+    def post(self, channel_id, video_id):
+        """Spend one trial overview on this video (free if already unlocked or with full AI access)."""
+        try:
+            result = service.get_video_insights(get_jwt_identity(), channel_id, video_id, unlock_overview=True)
+            if result['status'] == 'ready' and not result['access']['overview']['allowed']:
+                return result, 403
+            return result, 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error unlocking overview for {channel_id}/{video_id}: {str(e)}")
+            return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/access')
+class AiAccess(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """How the user gets AI features: membership, ai_pack, admin, or null (trial)."""
+        try:
+            email = get_jwt_identity()
+            source = entitlements.ai_access(email)
+            return {"full": source is not None, "source": source,
+                    "aiPackExpireTime": entitlements.ai_expire_time(email),
+                    "trial": {"overviewVideos": entitlements.TRIAL_OVERVIEW_VIDEOS,
+                              "analyzedSentences": entitlements.TRIAL_ANALYZED_SENTENCES}}, 200
+        except Exception as e:
+            logger.error(f"Error getting AI access: {str(e)}")
+            return {"error": "An error occurred"}, 500

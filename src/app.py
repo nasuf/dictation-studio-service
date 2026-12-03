@@ -14,6 +14,7 @@ from users.routes import user_ns
 from payments.routes import payment_ns
 from payments.zpay import payment_zpay_ns
 from content.namespace import ns
+from insights.routes import ai_ns
 # Imported for their side effect of registering routes on ns / user_ns
 import admin.stats  # noqa: F401
 import content.channel  # noqa: F401
@@ -50,6 +51,7 @@ api.add_namespace(auth_ns, path='/dictation-studio/auth')
 api.add_namespace(user_ns, path='/dictation-studio/user')
 api.add_namespace(payment_ns, path='/dictation-studio/payment')
 api.add_namespace(payment_zpay_ns, path='/dictation-studio/payment/zpay')
+api.add_namespace(ai_ns, path='/dictation-studio/ai')
 
 
 if __name__ == '__main__':

@@ -212,6 +212,38 @@ def record_ai_usage(email, kind, units=1):
         conn.execute("insert into billing.ai_usage (email, kind, units) values (%s, %s, %s)", (email, kind, units))
 
 
+def ai_video_unlock_status(email, channel_id, video_id, since):
+    """(unlocked, used) without unlocking anything."""
+    with db.connection() as conn:
+        row = conn.execute("""
+            select exists (select 1 from billing.ai_video_unlocks
+                           where email = %(email)s and channel_id = %(channel)s and video_id = %(video)s) as unlocked,
+                   (select count(*) from billing.ai_video_unlocks
+                    where email = %(email)s and unlocked_at >= %(since)s) as used""",
+            {'email': email, 'channel': channel_id, 'video': video_id, 'since': since}).fetchone()
+    return row['unlocked'], row['used']
+
+
+def unlock_ai_video(email, channel_id, video_id, since, limit):
+    """(unlocked, used): True if the video was already unlocked, or fewer than `limit` videos were
+    unlocked since `since` and this one now is. `used` counts unlocks since `since` afterwards."""
+    with db.connection() as conn, conn.transaction():
+        conn.execute("select pg_advisory_xact_lock(hashtext('ai_unlock:' || %s))", (email,))
+        row = conn.execute("""
+            select exists (select 1 from billing.ai_video_unlocks
+                           where email = %(email)s and channel_id = %(channel)s and video_id = %(video)s) as unlocked,
+                   (select count(*) from billing.ai_video_unlocks
+                    where email = %(email)s and unlocked_at >= %(since)s) as used""",
+            {'email': email, 'channel': channel_id, 'video': video_id, 'since': since}).fetchone()
+        if row['unlocked']:
+            return True, row['used']
+        if row['used'] >= limit:
+            return False, row['used']
+        conn.execute("insert into billing.ai_video_unlocks (email, channel_id, video_id) values (%s, %s, %s)",
+                     (email, channel_id, video_id))
+        return True, row['used'] + 1
+
+
 # Redeem codes (Postgres)
 
 def save_verification_code(random_part, code_data):

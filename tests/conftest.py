@@ -39,7 +39,8 @@ TEST_EMAIL = 'user@example.test'
 
 
 BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
-                  'billing.entitlements, billing.entitlement_history, billing.ai_usage')
+                  'billing.entitlements, billing.entitlement_history, billing.ai_usage, billing.ai_video_unlocks, '
+                  'ai.video_insights')
 
 
 @pytest.fixture(scope='session')
@@ -47,6 +48,7 @@ def _billing_schema():
     """A fresh billing schema, built by the real migrations."""
     with psycopg.connect(db.conninfo(), autocommit=True, row_factory=dict_row) as conn:
         conn.execute("drop schema if exists billing cascade")
+        conn.execute("drop schema if exists ai cascade")
         conn.execute("drop schema if exists ds_meta cascade")
         migrate.apply_migrations(conn)
     yield
