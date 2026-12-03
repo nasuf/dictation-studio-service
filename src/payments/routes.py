@@ -26,8 +26,8 @@ payment_model = payment_ns.model('Payment', {
 })
 
 verification_code_model = payment_ns.model('VerificationCode', {
-    'duration': fields.String(required=True, description='Membership duration (30days, 60days, 90days, permanent)',
-        enum=['30days', '60days', '90days', 'permanent'])
+    'duration': fields.String(required=True, description='Membership duration (30days, 60days, 90days)',
+        enum=['30days', '60days', '90days'])
 })
 
 verification_model = payment_ns.model('Verification', {

@@ -14,6 +14,7 @@ import users.feedback  # noqa: F401
 import users.recommendations  # noqa: F401
 import users.routes  # noqa: F401
 from conftest import get_plan, set_plan
+from payments.plans import FREE_DICTATION_LIMIT as LIMIT
 from users.namespace import user_ns
 
 EMAIL = 'user@example.test'
@@ -113,23 +114,23 @@ def test_all_progress_skips_empty_input_and_unknown_videos(env, redis):
 
 def test_register_dictation_initializes_progress_and_enforces_quota(env, redis, resource_redis):
     client, user, _ = env
-    for i in range(5):
+    for i in range(LIMIT + 1):
         resource_redis.hset(f'video:{CH}:v{i}', 'title', str(i))
 
     quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': 'v0'}).json
-    assert (quota['used'], quota['limit'], quota['canProceed']) == (0, 4, True)
+    assert (quota['used'], quota['limit'], quota['canProceed']) == (0, LIMIT, True)
 
-    for i in range(4):
+    for i in range(LIMIT):
         resp = client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{i}'})
         assert resp.status_code == 200, resp.json
     progress = _field(redis, 'dictation_progress')
     assert progress[f'{CH}:v0']['overallCompletion'] == 0 and progress[f'{CH}:v0']['userInput'] == {}
 
-    assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'v4'}).status_code == 403
+    assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{LIMIT}'}).status_code == 403
     # Already registered videos can always be reopened
     assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'v1'}).status_code == 200
-    quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': 'v4'}).json
-    assert (quota['used'], quota['canProceed']) == (4, False)
+    quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': f'v{LIMIT}'}).json
+    assert (quota['used'], quota['canProceed']) == (LIMIT, False)
     assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'nope'}).status_code == 404
 
 
@@ -143,13 +144,13 @@ def test_only_unexpired_paid_plans_skip_the_quota(env, redis, resource_redis, pl
     client, user, _ = env
     redis.hset(f'user:{EMAIL}', 'email', EMAIL)
     set_plan(plan, EMAIL)
-    for i in range(5):
+    for i in range(LIMIT + 1):
         resource_redis.hset(f'video:{CH}:v{i}', 'title', str(i))
-    for i in range(4):
+    for i in range(LIMIT):
         assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{i}'}).status_code == 200
-    quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': 'v4'}).json
+    quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': f'v{LIMIT}'}).json
     assert (quota['limit'] == -1) == unlimited and quota['canProceed'] == unlimited
-    status = client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'v4'}).status_code
+    status = client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{LIMIT}'}).status_code
     assert status == (200 if unlimited else 403)
 
 

@@ -8,6 +8,9 @@ from payments import repository
 
 logger = logging.getLogger(__name__)
 
+# Videos a Free user can start per 30-day cycle
+FREE_DICTATION_LIMIT = 8
+
 def get_plan_name_by_duration(days_duration):
     """
     Determine the plan name based on membership duration in days
@@ -247,7 +250,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
         
         return {
             "used": 0,
-            "limit": 4,
+            "limit": FREE_DICTATION_LIMIT,
             "canProceed": True,
             "notifyQuota": True,
             "startDate": int(cycle_start_date.timestamp() * 1000),
@@ -298,7 +301,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
     if video_in_history:
         return {
             "used": used_count,
-            "limit": 4,
+            "limit": FREE_DICTATION_LIMIT,
             "canProceed": True,
             "notifyQuota": False,
             "startDate": int(cycle_init_time.timestamp() * 1000),
@@ -306,10 +309,10 @@ def check_dictation_quota(user_id, channel_id, video_id):
         }
     
     # If not reached limit, can proceed
-    if used_count < 4:
+    if used_count < FREE_DICTATION_LIMIT:
         return {
             "used": used_count,
-            "limit": 4,
+            "limit": FREE_DICTATION_LIMIT,
             "canProceed": True,
             "notifyQuota": True,
             "startDate": int(cycle_init_time.timestamp() * 1000),
@@ -318,7 +321,7 @@ def check_dictation_quota(user_id, channel_id, video_id):
     else:
         return {
             "used": used_count,
-            "limit": 4,
+            "limit": FREE_DICTATION_LIMIT,
             "canProceed": False,
             "notifyQuota": True,
             "startDate": int(cycle_init_time.timestamp() * 1000),
@@ -400,7 +403,7 @@ def register_dictation_video(user_id, channel_id, video_id):
     used_count = len(used_videos)
     
     # If limit reached, return failure
-    if used_count >= 4:
+    if used_count >= FREE_DICTATION_LIMIT:
         return False
     
     # Add video to current cycle quota list

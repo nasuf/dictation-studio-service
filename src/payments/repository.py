@@ -169,6 +169,49 @@ def get_plan_history(email):
     return history
 
 
+# Add-on entitlements and AI usage (Postgres, see migrations/004_ai_entitlements.sql)
+
+def get_entitlement(email, feature):
+    """expire_time (ms) of the user's entitlement, or None if they never had one."""
+    with db.connection() as conn:
+        row = conn.execute("select expire_time from billing.entitlements where email = %s and feature = %s",
+                           (email, feature)).fetchone()
+    return row['expire_time'] if row else None
+
+
+def grant_entitlement(email, feature, days, now_ms, source, order_id=None, code=None):
+    """Add `days` to the entitlement (from now if it lapsed) and record the grant; returns the new expire_time.
+
+    One statement: concurrent upserts of the same row are serialized and each adds to the latest value.
+    An order_id that already granted violates entitlement_history's unique constraint.
+    """
+    with db.connection() as conn:
+        return conn.execute("""
+            with recorded as (
+                insert into billing.entitlement_history (email, feature, granted_at, days_added, order_id, code, source)
+                values (%(email)s, %(feature)s, %(now)s, %(days)s, %(order_id)s, %(code)s, %(source)s)
+            )
+            insert into billing.entitlements as e (email, feature, expire_time)
+            values (%(email)s, %(feature)s, %(now)s + %(days)s * 86400000::bigint)
+            on conflict (email, feature) do update
+                set expire_time = greatest(e.expire_time, %(now)s) + %(days)s * 86400000::bigint, updated_at = now()
+            returning expire_time""", {'email': email, 'feature': feature, 'now': now_ms, 'days': days,
+                                      'order_id': order_id, 'code': code, 'source': source}).fetchone()['expire_time']
+
+
+def count_ai_usage(email, kind, since):
+    """Units of `kind` the user used since the given datetime."""
+    with db.connection() as conn:
+        return conn.execute("""select coalesce(sum(units), 0) as used from billing.ai_usage
+                               where email = %s and kind = %s and created_at >= %s""",
+                            (email, kind, since)).fetchone()['used']
+
+
+def record_ai_usage(email, kind, units=1):
+    with db.connection() as conn:
+        conn.execute("insert into billing.ai_usage (email, kind, units) values (%s, %s, %s)", (email, kind, units))
+
+
 # Redeem codes (Postgres)
 
 def save_verification_code(random_part, code_data):

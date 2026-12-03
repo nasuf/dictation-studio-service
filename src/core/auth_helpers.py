@@ -1,6 +1,7 @@
-"""JWT blacklist and admin-role checks."""
+"""JWT blacklist, last-active tracking and admin-role checks."""
 import json
 import logging
+import time
 from functools import wraps
 
 from flask_jwt_extended import get_jwt_identity
@@ -14,12 +15,19 @@ redis_user_client = redis_manager.get_user_client()
 
 logger = logging.getLogger(__name__)
 
+# Sorted set in the user DB: member email, score the last authenticated request (ms)
+LAST_ACTIVE_KEY = "last_active"
+
 def add_token_to_blacklist(jti): 
     redis_blacklist_client.set(jti, 'true', ex=JWT_ACCESS_TOKEN_EXPIRES)
 
 def is_token_revoked(jwt_header, jwt_payload):
-    """flask-jwt-extended token_in_blocklist_loader: reject tokens revoked at logout."""
-    return bool(redis_blacklist_client.exists(jwt_payload['jti']))
+    """flask-jwt-extended token_in_blocklist_loader: reject tokens revoked at logout.
+    Runs on every authenticated request, so it also records when the user was last active."""
+    revoked = bool(redis_blacklist_client.exists(jwt_payload['jti']))
+    if not revoked and jwt_payload.get('sub'):
+        redis_user_client.zadd(LAST_ACTIVE_KEY, {jwt_payload['sub']: int(time.time() * 1000)})
+    return revoked
 
 def check_admin_role(user_email, redis_client=None):
     """

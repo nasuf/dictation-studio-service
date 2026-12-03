@@ -64,6 +64,16 @@ def test_logged_out_token_is_rejected(redis):
     assert resp.get_json()['error'] == 'Invalid or expired token'
 
 
+def test_authenticated_requests_record_last_active(redis):
+    from flask_jwt_extended import create_access_token
+    from core import auth_helpers
+    with service.app.app_context():
+        token = create_access_token(identity='x@example.test')
+    client = service.app.test_client()
+    client.get('/dictation-studio/user/progress/channel', headers={'Authorization': f'Bearer {token}'})
+    assert auth_helpers.redis_user_client.zscore(auth_helpers.LAST_ACTIVE_KEY, 'x@example.test') > 0
+
+
 def test_unhandled_errors_do_not_leak_exception_text(monkeypatch):
     from content import repository
 

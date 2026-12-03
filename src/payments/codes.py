@@ -8,12 +8,11 @@ from payments import repository
 from payments.errors import PaymentError
 from payments.plans import get_plan_name_by_duration, update_user_plan
 
-# Membership duration presets (days)
+# Membership duration presets (days). No new permanent codes; already issued ones keep their stored days.
 DURATION_MAPPING = {
     '30days': 30,
     '60days': 60,
     '90days': 90,
-    'permanent': 365 * 100  # 使用365 * 100表示永久
 }
 
 

@@ -38,7 +38,8 @@ from flask_restx import Api  # noqa: E402
 TEST_EMAIL = 'user@example.test'
 
 
-BILLING_TABLES = 'billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes'
+BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
+                  'billing.entitlements, billing.entitlement_history, billing.ai_usage')
 
 
 @pytest.fixture(scope='session')

@@ -52,8 +52,9 @@ jobs:
         env:
           # Passed as an environment variable so the password never appears in a command line
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         with:
-          envs: DATABASE_URL
+          envs: DATABASE_URL,DEEPSEEK_API_KEY
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
@@ -92,6 +93,7 @@ jobs:
               -e ZPAY_NOTIFY_URL=${{ secrets.ZPAY_NOTIFY_URL }} \
               -e ZPAY_RETURN_URL=${{ secrets.ZPAY_RETURN_URL }} \
               -e DATABASE_URL \
+              -e DEEPSEEK_API_KEY \
               dictation-studio-service
 
       - name: Verify container is serving traffic
