@@ -181,6 +181,17 @@ def is_plan_valid(user_info):
     except (ValueError, TypeError, OSError):
         return False
 
+def has_unlimited_dictation(plan):
+    """A paid plan that hasn't expired. The default plan for new users is named 'Free' and gets the quota.
+    expireTime None on a paid plan means no end date (admin set without duration, Stripe recurring)."""
+    if not plan or plan.get('name') in (None, '', 'Free'):
+        return False
+    expire_time = plan.get('expireTime')
+    if expire_time is None:
+        return True
+    return isinstance(expire_time, (int, float)) and expire_time > _now_ms()
+
+
 def init_quota(user_email):
     if not repository.user_exists(user_email):
         return {"error": "User not found"}, 404
@@ -208,8 +219,8 @@ def check_dictation_quota(user_id, channel_id, video_id):
     user_data = repository.get_user_data(user_id)
     plan_info = repository.get_plan(user_id)
 
-    # If user has any plan, no limit
-    if plan_info and plan_info.get("name"):
+    # Paid plans have no limit
+    if has_unlimited_dictation(plan_info):
         return {
             "used": 0,
             "limit": -1,  # Use -1 to represent unlimited
@@ -331,8 +342,8 @@ def register_dictation_video(user_id, channel_id, video_id):
     user_data = repository.get_user_data(user_id)
     plan_info = repository.get_plan(user_id)
 
-    # If user has any plan, no need to register, return success directly
-    if plan_info and plan_info.get("name"):
+    # Paid plans don't use the quota, return success directly
+    if has_unlimited_dictation(plan_info):
         return True
     
     video_key = f"{channel_id}:{video_id}"

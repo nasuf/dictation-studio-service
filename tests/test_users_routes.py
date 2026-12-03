@@ -133,6 +133,26 @@ def test_register_dictation_initializes_progress_and_enforces_quota(env, redis, 
     assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'nope'}).status_code == 404
 
 
+@pytest.mark.parametrize('plan, unlimited', [
+    ({'name': 'Free', 'expireTime': None, 'isRecurring': False, 'status': 'active'}, False),  # new user default
+    ({'name': 'Premium', 'expireTime': 1}, False),  # expired, not yet reset by the cron job
+    ({'name': 'Premium', 'expireTime': 9999999999999}, True),
+    ({'name': 'Pro', 'expireTime': None, 'isRecurring': True, 'nextPaymentTime': 9999999999999}, True),
+])
+def test_only_unexpired_paid_plans_skip_the_quota(env, redis, resource_redis, plan, unlimited):
+    client, user, _ = env
+    redis.hset(f'user:{EMAIL}', 'email', EMAIL)
+    set_plan(plan, EMAIL)
+    for i in range(5):
+        resource_redis.hset(f'video:{CH}:v{i}', 'title', str(i))
+    for i in range(4):
+        assert client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{i}'}).status_code == 200
+    quota = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': 'v4'}).json
+    assert (quota['limit'] == -1) == unlimited and quota['canProceed'] == unlimited
+    status = client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': 'v4'}).status_code
+    assert status == (200 if unlimited else 403)
+
+
 def test_paid_plan_has_no_quota(env, redis):
     client, user, _ = env
     redis.hset(f'user:{EMAIL}', 'email', EMAIL)
