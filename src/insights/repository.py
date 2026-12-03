@@ -29,3 +29,17 @@ def save_insight(channel_id, video_id, transcript_hash, language, model, overvie
                 overview = excluded.overview, sentences = excluded.sentences, usage = excluded.usage,
                 created_at = now()""",
             (channel_id, video_id, transcript_hash, language, model, Jsonb(overview), Jsonb(sentences), Jsonb(usage)))
+
+
+def find_words(words):
+    """Analyzed words from every insight whose form or lemma is in `words` (lowercase):
+    [{'word', 'lemma', 'entry'}], one row per occurrence."""
+    with db.connection() as conn:
+        return conn.execute("""
+            select lower(w->>'word') as word, lower(coalesce(w->>'lemma', '')) as lemma, w as entry
+            from ai.video_insights v,
+                 jsonb_array_elements(v.sentences) s,
+                 jsonb_array_elements(case when jsonb_typeof(s->'words') = 'array' then s->'words'
+                                           else '[]'::jsonb end) w
+            where lower(w->>'word') = any(%s) or lower(w->>'lemma') = any(%s)""",
+            (words, words)).fetchall()

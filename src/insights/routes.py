@@ -1,6 +1,7 @@
 """HTTP layer for /ai: video insights and the user's AI access. The logic lives in insights/service.py."""
 import logging
 
+from flask import request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from flask_restx import Namespace, Resource
 
@@ -10,7 +11,7 @@ from payments import entitlements
 
 logger = logging.getLogger(__name__)
 
-ai_ns = Namespace('ai', description='AI features: video insights')
+ai_ns = Namespace('ai', description='AI features: video insights and the word glossary')
 
 
 @ai_ns.route('/insights/<string:channel_id>/<string:video_id>')
@@ -48,6 +49,22 @@ class UnlockOverview(Resource):
             return {"error": "An error occurred"}, 500
 
 
+@ai_ns.route('/glossary')
+class Glossary(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 500: 'Server Error'})
+    def post(self):
+        """Meanings of the given words (the missed-words notebook) taken from the analyzed videos."""
+        words = (request.get_json(silent=True) or {}).get('words')
+        if not isinstance(words, list):
+            return {"error": "Expected a 'words' array"}, 400
+        try:
+            return service.get_glossary(get_jwt_identity(), words), 200
+        except Exception as e:
+            logger.error(f"Error getting the glossary: {str(e)}")
+            return {"error": "An error occurred"}, 500
+
+
 @ai_ns.route('/access')
 class AiAccess(Resource):
     @jwt_required()
@@ -60,7 +77,8 @@ class AiAccess(Resource):
             return {"full": source is not None, "source": source,
                     "aiPackExpireTime": entitlements.ai_expire_time(email),
                     "trial": {"overviewVideos": entitlements.TRIAL_OVERVIEW_VIDEOS,
-                              "analyzedSentences": entitlements.TRIAL_ANALYZED_SENTENCES}}, 200
+                              "analyzedSentences": entitlements.TRIAL_ANALYZED_SENTENCES,
+                              "glossaryWords": entitlements.TRIAL_GLOSSARY_WORDS}}, 200
         except Exception as e:
             logger.error(f"Error getting AI access: {str(e)}")
             return {"error": "An error occurred"}, 500

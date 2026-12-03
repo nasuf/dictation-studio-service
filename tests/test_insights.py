@@ -193,6 +193,43 @@ def test_trial_unlocks_a_limited_number_of_overviews(env, resource_redis):
         entitlements.TRIAL_OVERVIEW_VIDEOS
 
 
+# Glossary
+
+def _store_words(video_id, words_per_sentence):
+    sentences = [{'translation_zh': '句', 'words': words, 'note_zh': ''} for words in words_per_sentence]
+    repository.save_insight(CH, video_id, 'h', 'en', 'm', _overview(), sentences + [None], {})
+
+
+def _word(word, lemma, meaning):
+    return {'word': word, 'lemma': lemma, 'pos': 'v.', 'ipa': '/x/', 'meaning_zh': meaning}
+
+
+def test_glossary_explains_notebook_words_from_analyzed_videos(env):
+    client, user, _ = env
+    set_plan(PAID, EMAIL)
+    _store_words('g1', [[_word('Squandered', 'squander', '浪费')], [_word('squander', 'squander', '挥霍')],
+                        [_word('squandering', 'squander', '浪费')]])
+    _store_words('g2', [[_word('frugal', 'frugal', '节俭的')], 'not a list'])
+    body = client.post('/ai/glossary', json={'words': ['squander', 'Squandered,', 'squandering', 'frugal', 'unknown']},
+                       headers=user).json
+    assert body['access'] == {'full': True, 'wordLimit': -1}
+    # The exact form wins over other forms of the same lemma
+    assert body['entries']['squander']['meaning_zh'] == '挥霍'
+    assert body['entries']['Squandered,'] == {'lemma': 'squander', 'pos': 'v.', 'ipa': '/x/', 'meaning_zh': '浪费'}
+    assert body['entries']['frugal']['meaning_zh'] == '节俭的'
+    assert 'unknown' not in body['entries'] and body['locked'] == []
+
+
+def test_glossary_trial_explains_the_first_words_only(env):
+    client, user, _ = env
+    _store_words('g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
+    body = client.post('/ai/glossary', json={'words': ['zzz', 'alpha', 'beta', 'gamma', 'delta']}, headers=user).json
+    assert body['access'] == {'full': False, 'wordLimit': entitlements.TRIAL_GLOSSARY_WORDS}
+    assert list(body['entries']) == ['alpha', 'beta', 'gamma'] and body['locked'] == ['delta']
+    assert client.post('/ai/glossary', json={'words': 'alpha'}, headers=user).status_code == 400
+    assert client.post('/ai/glossary', json={'words': []}, headers=user).json['entries'] == {}
+
+
 # Batch job
 
 def test_job_skips_generated_videos_and_regenerates_after_an_edit(env, resource_redis, monkeypatch):

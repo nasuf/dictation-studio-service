@@ -14,6 +14,7 @@ AI_FEATURE = 'ai'
 # Trial allowance without full AI access
 TRIAL_OVERVIEW_VIDEOS = 3       # videos per 30 days whose overview can be opened
 TRIAL_ANALYZED_SENTENCES = 3    # analyzed sentences at the start of each video
+TRIAL_GLOSSARY_WORDS = 3        # explained words in the missed-words notebook
 
 # Metered kinds: (trial per day, full access per 30 days)
 AI_LIMITS = {

@@ -2,8 +2,11 @@
 
 Insights are generated in advance by jobs/generate_insights.py and shared by all users.
 Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
+The glossary reuses the analyzed words to explain the words in a user's missed-words notebook.
 """
 import logging
+import re
+from collections import Counter
 
 from content import repository as content_repository
 from content.difficulty import transcript_hash
@@ -45,3 +48,43 @@ def get_video_insights(email, channel_id, video_id, unlock_overview=False):
         'language': insight['language'],
         'generatedAt': int(insight['created_at'].timestamp() * 1000),
     }
+
+
+MAX_GLOSSARY_WORDS = 1000
+
+
+def _normalize(word):
+    return re.sub(r"^[^\w]+|[^\w]+$", "", word).lower()
+
+
+def _pick_entry(word, rows):
+    """Prefer occurrences of the exact form, then the most common meaning among them."""
+    exact = [r for r in rows if r['word'] == word]
+    rows = exact or rows
+    meaning, _ = Counter(r['entry'].get('meaning_zh') for r in rows).most_common(1)[0]
+    entry = next(r['entry'] for r in rows if r['entry'].get('meaning_zh') == meaning)
+    return {k: entry[k] for k in ('lemma', 'pos', 'ipa', 'reading', 'meaning_zh') if entry.get(k)}
+
+
+def get_glossary(email, words):
+    """Meanings for the notebook words that appear among the analyzed words, keyed by the word as sent.
+    Without full AI access only the first TRIAL_GLOSSARY_WORDS found words are explained; the rest are 'locked'."""
+    requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
+    rows = repository.find_words(sorted({n for _, n in requested})) if requested else []
+    by_key = {}
+    for row in rows:
+        by_key.setdefault(row['word'], []).append(row)
+        if row['lemma'] and row['lemma'] != row['word']:
+            by_key.setdefault(row['lemma'], []).append(row)
+
+    full_access = entitlements.has_ai(email)
+    limit = -1 if full_access else entitlements.TRIAL_GLOSSARY_WORDS
+    entries, locked = {}, []
+    for original, normalized in requested:
+        if normalized not in by_key or original in entries or original in locked:
+            continue
+        if full_access or len(entries) < limit:
+            entries[original] = _pick_entry(normalized, by_key[normalized])
+        else:
+            locked.append(original)
+    return {'access': {'full': full_access, 'wordLimit': limit}, 'entries': entries, 'locked': locked}
