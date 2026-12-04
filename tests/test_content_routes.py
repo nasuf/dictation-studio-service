@@ -221,3 +221,33 @@ def test_youtube_transcript_download(env):
         resp = client.post('/service/transcript', headers=admin, json={'url': f'https://www.youtube.com/watch?v={VID}'})
     assert resp.status_code == 200 and resp.json == T1
     assert client.post('/service/transcript', headers=admin, json={'url': 'https://example.test'}).status_code == 400
+
+
+def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redis):
+    client, _, user, _ = env
+    resource_redis.hset(f'channel:ch2', mapping={'id': 'ch2', 'name': 'Alpha', 'image_url': 'a', 'visibility': 'public',
+                                                 'language': 'en', 'videos': json.dumps(['vid00000003'])})
+    resource_redis.hset('video:ch2:vid00000003', mapping={'video_id': 'vid00000003', 'title': 'V3', 'link': 'https://y/3',
+                                                          'visibility': 'public', 'transcript': json.dumps(T1),
+                                                          'created_at': 300})
+    redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'overallCompletion': 40}}))
+
+    recent = client.get('/service/videos', headers=user).json
+    # Hidden videos are left out; newest first; no transcripts; channel and progress attached
+    assert [v['video_id'] for v in recent['videos']] == ['vid00000003', VID]
+    assert recent['total'] == 2 and recent['next_offset'] is None
+    assert 'transcript' not in recent['videos'][0]
+    assert recent['videos'][1]['channel_name'] == 'One' and recent['videos'][1]['progress'] == 40
+
+    by_channel = client.get('/service/videos', headers=user, query_string={'sort': 'channel'}).json
+    assert [v['channel_name'] for v in by_channel['videos']] == ['Alpha', 'One']
+    by_progress = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json
+    assert by_progress['videos'][0]['video_id'] == VID
+
+    page = client.get('/service/videos', headers=user, query_string={'limit': 1}).json
+    assert len(page['videos']) == 1 and page['next_offset'] == 1
+    rest = client.get('/service/videos', headers=user, query_string={'limit': 1, 'offset': 1}).json
+    assert [v['video_id'] for v in rest['videos']] == [VID] and rest['next_offset'] is None
+
+    assert client.get('/service/videos', headers=user, query_string={'language': 'zh'}).json['total'] == 0
+    assert client.get('/service/videos', headers=user, query_string={'sort': 'nope'}).status_code == 400

@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
-from config import LANGUAGE_ALL, VISIBILITY_ALL
+from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
 from content import difficulty, repository
 from content.errors import ContentError
 from content.transcript_utils import get_video_id, parse_srt_file
@@ -348,6 +348,53 @@ def list_channel_videos(channel_id, visibility=VISIBILITY_ALL):
 
     logger.info(f"Retrieved {len(videos)} videos for channel: {channel_id}")
     return videos
+
+
+LIBRARY_SORTS = ('recent', 'channel', 'difficulty', 'progress')
+LIBRARY_PAGE_MAX = 60
+
+
+def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0, limit=24):
+    """One page of the public videos of every public channel, without transcripts.
+
+    `progress` is the user's {"<channel_id>:<video_id>": completion}. Sorts: recent (newest first),
+    channel (by channel name, newest first within it), difficulty (easiest first, ungraded last),
+    progress (furthest along first, untouched last). Returns {videos, total, next_offset}.
+    """
+    if sort not in LIBRARY_SORTS:
+        raise ContentError(f"Invalid sort. Use one of: {', '.join(LIBRARY_SORTS)}", 400)
+    limit = max(1, min(int(limit), LIBRARY_PAGE_MAX))
+    offset = max(0, int(offset))
+
+    videos = []
+    for channel in list_channels(VISIBILITY_PUBLIC, language):
+        channel_id = channel.get('id')
+        if not channel_id:
+            continue
+        for video in list_channel_videos(channel_id, VISIBILITY_PUBLIC):
+            video.pop('transcript', None)
+            video.pop('original_transcript', None)
+            video['channel_id'] = channel_id
+            video['channel_name'] = channel.get('name', channel_id)
+            video['channel_image_url'] = channel.get('image_url', '')
+            video['progress'] = progress.get(f"{channel_id}:{video['video_id']}", 0)
+            videos.append(video)
+
+    def added(video):
+        return video.get('updated_at') or video.get('created_at') or 0
+
+    # Python's sort is stable: order by recency first, then by the chosen key
+    videos.sort(key=added, reverse=True)
+    if sort == 'channel':
+        videos.sort(key=lambda v: v['channel_name'].lower())
+    elif sort == 'difficulty':
+        videos.sort(key=lambda v: (v['difficulty'] or {}).get('level') or 99)
+    elif sort == 'progress':
+        videos.sort(key=lambda v: -v['progress'])
+
+    page = videos[offset:offset + limit]
+    next_offset = offset + len(page) if offset + len(page) < len(videos) else None
+    return {"videos": page, "total": len(videos), "next_offset": next_offset}
 
 
 def delete_video(channel_id, video_id):

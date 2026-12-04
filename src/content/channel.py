@@ -5,12 +5,13 @@ import os
 
 from flask import request
 from flask_restx import Resource, fields
-from flask_jwt_extended import jwt_required
+from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from config import LANGUAGE_ALL, VISIBILITY_ALL
 from content import video_service
 from content.errors import ContentError
 from content.namespace import ns
+from users import repository as user_repository
 from core.auth_helpers import admin_required
 
 logger = logging.getLogger(__name__)
@@ -150,6 +151,30 @@ class YouTubeVideoListByChannel(Resource):
         """Get video IDs and links for a specific channel"""
         videos = video_service.list_channel_videos(channel_id, request.args.get('visibility', VISIBILITY_ALL))
         return {"channel_id": channel_id, "videos": videos}, 200
+
+@ns.route('/videos')
+class LibraryVideos(Resource):
+    @jwt_required()
+    @ns.doc(params={'language': 'Channel language, or all', 'sort': 'recent | channel | difficulty | progress',
+                    'offset': 'Start of the page', 'limit': 'Page size (at most 60)'})
+    def get(self):
+        """A page of the public videos of every public channel, for the all-videos view"""
+        try:
+            raw = user_repository.get_user_data(get_jwt_identity()).get('dictation_progress') or '{}'
+            progress = {key: value.get('overallCompletion', 0) for key, value in json.loads(raw).items()
+                        if isinstance(value, dict)}
+            return video_service.list_library_videos(
+                progress,
+                language=request.args.get('language', LANGUAGE_ALL),
+                sort=request.args.get('sort', 'recent'),
+                offset=request.args.get('offset', 0, type=int),
+                limit=request.args.get('limit', 24, type=int),
+            ), 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error listing library videos: {str(e)}")
+            return {"error": "Error listing videos"}, 500
 
 @ns.route('/video-list/<string:channel_id>/<string:video_id>')
 class YouTubeVideoDelete(Resource):
