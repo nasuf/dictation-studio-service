@@ -18,7 +18,7 @@ payment_zpay_ns = Namespace('payment/zpay', description='ZPAY payment operations
 zpay_order_model = payment_zpay_ns.model('ZPayOrder', {
     'plan': fields.String(required=True, description='Plan name, AI for the AI pack (see /products)',
                           enum=['Basic', 'Premium', 'AI']),
-    'duration': fields.Integer(required=True, description='Duration in days', enum=[30, 365]),
+    'duration': fields.Integer(required=True, description='Duration in days', enum=[30, 90, 365, 36500]),
     'payType': fields.String(required=True, description='Payment type', enum=['alipay', 'wxpay'])
 })
 
