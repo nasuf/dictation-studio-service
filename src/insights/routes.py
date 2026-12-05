@@ -85,6 +85,19 @@ class AiAccess(Resource):
             return {"error": "An error occurred"}, 500
 
 
+@ai_ns.route('/voice-quota')
+class VoiceQuota(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """The voice-input quota as it stands, without using any (shown before the first answer)."""
+        try:
+            return entitlements.ai_quota(get_jwt_identity(), tokens.QUOTA_KIND), 200
+        except Exception as e:
+            logger.error(f"Error getting the voice quota: {type(e).__name__}")
+            return {"error": "An error occurred"}, 500
+
+
 @ai_ns.route('/voice-token')
 class VoiceToken(Resource):
     @jwt_required()

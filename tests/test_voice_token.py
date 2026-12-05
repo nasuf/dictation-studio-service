@@ -81,3 +81,14 @@ def test_token_close_to_expiry_is_replaced(env):
         first = client.post('/ai/voice-token', headers=headers).get_json()['token']
         second = client.post('/ai/voice-token', headers=headers).get_json()['token']
     assert (first, second) == ('st-1', 'st-2')
+
+
+def test_quota_reads_without_using_any(env):
+    client, headers = env
+    limit = entitlements.AI_LIMITS['shadowing'][0]
+    assert client.get('/ai/voice-quota', headers=headers).get_json() == {
+        'used': 0, 'limit': limit, 'canProceed': True, 'period': 'day'}
+    with mock.patch.object(tokens.requests, 'post', return_value=_response()):
+        client.post('/ai/voice-token', headers=headers)
+    assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
+    assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
