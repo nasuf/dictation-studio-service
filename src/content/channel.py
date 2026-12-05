@@ -12,7 +12,7 @@ from content import video_service
 from content.errors import ContentError
 from content.namespace import ns
 from users import repository as user_repository
-from core.auth_helpers import admin_required
+from core.auth_helpers import admin_required, is_admin
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +133,9 @@ class YouTubeVideoList(Resource):
             return {"error": "Error saving video list with transcripts"}, 500
 
     @jwt_required()
-    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 500: 'Server Error'})
+    @admin_required()
+    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 403: 'Admin only',
+                       500: 'Server Error'})
     def get(self):
         """Get all YouTube video lists with transcripts from Redis"""
         try:
@@ -150,6 +152,11 @@ class YouTubeVideoListByChannel(Resource):
     def get(self, channel_id):
         """Get video IDs and links for a specific channel"""
         videos = video_service.list_channel_videos(channel_id, request.args.get('visibility', VISIBILITY_ALL))
+        # Transcripts are for the admin pages; users get each one through the quota-checked transcript route
+        if not is_admin(get_jwt_identity()):
+            for video in videos:
+                video.pop('transcript', None)
+                video.pop('original_transcript', None)
         return {"channel_id": channel_id, "videos": videos}, 200
 
 @ns.route('/videos')

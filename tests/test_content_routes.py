@@ -1,6 +1,7 @@
 """Characterization tests for /service channel, video and transcript endpoints
 (uploads and deletes are covered in test_video_list.py)."""
 import json
+import time
 from unittest import mock
 
 import pytest
@@ -74,13 +75,16 @@ def test_channel_create_list_filter_get_and_update(env, resource_redis):
 
 def test_video_lists(env):
     client, admin, user, _ = env
-    by_channel = client.get(f'/service/video-list/{CH}', headers=user).json
+    by_channel = client.get(f'/service/video-list/{CH}', headers=admin).json
     videos = {v['video_id']: v for v in by_channel['videos']}
     assert videos[VID]['transcript'] == T1 and videos[VID]['created_at'] == 100 and videos[VID]['is_refined'] is False
     public = client.get(f'/service/video-list/{CH}', headers=user, query_string={'visibility': 'public'}).json
     assert [v['video_id'] for v in public['videos']] == [VID]
+    # Users get transcripts only through the quota-checked transcript route
+    assert 'transcript' not in public['videos'][0] and public['videos'][0]['title'] == 'V1'
 
-    everything = client.get('/service/video-list', headers=user).json
+    assert client.get('/service/video-list', headers=user).status_code == 403
+    everything = client.get('/service/video-list', headers=admin).json
     assert [c['channel_id'] for c in everything] == [CH]
     assert sorted(v['video_id'] for v in everything[0]['videos']) == [VID, VID2]
     assert set(everything[0]['videos'][0]) == {'link', 'video_id', 'title', 'transcript', 'created_at'}
@@ -251,3 +255,22 @@ def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redi
 
     assert client.get('/service/videos', headers=user, query_string={'language': 'zh'}).json['total'] == 0
     assert client.get('/service/videos', headers=user, query_string={'sort': 'nope'}).status_code == 400
+
+
+def test_transcript_needs_dictation_quota(env, redis):
+    """A free user who used the month's quota gets videos they already dictated, not new ones."""
+    from payments.plans import FREE_DICTATION_LIMIT
+    client, admin, user, _ = env
+    used = [f'{CH}:old{i}' for i in range(FREE_DICTATION_LIMIT)]
+    redis.hset(f'user:{USER}', 'quota', json.dumps({
+        'init_time': int(time.time() * 1000), 'cycle_init_time': int(time.time() * 1000),
+        'videos': used, 'history': used}))
+    resp = client.get(f'/service/video-transcript/{CH}/{VID}', headers=user)
+    assert resp.status_code == 403 and resp.json['quota']['canProceed'] is False
+
+    redis.hset(f'user:{USER}', 'quota', json.dumps({
+        'init_time': int(time.time() * 1000), 'cycle_init_time': int(time.time() * 1000),
+        'videos': used, 'history': used + [f'{CH}:{VID}']}))
+    assert client.get(f'/service/video-transcript/{CH}/{VID}', headers=user).status_code == 200
+    # Admins edit transcripts without a quota
+    assert client.get(f'/service/video-transcript/{CH}/{VID2}', headers=admin).status_code == 200

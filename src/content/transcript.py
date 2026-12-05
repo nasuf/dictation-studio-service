@@ -4,12 +4,13 @@ import logging
 
 from flask import request, jsonify
 from flask_restx import Resource, fields
-from flask_jwt_extended import jwt_required
+from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from content import transcript_service
 from content.errors import ContentError
 from content.namespace import ns
-from core.auth_helpers import admin_required
+from core.auth_helpers import admin_required, is_admin
+from payments.plans import check_dictation_quota
 from content.transcript_service import apply_filters_to_transcript  # noqa: F401  re-exported for callers and tests
 from content.transcript_utils import download_transcript_from_youtube_transcript_api, get_video_id
 
@@ -72,10 +73,17 @@ class YouTubeTranscript(Resource):
 @ns.route('/video-transcript/<string:channel_id>/<string:video_id>')
 class VideoTranscript(Resource):
     @jwt_required()
-    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 500: 'Server Error'})
+    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access',
+                       403: 'Dictation quota used up', 500: 'Server Error'})
     def get(self, channel_id, video_id):
-        """Get transcript for a specific video in a channel"""
+        """Get transcript for a specific video in a channel.
+        Free users get it while they have dictation quota left, or for videos they already dictated."""
         try:
+            email = get_jwt_identity()
+            if not is_admin(email):
+                quota = check_dictation_quota(email, channel_id, video_id)
+                if not quota['canProceed']:
+                    return {"error": "Dictation quota used up", "quota": quota}, 403
             return transcript_service.get_transcript(channel_id, video_id), 200
         except ContentError as e:
             return {"error": e.message}, e.status

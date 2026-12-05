@@ -76,6 +76,15 @@ def check_admin_role(user_email, redis_client=None):
         logger.error(f"Error checking admin role for user {user_email}: {str(e)}")
         return False, {}, ({"error": "An error occurred while checking admin permissions"}, 500)
 
+def is_admin(user_email):
+    """Whether the user has the admin role. Unlike check_admin_role, a plain user is not logged as a refusal."""
+    role = redis_user_client.hget(f"{USER_PREFIX}{user_email}", 'role') or ''
+    try:
+        role = json.loads(role)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return str(role).lower() == 'admin'
+
 def require_admin_role(user_email, redis_client=None):
     """
     Decorator-style function that checks admin role and returns error response if not admin
