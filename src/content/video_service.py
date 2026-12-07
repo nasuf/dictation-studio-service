@@ -556,6 +556,10 @@ def pick_random_video():
     weights = [ch['video_count'] for ch in public_channels]
     selected_channel = random.choices(public_channels, weights=weights, k=1)[0]
     selected_video_info = random.choice(selected_channel['videos'])
+    video_data = selected_video_info['video_data']
+    grade, new_value = difficulty.cached_grade(video_data, selected_channel['channel_data'].get('language'))
+    if new_value:
+        repository.set_video_field(selected_channel['channel_id'], selected_video_info['video_id'], 'difficulty', new_value)
 
     random_video = {
         'channel_id': selected_channel['channel_id'],
@@ -564,7 +568,8 @@ def pick_random_video():
         'video_link': selected_video_info['video_data'].get('link', ''),
         'channel_name': selected_channel['channel_data'].get('name', 'Unknown Channel'),
         'channel_image_url': selected_channel['channel_data'].get('image_url', ''),
-        'language': selected_channel['channel_data'].get('language', 'en')
+        'language': selected_channel['channel_data'].get('language', 'en'),
+        'difficulty': grade,
     }
     logger.info(f"Selected random video: {random_video['video_id']} from channel {random_video['channel_id']} (total available: {total_videos})")
     return random_video, total_videos

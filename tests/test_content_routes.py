@@ -106,6 +106,9 @@ def test_random_video_only_picks_public(env):
         resp = client.get('/service/random-video', headers=user).json
         assert resp['video']['video_id'] == VID and resp['total_available_videos'] == 1
         assert resp['video']['channel_name'] == 'One' and resp['video']['language'] == 'en'
+    # The same grade the video lists show, cached on the video
+    listed = client.get(f'/service/video-list/{CH}', headers=user).json['videos'][0]
+    assert 'difficulty' in resp['video'] and resp['video']['difficulty'] == listed['difficulty']
 
 
 def test_random_video_404_without_public_videos(env, resource_redis):
