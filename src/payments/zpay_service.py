@@ -13,7 +13,7 @@ import requests
 from config import ZPAY_KEY, ZPAY_NOTIFY_URL, ZPAY_PID, ZPAY_RETURN_URL
 from payments import entitlements, repository
 from payments.errors import PaymentError
-from payments.plans import attach_plan, has_unlimited_dictation, update_user_plan
+from payments.plans import attach_plan, update_user_plan
 from payments.repository import PENDING_ORDER_EXPIRE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -42,10 +42,12 @@ MEMBERSHIP_PRODUCTS = {
     ('Basic', 90): '69.00',
     ('Premium', 365): '239.00',
 }
-# Limited-time lifetime membership: unlimited dictation for good, AI not included (it's the AI pack's).
-# Sold until the end of 2026-12-31, Beijing time.
-LIFETIME_PLAN = ('Premium', 36500)
-LIFETIME_PRICE = '399.00'
+# Limited-time offers, sold until the end of 2026-12-31 Beijing time: a lifetime membership with lifetime
+# AI, and for lifetime members (who have no AI) lifetime AI on its own
+LIFETIME_DAYS = 36500
+LIFETIME_PLAN = ('Premium', LIFETIME_DAYS)
+LIFETIME_PRICE = '499.00'
+LIFETIME_AI_PRICE = '199.00'
 LIFETIME_PROMO_ENDS_MS = int(datetime(2027, 1, 1, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 AI_PACK = 'AI'
 AI_PACK_PRODUCTS = {
@@ -98,14 +100,15 @@ def release_order_lock(order_id: str, token: str):
     """Release the lock only if this caller still owns it"""
     repository.release_order_lock(order_id, token)
 
-def plan_already_granted(order_id: str) -> bool:
-    """Check the plan history for a grant from this order"""
-    return repository.order_already_granted(order_id)
-
 
 def products_for(user_email) -> list:
-    """What this user can buy: [{plan, duration, price, kind, regularPrice?}]."""
+    """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?}].
+    Lifetime members are sold the AI pack, and nothing once their AI is lifetime too."""
+    promo = _now_ms() < LIFETIME_PROMO_ENDS_MS
+    lifetime_offer = {'lifetime': True, 'endsAt': LIFETIME_PROMO_ENDS_MS}
     if entitlements.is_lifetime(repository.get_plan(user_email)):
+        if entitlements.has_lifetime_ai(user_email):
+            return []
         first_year = not repository.has_paid_ai_year(user_email)
         products = []
         for duration, price in AI_PACK_PRODUCTS.items():
@@ -113,13 +116,16 @@ def products_for(user_email) -> list:
             if duration == 365 and first_year:
                 product.update(price=AI_PACK_FIRST_YEAR_PRICE, regularPrice=price)
             products.append(product)
+        if promo:
+            products.append({'plan': AI_PACK, 'duration': LIFETIME_DAYS, 'price': LIFETIME_AI_PRICE,
+                             'kind': 'ai_pack', **lifetime_offer})
         return products
     products = [{'plan': plan, 'duration': duration, 'price': price, 'kind': 'membership'}
                 for (plan, duration), price in MEMBERSHIP_PRODUCTS.items()]
-    if _now_ms() < LIFETIME_PROMO_ENDS_MS:
+    if promo:
         plan, duration = LIFETIME_PLAN
         products.append({'plan': plan, 'duration': duration, 'price': LIFETIME_PRICE, 'kind': 'membership',
-                         'lifetime': True, 'endsAt': LIFETIME_PROMO_ENDS_MS})
+                         **lifetime_offer})
     return products
 
 
@@ -127,15 +133,10 @@ def _now_ms():
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
-def _ai_days_left(plan):
-    """Whole days left on a membership that includes AI (paid, dated, not lifetime), rounded up."""
-    if not has_unlimited_dictation(plan) or entitlements.is_lifetime(plan) or plan.get('expireTime') is None:
-        return 0
-    return -(-(plan['expireTime'] - _now_ms()) // 86400000)
-
-
 def _order_name(plan_name, duration):
     if plan_name == AI_PACK:
+        if duration == LIFETIME_DAYS:
+            return "Dictation Studio - Lifetime AI"
         return f"Dictation Studio - AI Pack - {duration} Days"
     if (plan_name, duration) == LIFETIME_PLAN:
         return "Dictation Studio - Lifetime Membership"
@@ -192,6 +193,23 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
     logger.info(f"Created ZPAY order for user: {user_email}, order: {order_id}, plan: {plan_name}")
     return order_data
 
+def _grant_order(order_id, order_data) -> dict:
+    """Grant what the order bought: a plan, AI, or (lifetime offer) both. Each grant is recorded with the
+    order id and skipped if it's already there, so a retry after a partial failure grants only the rest."""
+    email = order_data['user_email']
+    plan_name, duration = order_data['plan_name'], int(order_data['duration'])
+    granted = {}
+    if plan_name != AI_PACK and not repository.plan_granted_by_order(order_id):
+        granted.update(update_user_plan(email, plan_name, duration,
+                                        False,  # ZPAY doesn't support recurring payments
+                                        from_order=order_id, source='zpay_order'))
+    # A lifetime membership alone has no AI; the lifetime offer includes lifetime AI
+    ai_days = duration if plan_name == AI_PACK else LIFETIME_DAYS if (plan_name, duration) == LIFETIME_PLAN else 0
+    if ai_days and not repository.entitlement_granted_by_order(order_id):
+        granted['aiPackExpireTime'] = entitlements.grant_ai(email, ai_days, 'zpay_order', order_id=order_id)
+    return granted
+
+
 def grant_paid_order(order_id, trade_no, paid_money, source: str) -> dict:
     """
     Single entry point for turning a paid ZPAY order into a plan.
@@ -217,32 +235,12 @@ def grant_paid_order(order_id, trade_no, paid_money, source: str) -> dict:
             logger.error(f"Amount mismatch for order {order_id}: expected {expected_amount}, received {paid_money}")
             return {"success": False, "error": "Amount mismatch"}
 
-        # Guards against granting twice if a previous attempt updated the plan
-        # but failed before the order was saved as paid
-        if not plan_already_granted(order_id):
-            try:
-                if order_data['plan_name'] == AI_PACK:
-                    plan_data = {'aiPackExpireTime': entitlements.grant_ai(
-                        order_data['user_email'], int(order_data['duration']), 'zpay_order', order_id=order_id)}
-                else:
-                    email = order_data['user_email']
-                    carryover = (_ai_days_left(repository.get_plan(email))
-                                 if (order_data['plan_name'], int(order_data['duration'])) == LIFETIME_PLAN else 0)
-                    plan_data = update_user_plan(
-                        order_data['user_email'],
-                        order_data['plan_name'],
-                        int(order_data['duration']),
-                        False,  # ZPAY doesn't support recurring payments
-                        from_order=order_id,
-                        source='zpay_order'
-                    )
-                    if carryover:
-                        # A lifetime membership has no AI, so the AI left on the membership becomes an AI pack
-                        plan_data['aiPackExpireTime'] = entitlements.grant_ai(
-                            email, carryover, 'lifetime_carryover', order_id=order_id)
-            except Exception as e:
-                logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
-                return {"success": False, "error": "Plan update failed"}
+        try:
+            plan_data = _grant_order(order_id, order_data)
+        except Exception as e:
+            logger.error(f"Error updating user plan for order {order_id}: {str(e)}")
+            return {"success": False, "error": "Plan update failed"}
+        if plan_data:
             order_data['plan_update_result'] = plan_data
             logger.info(f"Updated plan for user {order_data['user_email']} from order {order_id} ({source}): {plan_data}")
 

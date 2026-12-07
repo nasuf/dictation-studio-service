@@ -57,6 +57,11 @@ def ai_access(email):
     return None
 
 
+def has_lifetime_ai(email):
+    expire_time = ai_expire_time(email)
+    return expire_time is not None and expire_time > _now_ms() + LIFETIME_AFTER_MS
+
+
 def has_ai(email):
     return ai_access(email) is not None
 

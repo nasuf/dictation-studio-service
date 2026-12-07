@@ -5,7 +5,7 @@ from flask import make_response, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from flask_restx import Namespace, Resource, fields
 
-from payments import zpay_service
+from payments import entitlements, repository, zpay_service
 from payments.errors import PaymentError
 
 # Configure logging
@@ -29,7 +29,9 @@ class ZPayProducts(Resource):
     def get(self):
         """Plans this user can buy, with prices (lifetime members: the AI pack; others: memberships)"""
         try:
-            return {"products": zpay_service.products_for(get_jwt_identity()), "currency": "CNY"}, 200
+            email = get_jwt_identity()
+            return {"products": zpay_service.products_for(email), "currency": "CNY",
+                    "lifetime": entitlements.is_lifetime(repository.get_plan(email))}, 200
         except Exception as e:
             logger.error(f"Error listing ZPAY products: {str(e)}")
             return {"error": "An error occurred while listing plans"}, 500

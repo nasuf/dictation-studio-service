@@ -170,7 +170,7 @@ def _products(client, headers):
 def test_non_lifetime_users_can_buy_memberships_only(client, auth_headers, redis):
     products = _products(client, auth_headers)
     assert {k: p['price'] for k, p in products.items()} == {
-        ('Basic', 30): '29.00', ('Basic', 90): '69.00', ('Premium', 365): '239.00', ('Premium', 36500): '399.00'}
+        ('Basic', 30): '29.00', ('Basic', 90): '69.00', ('Premium', 365): '239.00', ('Premium', 36500): '499.00'}
     assert products[('Premium', 36500)]['lifetime'] and products[('Premium', 36500)]['endsAt'] == pz.LIFETIME_PROMO_ENDS_MS
     for plan, duration in (('AI', 30), ('Pro', 90), ('Basic', 365), ('Basic', 36500)):
         resp = client.post('/zpay/create-order', headers=auth_headers,
@@ -195,34 +195,55 @@ def test_lifetime_promo_hides_after_it_ends(client, auth_headers, redis):
         assert resp.status_code == 400
 
 
-def test_lifetime_purchase_moves_membership_ai_days_to_an_ai_pack(client, auth_headers, redis):
+def test_lifetime_offer_includes_lifetime_ai(client, auth_headers, redis):
     from conftest import set_plan
     from payments import entitlements
-    now = int(time.time() * 1000)
-    set_plan({'name': 'Basic', 'expireTime': now + 10 * DAY_MS, 'isRecurring': False, 'status': 'active'})
-    assert entitlements.ai_access(TEST_EMAIL) == 'membership'
-
+    set_plan({'name': 'Basic', 'expireTime': int(time.time() * 1000) + 10 * DAY_MS, 'isRecurring': False,
+              'status': 'active'})
     order_id = _create(client, auth_headers, 'Premium', 36500)
-    assert order_field(order_id, 'amount') == '399.00'
-    assert _notify(client, order_id, '399.00').data == b'success'
-    assert _notify(client, order_id, '399.00').data == b'success'
+    assert order_field(order_id, 'amount') == '499.00'
+    assert _notify(client, order_id, '499.00').data == b'success'
+    assert _notify(client, order_id, '499.00').data == b'success'
     plan = get_plan()
     assert plan['name'] == 'Premium' and entitlements.is_lifetime(plan)
-    # The 10 days of AI the monthly plan had are kept as an AI pack
-    assert entitlements.ai_access(TEST_EMAIL) == 'ai_pack'
-    assert abs(entitlements.ai_expire_time(TEST_EMAIL) - (now + 10 * DAY_MS)) < 60_000
-    # Now a lifetime member: only the AI pack is sold, still at the first-year price
-    products = _products(client, auth_headers)
-    assert set(products) == {('AI', 30), ('AI', 365)}
-    assert products[('AI', 365)]['price'] == '79.00'
+    assert entitlements.ai_access(TEST_EMAIL) == 'ai_pack' and entitlements.has_lifetime_ai(TEST_EMAIL)
+    # Everything is lifetime now: nothing left to buy
+    assert client.get('/zpay/products', headers=auth_headers).json == {
+        'products': [], 'currency': 'CNY', 'lifetime': True}
 
 
-def test_lifetime_purchase_by_a_free_user_has_no_ai(client, auth_headers, redis):
+def test_lifetime_offer_retry_grants_only_what_failed(client, auth_headers, redis):
     from payments import entitlements
     order_id = _create(client, auth_headers, 'Premium', 36500)
-    assert _notify(client, order_id, '399.00').data == b'success'
-    assert entitlements.is_lifetime(get_plan())
-    assert entitlements.ai_access(TEST_EMAIL) is None
+    with mock.patch.object(pz.entitlements, 'grant_ai', side_effect=RuntimeError('boom')):
+        assert _notify(client, order_id, '499.00').status_code == 500
+    assert _status(redis, order_id) == 'pending' and entitlements.is_lifetime(get_plan())
+    expire_time = get_plan()['expireTime']
+    assert _notify(client, order_id, '499.00').data == b'success'
+    # The plan wasn't extended a second time
+    assert get_plan()['expireTime'] == expire_time
+    assert entitlements.has_lifetime_ai(TEST_EMAIL)
+
+
+def test_lifetime_member_buys_lifetime_ai(client, auth_headers, redis):
+    from conftest import set_plan
+    from payments import entitlements
+    set_plan(LIFETIME)
+    products = _products(client, auth_headers)
+    assert products[('AI', 36500)]['price'] == '199.00' and products[('AI', 36500)]['lifetime']
+    assert ('Premium', 36500) not in products
+    order_id = _create(client, auth_headers, 'AI', 36500)
+    assert _notify(client, order_id, '199.00').data == b'success'
+    assert entitlements.has_lifetime_ai(TEST_EMAIL)
+    assert get_plan() == LIFETIME
+    assert _products(client, auth_headers) == {}
+
+
+def test_lifetime_ai_hides_after_the_promo(client, auth_headers, redis):
+    from conftest import set_plan
+    set_plan(LIFETIME)
+    with mock.patch.object(pz, 'LIFETIME_PROMO_ENDS_MS', int(time.time() * 1000) - 1):
+        assert set(_products(client, auth_headers)) == {('AI', 30), ('AI', 365)}
 
 
 def test_lifetime_member_buys_the_ai_pack_with_a_first_year_price(client, auth_headers, redis):
