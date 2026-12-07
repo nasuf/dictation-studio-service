@@ -16,10 +16,13 @@ TRIAL_OVERVIEW_VIDEOS = 3       # videos per 30 days whose overview can be opene
 TRIAL_ANALYZED_SENTENCES = 3    # analyzed sentences at the start of each video
 TRIAL_GLOSSARY_WORDS = 3        # explained words in the missed-words notebook
 
-# Metered kinds: (trial per day, full access per 30 days)
+# Metered kinds: (trial allowance, full access per 30 days). The trial allowance is per day,
+# or per 30 days for the kinds in TRIAL_PER_30_DAYS.
 AI_LIMITS = {
     'shadowing': (5, 1500),
+    'dictation_summary': (3, 100),
 }
+TRIAL_PER_30_DAYS = {'dictation_summary'}
 
 # Premium further out than this is a lifetime membership (lifetime codes add 36500 days)
 LIFETIME_AFTER_MS = 365 * 50 * 86400000
@@ -92,6 +95,8 @@ def ai_quota(email, kind):
     now = datetime.now(timezone.utc)
     if has_ai(email):
         limit, period, since = full_limit, 'month', now - timedelta(days=30)
+    elif kind in TRIAL_PER_30_DAYS:
+        limit, period, since = trial_limit, 'month', now - timedelta(days=30)
     else:
         limit, period, since = trial_limit, 'day', now.replace(hour=0, minute=0, second=0, microsecond=0)
     used = repository.count_ai_usage(email, kind, since)

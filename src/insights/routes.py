@@ -7,6 +7,7 @@ from flask_restx import Namespace, Resource
 
 from content.errors import ContentError
 from insights import service
+from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
 
@@ -63,6 +64,49 @@ class Glossary(Resource):
             return service.get_glossary(get_jwt_identity(), words), 200
         except Exception as e:
             logger.error(f"Error getting the glossary: {str(e)}")
+            return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/dictation-summary/<string:channel_id>/<string:video_id>')
+class DictationSummary(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 403: 'Quota used up',
+                          404: 'Video not found', 503: 'Unavailable'})
+    def post(self, channel_id, video_id):
+        """An AI-written summary of the user's attempt, in their interface language. Counts one use.
+        Body: {wrong: [{correct, typed}], weakPoints: {key: count}, language: 'en' | 'zh' | ...}"""
+        body = request.get_json(silent=True) or {}
+        wrong, weak_points = body.get('wrong', []), body.get('weakPoints', {})
+        if not isinstance(wrong, list) or not isinstance(weak_points, dict):
+            return {"error": "Expected 'wrong' to be an array and 'weakPoints' an object"}, 400
+        wrong = [{'correct': str(w.get('correct', ''))[:500], 'typed': str(w.get('typed', ''))[:500]}
+                 for w in wrong if isinstance(w, dict)]
+        weak_points = {str(k): v for k, v in weak_points.items() if isinstance(v, int) and v > 0}
+        try:
+            return service.summarize_dictation(get_jwt_identity(), channel_id, video_id, wrong, weak_points,
+                                               str(body.get('language', 'en'))), 200
+        except service.SummaryQuotaError as e:
+            return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except GenerationError as e:
+            logger.error(f"Dictation summary unavailable: {e}")
+            return {"error": "The summary is unavailable"}, 503
+        except Exception as e:
+            logger.error(f"Error summarizing a dictation: {type(e).__name__}")
+            return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/dictation-summary-quota')
+class DictationSummaryQuota(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """The dictation-summary quota as it stands, without using any."""
+        try:
+            return entitlements.ai_quota(get_jwt_identity(), service.SUMMARY_KIND), 200
+        except Exception as e:
+            logger.error(f"Error getting the summary quota: {type(e).__name__}")
             return {"error": "An error occurred"}, 500
 
 

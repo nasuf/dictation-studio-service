@@ -1,0 +1,157 @@
+"""The end-of-dictation summary: the AI-written review (/ai/dictation-summary) and the videos to try next
+(/service/recommendations)."""
+import json
+import time
+
+import pytest
+from flask import Flask
+from flask_jwt_extended import JWTManager, create_access_token
+from flask_restx import Api
+
+from conftest import set_plan
+from content import channel, difficulty  # noqa: F401  channel registers routes on ns
+from content.namespace import ns
+from insights import summary
+from insights.routes import ai_ns
+from payments import entitlements
+
+CH, VID = 'ch1', 'vid1'
+EMAIL = 'a@x'
+PAID = {'name': 'Premium', 'expireTime': int(time.time() * 1000) + 365 * 86400000}
+WRONG = [{'correct': 'They went to the store.', 'typed': 'They want to store.'}]
+
+
+@pytest.fixture
+def env(redis, resource_redis, monkeypatch):
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'test-key')
+    flask_app = Flask(__name__)
+    flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
+    JWTManager(flask_app)
+    api = Api(flask_app)
+    api.add_namespace(ai_ns, path='/ai')
+    api.add_namespace(ns, path='/service')
+    redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User'})
+    with flask_app.app_context():
+        headers = {'Authorization': 'Bearer ' + create_access_token(identity=EMAIL)}
+    return flask_app.test_client(), headers
+
+
+def _add_video(resource_redis, channel_id, video_id, level=None, visibility='public', updated_at=1, language='en'):
+    """A video whose fake transcript carries its difficulty level (see _fake_grade)."""
+    if not resource_redis.exists(f'channel:{channel_id}'):
+        resource_redis.hset(f'channel:{channel_id}', mapping={'id': channel_id, 'name': channel_id.upper(),
+                                                              'language': language, 'visibility': 'public'})
+    videos = json.loads(resource_redis.hget(f'channel:{channel_id}', 'videos') or '[]') + [video_id]
+    resource_redis.hset(f'channel:{channel_id}', 'videos', json.dumps(videos))
+    transcript = [{'start': 0, 'end': 1, 'transcript': f'level {level}'}]
+    resource_redis.hset(f'video:{channel_id}:{video_id}', mapping={
+        'video_id': video_id, 'title': video_id, 'link': '', 'visibility': visibility,
+        'transcript': json.dumps(transcript), 'created_at': updated_at, 'updated_at': updated_at})
+
+
+def _fake_grade(transcript, language):
+    level = transcript[0]['transcript'].split()[-1]
+    return None if level == 'None' else {'level': int(level), 'wpm': 150, 'words_per_sentence': 12, 'rare_ratio': 0.02}
+
+
+def _fake_chat(calls):
+    def chat(api_key, system, user):
+        calls.append({'system': system, 'user': user})
+        return {'summary': '你听得很仔细。', 'tips': ['注意过去式 -ed', ' '], 'encouragement': '继续加油！'}, {}
+    return chat
+
+
+# AI summary
+
+def test_summary_is_written_in_the_ui_language_and_counts_one_use(env, resource_redis, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    calls = []
+    monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
+                       json={'wrong': WRONG, 'weakPoints': {'wordEndings': 2, 'bogus': 'x'}, 'language': 'zh'})
+    assert resp.status_code == 200, resp.json
+    body = resp.json
+    assert body['summary'] == '你听得很仔细。' and body['tips'] == ['注意过去式 -ed']
+    assert body['quota'] == {'used': 1, 'limit': 3, 'canProceed': True, 'period': 'month'}
+    assert 'Simplified Chinese' in calls[0]['system']
+    assert 'They went to the store.' in calls[0]['user'] and 'word endings' in calls[0]['user']
+
+    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG, 'language': 'ko'})
+    assert 'Korean' in calls[1]['system']
+    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG, 'language': 'xx'})
+    assert 'English' in calls[2]['system']
+
+
+def test_trial_gets_three_summaries_per_30_days_and_ai_users_a_hundred(env, resource_redis, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    calls = []
+    monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    trial_limit, full_limit = entitlements.AI_LIMITS['dictation_summary']
+    for _ in range(trial_limit):
+        assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG}).status_code == 200
+    resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
+    assert resp.status_code == 403
+    assert resp.json['quota'] == {'used': trial_limit, 'limit': trial_limit, 'canProceed': False, 'period': 'month'}
+    assert len(calls) == trial_limit
+
+    set_plan(PAID, EMAIL)
+    quota = client.get('/ai/dictation-summary-quota', headers=headers).json
+    assert quota == {'used': trial_limit, 'limit': full_limit, 'canProceed': True, 'period': 'month'}
+    assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG}).status_code == 200
+
+
+def test_failed_generation_uses_no_quota(env, resource_redis, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    monkeypatch.setattr(summary, '_chat', lambda *a: ({'summary': ''}, {}))
+    assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG}).status_code == 503
+    assert client.get('/ai/dictation-summary-quota', headers=headers).json['used'] == 0
+
+
+def test_summary_rejects_bad_input_and_unknown_videos(env, resource_redis):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': 'x'}).status_code == 400
+    assert client.post(f'/ai/dictation-summary/{CH}/nope', headers=headers, json={'wrong': []}).status_code == 404
+
+
+# Recommendations
+
+def test_recommends_easier_same_and_harder_unfinished_videos(env, resource_redis, redis, monkeypatch):
+    client, headers = env
+    monkeypatch.setattr(difficulty, 'grade', _fake_grade)
+    _add_video(resource_redis, CH, VID, level=3)
+    _add_video(resource_redis, CH, 'same_old', level=3, updated_at=1)
+    _add_video(resource_redis, 'ch2', 'same_new', level=3, updated_at=5)
+    _add_video(resource_redis, CH, 'same_done', level=3)
+    _add_video(resource_redis, CH, 'same_private', level=3, visibility='private')
+    _add_video(resource_redis, 'ch2', 'easier', level=2)
+    _add_video(resource_redis, 'ch2', 'harder', level=4)
+    _add_video(resource_redis, 'ch2', 'too_hard', level=5)
+    _add_video(resource_redis, 'ja1', 'japanese', level=3, language='ja')
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({
+        f'{CH}:same_done': {'overallCompletion': 100}, f'ch2:same_new': {'overallCompletion': 40}}))
+
+    body = client.get(f'/service/recommendations/{CH}/{VID}', headers=headers).json
+    assert body['level'] == 3
+    groups = {name: [v['video_id'] for v in videos] for name, videos in body['groups'].items()}
+    # Untouched first, then the same channel, then the newest
+    assert groups == {'easier': ['easier'], 'same': ['same_old', 'same_new'], 'harder': ['harder']}
+    assert 'transcript' not in body['groups']['same'][0]
+    assert body['groups']['same'][1]['channel_name'] == 'CH2' and body['groups']['same'][1]['progress'] == 40
+
+
+def test_ungraded_videos_get_similar_ones_in_the_same_language(env, resource_redis, monkeypatch):
+    client, headers = env
+    monkeypatch.setattr(difficulty, 'grade', _fake_grade)
+    _add_video(resource_redis, 'ja1', VID, level=None, language='ja')
+    _add_video(resource_redis, 'ja1', 'ja_other', level=None, language='ja')
+    _add_video(resource_redis, 'ja2', 'ja_far', level=None, language='ja', updated_at=9)
+    _add_video(resource_redis, CH, 'english', level=3)
+
+    body = client.get(f'/service/recommendations/ja1/{VID}', headers=headers).json
+    assert body['level'] is None
+    assert [v['video_id'] for v in body['groups']['similar']] == ['ja_other', 'ja_far']
+    assert client.get(f'/service/recommendations/ja1/nope', headers=headers).status_code == 404

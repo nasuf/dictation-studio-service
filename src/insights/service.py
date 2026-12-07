@@ -4,6 +4,7 @@ Insights are generated in advance by jobs/generate_insights.py and shared by all
 Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
 The glossary reuses the analyzed words to explain the words in a user's missed-words notebook.
 """
+import json
 import logging
 import re
 from collections import Counter
@@ -11,7 +12,7 @@ from collections import Counter
 from content import repository as content_repository
 from content.difficulty import transcript_hash
 from content.errors import ContentError
-from insights import repository
+from insights import repository, summary
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
@@ -88,3 +89,33 @@ def get_glossary(email, words):
         else:
             locked.append(original)
     return {'access': {'full': full_access, 'wordLimit': limit}, 'entries': entries, 'locked': locked}
+
+
+SUMMARY_KIND = 'dictation_summary'
+
+
+class SummaryQuotaError(Exception):
+    def __init__(self, quota):
+        super().__init__("Dictation summary quota used up")
+        self.quota = quota
+
+
+def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language):
+    """The AI-written summary of one attempt, counting one use of the dictation-summary quota.
+    Raises SummaryQuotaError when the quota is used up."""
+    video = content_repository.get_video(channel_id, video_id)
+    if not video:
+        raise ContentError("Video not found", 404)
+    quota = entitlements.ai_quota(email, SUMMARY_KIND)
+    if not quota['canProceed']:
+        raise SummaryQuotaError(quota)
+    try:
+        grade = json.loads(video.get('difficulty') or 'null')
+    except json.JSONDecodeError:
+        grade = None
+    level = ((grade or {}).get('grade') or {}).get('level')
+    result = summary.generate_dictation_summary(video.get('title', ''), level, wrong, weak_points, ui_language)
+    entitlements.record_ai_usage(email, SUMMARY_KIND)
+    quota = {**quota, 'used': quota['used'] + 1, 'canProceed': quota['used'] + 1 < quota['limit']}
+    return {'summary': result['summary'], 'tips': result['tips'], 'encouragement': result['encouragement'],
+            'quota': quota}

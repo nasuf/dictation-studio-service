@@ -397,6 +397,58 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
     return {"videos": page, "total": len(videos), "next_offset": next_offset}
 
 
+RECOMMENDATIONS_PER_GROUP = 4
+
+
+def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_PER_GROUP):
+    """Public videos to dictate next, in the language of the given video's channel, without transcripts.
+
+    For a graded video: {level, groups: {easier, same, harder}} by difficulty level (one level down,
+    the same, one up). Ungraded videos (non-English for now) get {level: None, groups: {similar}}.
+    Videos the user finished are left out; untouched ones come first, then the same channel, then the newest.
+    """
+    channel = repository.get_channel(channel_id)
+    if not channel or not repository.video_exists(channel_id, video_id):
+        raise ContentError("Video not found", 404)
+    language = channel.get('language') or LANGUAGE_ALL
+
+    level = None
+    candidates = []
+    for other in list_channels(VISIBILITY_PUBLIC, language):
+        other_id = other.get('id')
+        if not other_id:
+            continue
+        for video in list_channel_videos(other_id, VISIBILITY_PUBLIC if other_id != channel_id else VISIBILITY_ALL):
+            if other_id == channel_id and video['video_id'] == video_id:
+                level = (video.get('difficulty') or {}).get('level')
+                continue
+            if video.get('visibility') != VISIBILITY_PUBLIC:
+                continue
+            done = progress.get(f"{other_id}:{video['video_id']}", 0)
+            if done >= 100:
+                continue
+            candidates.append({
+                'video_id': video['video_id'], 'title': video.get('title', ''), 'link': video.get('link', ''),
+                'channel_id': other_id, 'channel_name': other.get('name', other_id),
+                'channel_image_url': other.get('image_url', ''), 'difficulty': video.get('difficulty'),
+                'progress': done,
+                '_added': video.get('updated_at') or video.get('created_at') or 0,
+            })
+
+    candidates.sort(key=lambda v: v['_added'], reverse=True)
+    candidates.sort(key=lambda v: (v['progress'] > 0, v['channel_id'] != channel_id))
+    for video in candidates:
+        del video['_added']
+
+    if level is None:
+        return {'level': None, 'groups': {'similar': candidates[:per_group]}}
+
+    def at(target):
+        return [v for v in candidates if (v['difficulty'] or {}).get('level') == target][:per_group]
+
+    return {'level': level, 'groups': {'easier': at(level - 1), 'same': at(level), 'harder': at(level + 1)}}
+
+
 def delete_video(channel_id, video_id):
     """Delete the video, drop it from the channel list and from every user's progress."""
     if not repository.video_exists(channel_id, video_id):

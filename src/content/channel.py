@@ -159,6 +159,13 @@ class YouTubeVideoListByChannel(Resource):
                 video.pop('original_transcript', None)
         return {"channel_id": channel_id, "videos": videos}, 200
 
+def _user_progress(email):
+    """{"<channel_id>:<video_id>": completion} for the user."""
+    raw = user_repository.get_user_data(email).get('dictation_progress') or '{}'
+    return {key: value.get('overallCompletion', 0) for key, value in json.loads(raw).items()
+            if isinstance(value, dict)}
+
+
 @ns.route('/videos')
 class LibraryVideos(Resource):
     @jwt_required()
@@ -167,11 +174,8 @@ class LibraryVideos(Resource):
     def get(self):
         """A page of the public videos of every public channel, for the all-videos view"""
         try:
-            raw = user_repository.get_user_data(get_jwt_identity()).get('dictation_progress') or '{}'
-            progress = {key: value.get('overallCompletion', 0) for key, value in json.loads(raw).items()
-                        if isinstance(value, dict)}
             return video_service.list_library_videos(
-                progress,
+                _user_progress(get_jwt_identity()),
                 language=request.args.get('language', LANGUAGE_ALL),
                 sort=request.args.get('sort', 'recent'),
                 offset=request.args.get('offset', 0, type=int),
@@ -182,6 +186,20 @@ class LibraryVideos(Resource):
         except Exception as e:
             logger.error(f"Error listing library videos: {str(e)}")
             return {"error": "Error listing videos"}, 500
+
+@ns.route('/recommendations/<string:channel_id>/<string:video_id>')
+class VideoRecommendations(Resource):
+    @jwt_required()
+    @ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found', 500: 'Server Error'})
+    def get(self, channel_id, video_id):
+        """Videos to dictate next: easier, same and harder than this one (or similar ones when it isn't graded)"""
+        try:
+            return video_service.recommend_videos(_user_progress(get_jwt_identity()), channel_id, video_id), 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error recommending videos for {channel_id}/{video_id}: {str(e)}")
+            return {"error": "Error recommending videos"}, 500
 
 @ns.route('/video-list/<string:channel_id>/<string:video_id>')
 class YouTubeVideoDelete(Resource):
