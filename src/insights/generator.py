@@ -120,12 +120,15 @@ class GenerationError(Exception):
 
 
 def _chat(api_key, system, user):
-    """One JSON-mode chat completion -> (parsed content, usage). Retries timeouts, 429 and 5xx."""
+    """One JSON-mode chat completion -> (parsed content, usage). Retries timeouts, 429 and 5xx.
+    Thinking is off: for these explanations it adds 10-20 s of hidden reasoning before the first word
+    (about 70% of the output tokens) without making them better."""
     for attempt in range(RETRIES + 1):
         try:
             resp = requests.post(API_URL, timeout=REQUEST_TIMEOUT_SECONDS,
                                  headers={"Authorization": f"Bearer {api_key}"},
                                  json={"model": MODEL, "temperature": 0.3, "response_format": {"type": "json_object"},
+                                       "thinking": {"type": "disabled"},
                                        "messages": [{"role": "system", "content": system},
                                                     {"role": "user", "content": user}]})
             if resp.status_code == 429 or resp.status_code >= 500:

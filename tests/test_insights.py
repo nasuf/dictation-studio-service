@@ -128,6 +128,23 @@ def test_generate_sends_candidates_and_merges_batches(monkeypatch):
     assert batch_bodies[1]['context'][:2] == [t['transcript'] for t in TRANSCRIPT[8:10]]
 
 
+def test_chat_turns_thinking_off(monkeypatch):
+    sent = []
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'choices': [{'message': {'content': '{"ok": true}'}}], 'usage': {'completion_tokens': 3}}
+
+    monkeypatch.setattr(generator.requests, 'post', lambda url, **kw: sent.append(kw['json']) or Response())
+    assert generator._chat('k', 'system', 'user') == ({'ok': True}, {'completion_tokens': 3})
+    assert sent[0]['thinking'] == {'type': 'disabled'}
+
+
 def test_generate_rejects_unsupported_languages():
     with pytest.raises(generator.GenerationError):
         generator.generate('V', TRANSCRIPT, 'ko', api_key='k')
