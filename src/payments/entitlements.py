@@ -42,7 +42,7 @@ def ai_expire_time(email):
     return repository.get_entitlement(email, AI_FEATURE)
 
 
-def _is_admin(email):
+def is_admin(email):
     role = (repository.get_user_data(email) or {}).get('role', '')
     return role.strip('"').lower() == 'admin'
 
@@ -55,7 +55,7 @@ def ai_access(email):
     expire_time = ai_expire_time(email)
     if expire_time is not None and expire_time > _now_ms():
         return 'ai_pack'
-    if _is_admin(email):
+    if is_admin(email):
         return 'admin'
     return None
 

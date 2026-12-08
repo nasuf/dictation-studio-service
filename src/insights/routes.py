@@ -16,15 +16,21 @@ logger = logging.getLogger(__name__)
 ai_ns = Namespace('ai', description='AI features: video insights and the word glossary')
 
 
+def _ui_language():
+    """The interface language from ?lang= (en, zh, zhTraditional); Chinese when absent."""
+    return request.args.get('lang', 'zh')
+
+
 @ai_ns.route('/insights/<string:channel_id>/<string:video_id>')
 class VideoInsights(Resource):
     @jwt_required()
     @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found', 500: 'Server Error'})
     def get(self, channel_id, video_id):
-        """The video's overview and sentence analysis, trimmed to the user's AI access.
-        status 'unavailable' when nothing was generated for the current transcript."""
+        """The video's overview and sentence analysis in the explanation language for ?lang= (the interface
+        language), trimmed to the user's AI access. The first request starts the generation: status is
+        'generating' while it fills in (poll again), then 'ready'; 'failed' or 'unavailable' otherwise."""
         try:
-            return service.get_video_insights(get_jwt_identity(), channel_id, video_id), 200
+            return service.get_video_insights(get_jwt_identity(), channel_id, video_id, _ui_language()), 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:
@@ -40,8 +46,9 @@ class UnlockOverview(Resource):
     def post(self, channel_id, video_id):
         """Spend one trial overview on this video (free if already unlocked or with full AI access)."""
         try:
-            result = service.get_video_insights(get_jwt_identity(), channel_id, video_id, unlock_overview=True)
-            if result['status'] == 'ready' and not result['access']['overview']['allowed']:
+            result = service.get_video_insights(get_jwt_identity(), channel_id, video_id, _ui_language(),
+                                                unlock_overview=True)
+            if 'access' in result and not result['access']['overview']['allowed']:
                 return result, 403
             return result, 200
         except ContentError as e:
@@ -61,7 +68,7 @@ class Glossary(Resource):
         if not isinstance(words, list):
             return {"error": "Expected a 'words' array"}, 400
         try:
-            return service.get_glossary(get_jwt_identity(), words), 200
+            return service.get_glossary(get_jwt_identity(), words, _ui_language()), 200
         except Exception as e:
             logger.error(f"Error getting the glossary: {str(e)}")
             return {"error": "An error occurred"}, 500

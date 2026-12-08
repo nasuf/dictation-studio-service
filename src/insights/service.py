@@ -1,38 +1,132 @@
 """AI video insights for a user: what they may see depends on their AI access (payments/entitlements.py).
 
-Insights are generated in advance by jobs/generate_insights.py and shared by all users.
+Insights are generated on demand: the first user to open a video in an explanation language starts the
+generation in the background, and everyone after them shares the stored result. The rows fill in batch by
+batch, so the client polls while the status is 'generating'. Explanations are in Chinese or English;
+Traditional Chinese is converted from the Chinese ones (OpenCC), with no extra generation.
 Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
 The glossary reuses the analyzed words to explain the words in a user's missed-words notebook.
 """
 import json
 import logging
 import re
+import threading
 from collections import Counter
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
+from config import VISIBILITY_PUBLIC
 from content import repository as content_repository
 from content.difficulty import transcript_hash
 from content.errors import ContentError
-from insights import repository, summary
+from insights import generator, repository, summary
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
 
+TRADITIONAL = 'zhTraditional'
+# Generations started per hour across the site, so a script walking every video can't run up the bill
+GENERATIONS_PER_HOUR = 60
+# The fields written in the explanation language; the rest (word, lemma, ipa, reading, example) quote the video
+_EXPLANATION_FIELDS = ('summary', 'topics', 'reason', 'listening_tips', 'meaning', 'translation', 'note', 'pos')
 
-def _current_insight(channel_id, video_id):
-    """The stored insight if it was generated from the video's current transcript, else None."""
-    transcript_json = content_repository.get_video_field(channel_id, video_id, 'transcript')
-    if transcript_json is None:
+
+def output_language(ui_language):
+    """The explanation language for an interface language: English for English, Chinese otherwise."""
+    return 'en' if ui_language == 'en' else 'zh'
+
+
+@lru_cache(maxsize=1)
+def _to_traditional():
+    import opencc
+    return opencc.OpenCC('s2t').convert
+
+
+def to_traditional(value, key=None):
+    """A copy of an insight (overview, sentence, glossary entry) with its explanations in Traditional Chinese."""
+    if isinstance(value, dict):
+        return {k: to_traditional(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [to_traditional(v, key) for v in value]
+    if isinstance(value, str) and key in _EXPLANATION_FIELDS:
+        return _to_traditional()(value)
+    return value
+
+
+def _spawn(work):
+    """Run work in the background (tests replace this to run it inline)."""
+    threading.Thread(target=work, daemon=True, name='insight-generation').start()
+
+
+def _generate(channel_id, video_id, out, started_at, title, transcript, language):
+    try:
+        result = generator.generate(
+            title, transcript, language, out,
+            on_progress=lambda overview, sentences: repository.save_progress(
+                channel_id, video_id, out, started_at, overview, sentences))
+        repository.finish_generation(channel_id, video_id, out, started_at, result['model'], result['overview'],
+                                     result['sentences'], result['usage'])
+        logger.info(f"Generated {out} insights for {channel_id}/{video_id}: {result['usage']}")
+    except Exception as e:
+        logger.error(f"Generating {out} insights for {channel_id}/{video_id} failed: {type(e).__name__}: {e}")
+        repository.fail_generation(channel_id, video_id, out, started_at)
+
+
+def _may_generate(email, video):
+    """Public videos for anyone signed in, private ones for admins, within the hourly cap."""
+    if video.get('visibility') != VISIBILITY_PUBLIC and not entitlements.is_admin(email):
+        return False
+    if repository.count_generations_since(timedelta(hours=1)) >= GENERATIONS_PER_HOUR:
+        logger.warning("Hourly insight generation cap reached")
+        return False
+    return True
+
+
+def _settled(insight):
+    """True if a row needs no new generation: finished, still being generated, or failed a moment ago."""
+    age = datetime.now(timezone.utc) - insight['updated_at']
+    if insight['status'] == 'generating':
+        return age < repository.STALE_GENERATION
+    if insight['status'] == 'failed':
+        return age < repository.RETRY_FAILED_AFTER
+    return True
+
+
+def _current_insight(email, channel_id, video_id, out):
+    """The insight row for the video's current transcript, starting its generation if there is none.
+    None when the video can't have insights (unsupported language, no transcript, cap reached)."""
+    video = content_repository.get_video(channel_id, video_id)
+    if not video:
         raise ContentError("Video not found", 404)
-    insight = repository.get_insight(channel_id, video_id)
-    if not insight or insight['transcript_hash'] != transcript_hash(transcript_json):
+    transcript_json = video.get('transcript')
+    language = (content_repository.get_channel(channel_id) or {}).get('language')
+    if not transcript_json or language not in generator.SUPPORTED_LANGUAGES:
         return None
-    return insight
+    current = transcript_hash(transcript_json)
+    insight = repository.get_insight(channel_id, video_id, out)
+    if insight and insight['transcript_hash'] == current and _settled(insight):
+        return insight
+    if not _may_generate(email, video):
+        return insight if insight and insight['transcript_hash'] == current else None
+    transcript = json.loads(transcript_json)
+    if not transcript:
+        return None
+    started_at = repository.claim_generation(channel_id, video_id, out, current, language)
+    if started_at is not None:
+        title = video.get('title') or video_id
+        _spawn(lambda: _generate(channel_id, video_id, out, started_at, title, transcript, language))
+    # Read back: our claim, or whichever generation got there first
+    insight = repository.get_insight(channel_id, video_id, out)
+    return insight if insight and insight['transcript_hash'] == current else None
 
 
-def get_video_insights(email, channel_id, video_id, unlock_overview=False):
-    insight = _current_insight(channel_id, video_id)
+def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_overview=False):
+    out = output_language(ui_language)
+    insight = _current_insight(email, channel_id, video_id, out)
     if not insight:
         return {'status': 'unavailable'}
+    if insight['status'] == 'failed':
+        return {'status': 'failed'}
 
     full_access = entitlements.has_ai(email)
     overview_access = entitlements.overview_access(email, channel_id, video_id, unlock=unlock_overview,
@@ -41,12 +135,16 @@ def get_video_insights(email, channel_id, video_id, unlock_overview=False):
     sentence_limit = -1 if full_access else entitlements.TRIAL_ANALYZED_SENTENCES
     if not full_access:
         sentences = sentences[:sentence_limit] + [None] * max(0, len(sentences) - sentence_limit)
+    overview = insight['overview'] if overview_access['allowed'] else None
+    if ui_language == TRADITIONAL:
+        overview, sentences = to_traditional(overview), to_traditional(sentences)
     return {
-        'status': 'ready',
+        'status': insight['status'],
         'access': {'full': full_access, 'overview': overview_access, 'sentenceLimit': sentence_limit},
-        'overview': insight['overview'] if overview_access['allowed'] else None,
+        'overview': overview,
         'sentences': sentences,
         'language': insight['language'],
+        'outputLanguage': out,
         'generatedAt': int(insight['created_at'].timestamp() * 1000),
     }
 
@@ -62,16 +160,19 @@ def _pick_entry(word, rows):
     """Prefer occurrences of the exact form, then the most common meaning among them."""
     exact = [r for r in rows if r['word'] == word]
     rows = exact or rows
-    meaning, _ = Counter(r['entry'].get('meaning_zh') for r in rows).most_common(1)[0]
-    entry = next(r['entry'] for r in rows if r['entry'].get('meaning_zh') == meaning)
-    return {k: entry[k] for k in ('lemma', 'pos', 'ipa', 'reading', 'meaning_zh') if entry.get(k)}
+    meaning, _ = Counter(r['entry'].get('meaning') for r in rows).most_common(1)[0]
+    entry = next(r['entry'] for r in rows if r['entry'].get('meaning') == meaning)
+    return {k: entry[k] for k in ('lemma', 'pos', 'ipa', 'reading', 'meaning') if entry.get(k)}
 
 
-def get_glossary(email, words):
-    """Meanings for the notebook words that appear among the analyzed words, keyed by the word as sent.
-    Without full AI access only the first TRIAL_GLOSSARY_WORDS found words are explained; the rest are 'locked'."""
+def get_glossary(email, words, ui_language='zh'):
+    """Meanings for the notebook words that appear among the words analyzed in the user's explanation
+    language, keyed by the word as sent. Without full AI access only the first TRIAL_GLOSSARY_WORDS found
+    words are explained; the rest are 'locked'."""
+    out = output_language(ui_language)
     requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
     rows = repository.find_words(sorted({n for _, n in requested})) if requested else []
+    rows = [r for r in rows if r['output_language'] == out]
     by_key = {}
     for row in rows:
         by_key.setdefault(row['word'], []).append(row)
@@ -85,7 +186,8 @@ def get_glossary(email, words):
         if normalized not in by_key or original in entries or original in locked:
             continue
         if full_access or len(entries) < limit:
-            entries[original] = _pick_entry(normalized, by_key[normalized])
+            entry = _pick_entry(normalized, by_key[normalized])
+            entries[original] = to_traditional(entry) if ui_language == TRADITIONAL else entry
         else:
             locked.append(original)
     return {'access': {'full': full_access, 'wordLimit': limit}, 'entries': entries, 'locked': locked}

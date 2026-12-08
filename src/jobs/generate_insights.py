@@ -1,8 +1,10 @@
-"""Pre-generate AI insights for videos. Run inside the container:
+"""Pre-generate AI insights for videos (users also start them on demand, see insights/service.py).
+Run inside the container:
 
 docker exec dictation-studio-service python -m jobs.generate_insights --dry-run
 docker exec dictation-studio-service python -m jobs.generate_insights --visibility public --limit 5
 docker exec dictation-studio-service python -m jobs.generate_insights --channel bbc_learning_english
+docker exec dictation-studio-service python -m jobs.generate_insights --output-language en
 
 Videos already generated from the same transcript are skipped, so a rerun only fills the gaps.
 """
@@ -23,10 +25,10 @@ logger = logging.getLogger('generate_insights')
 VIDEOS_IN_PARALLEL = 2
 
 
-def _pending(channel_filter, visibility, min_sentences):
+def _pending(channel_filter, visibility, min_sentences, output_language):
     """[(channel_id, video_id, title, transcript, language, hash)] still to generate."""
     languages = {channel_id: data.get('language') for channel_id, data in content_repository.iter_channels()}
-    done = repository.insight_hashes()
+    done = repository.insight_hashes(output_language)
     pending = []
     for channel_id, language in sorted(languages.items()):
         if channel_filter and channel_id != channel_filter:
@@ -48,11 +50,11 @@ def _pending(channel_filter, visibility, min_sentences):
     return pending
 
 
-def _generate_one(job):
+def _generate_one(job, output_language):
     channel_id, video_id, title, transcript, language, current_hash = job
-    result = generator.generate(title, transcript, language)
+    result = generator.generate(title, transcript, language, output_language)
     repository.save_insight(channel_id, video_id, current_hash, language, result['model'],
-                            result['overview'], result['sentences'], result['usage'])
+                            result['overview'], result['sentences'], result['usage'], output_language)
     missing = sum(1 for s in result['sentences'] if s is None)
     return {'video': f"{channel_id}/{video_id}", 'sentences': len(transcript), 'missing': missing, **result['usage']}
 
@@ -63,10 +65,12 @@ def main(argv=None):
     parser.add_argument('--visibility', default='public', help="public, private or all")
     parser.add_argument('--limit', type=int, help="stop after this many videos")
     parser.add_argument('--min-sentences', type=int, default=10)
+    parser.add_argument('--output-language', default='zh', choices=generator.OUTPUT_LANGUAGES,
+                        help="the language the explanations are written in")
     parser.add_argument('--dry-run', action='store_true', help="only list what would be generated")
     args = parser.parse_args(argv)
 
-    pending = _pending(args.channel, args.visibility, args.min_sentences)
+    pending = _pending(args.channel, args.visibility, args.min_sentences, args.output_language)
     sentences = sum(len(job[3]) for job in pending)
     logger.info(f"{len(pending)} videos pending, {sentences} sentences")
     if args.dry_run:
@@ -78,7 +82,7 @@ def main(argv=None):
     done = failed = 0
     totals = {}
     with ThreadPoolExecutor(max_workers=VIDEOS_IN_PARALLEL) as pool:
-        futures = {pool.submit(_generate_one, job): job for job in pending}
+        futures = {pool.submit(_generate_one, job, args.output_language): job for job in pending}
         for future in as_completed(futures):
             channel_id, video_id = futures[future][0], futures[future][1]
             try:
