@@ -7,7 +7,7 @@ from flask import request
 from flask_restx import Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from config import LANGUAGE_ALL, VISIBILITY_ALL
+from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
 from content import video_service
 from content.errors import ContentError
 from content.namespace import ns
@@ -147,13 +147,15 @@ class YouTubeVideoList(Resource):
 
 @ns.route('/video-list/<string:channel_id>')
 class YouTubeVideoListByChannel(Resource):
-    @jwt_required()
+    @jwt_required(optional=True)
     @ns.doc(params={'visibility': 'Visibility of the videos to retrieve'})
     def get(self, channel_id):
-        """Get video IDs and links for a specific channel"""
-        videos = video_service.list_channel_videos(channel_id, request.args.get('visibility', VISIBILITY_ALL))
+        """Get video IDs and links for a specific channel. Signed-out visitors may browse the public ones."""
+        email = get_jwt_identity()
+        visibility = request.args.get('visibility', VISIBILITY_ALL) if email else VISIBILITY_PUBLIC
+        videos = video_service.list_channel_videos(channel_id, visibility)
         # Transcripts are for the admin pages; users get each one through the quota-checked transcript route
-        if not is_admin(get_jwt_identity()):
+        if not (email and is_admin(email)):
             for video in videos:
                 video.pop('transcript', None)
                 video.pop('original_transcript', None)
@@ -168,14 +170,15 @@ def _user_progress(email):
 
 @ns.route('/videos')
 class LibraryVideos(Resource):
-    @jwt_required()
+    @jwt_required(optional=True)
     @ns.doc(params={'language': 'Channel language, or all', 'sort': 'recent | channel | difficulty | progress',
                     'offset': 'Start of the page', 'limit': 'Page size (at most 60)'})
     def get(self):
-        """A page of the public videos of every public channel, for the all-videos view"""
+        """A page of the public videos of every public channel, for the all-videos view. Open to signed-out visitors."""
+        email = get_jwt_identity()
         try:
             return video_service.list_library_videos(
-                _user_progress(get_jwt_identity()),
+                _user_progress(email) if email else {},
                 language=request.args.get('language', LANGUAGE_ALL),
                 sort=request.args.get('sort', 'recent'),
                 offset=request.args.get('offset', 0, type=int),

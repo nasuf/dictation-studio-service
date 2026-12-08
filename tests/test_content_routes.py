@@ -277,3 +277,16 @@ def test_transcript_needs_dictation_quota(env, redis):
     assert client.get(f'/service/video-transcript/{CH}/{VID}', headers=user).status_code == 200
     # Admins edit transcripts without a quota
     assert client.get(f'/service/video-transcript/{CH}/{VID2}', headers=admin).status_code == 200
+
+
+def test_signed_out_visitors_browse_public_videos_only(env):
+    client, _, _, _ = env
+    # Even asking for every video, a visitor gets the public ones, without transcripts
+    listed = client.get(f'/service/video-list/{CH}', query_string={'visibility': 'all'}).json['videos']
+    assert [v['video_id'] for v in listed] == [VID] and 'transcript' not in listed[0]
+    library = client.get('/service/videos').json
+    assert [v['video_id'] for v in library['videos']] == [VID] and library['videos'][0]['progress'] == 0
+    # Dictating still needs an account. Let flask-jwt-extended answer, as the app's error handlers do.
+    client.application.config['PROPAGATE_EXCEPTIONS'] = True
+    assert client.get(f'/service/video-transcript/{CH}/{VID}').status_code == 401
+    assert client.get('/service/random-video').status_code == 401
