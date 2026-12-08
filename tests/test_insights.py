@@ -56,8 +56,9 @@ def env(redis, resource_redis, generated):
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
     Api(flask_app).add_namespace(ai_ns, path='/ai')
-    redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User'})
-    redis.hset(f'user:{ADMIN}', mapping={'email': ADMIN, 'role': 'Admin'})
+    # Chinese interface, so they read Chinese explanations
+    redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User', 'language': 'zh'})
+    redis.hset(f'user:{ADMIN}', mapping={'email': ADMIN, 'role': 'Admin', 'language': 'zh'})
     resource_redis.hset(f'channel:{CH}', mapping={'id': CH, 'language': 'en'})
     resource_redis.hset(f'video:{CH}:{VID}', mapping={'video_id': VID, 'title': 'V', 'visibility': 'public',
                                                       'transcript': json.dumps(TRANSCRIPT)})
@@ -162,25 +163,46 @@ def test_first_view_generates_and_later_views_share_it(env, generated):
     assert client.get(f'/ai/insights/{CH}/nope', headers=user).status_code == 404
 
 
-def test_each_explanation_language_is_generated_once(env, generated):
+def _read_in(redis, explanation_language):
+    redis.hset(f'user:{EMAIL}', 'explanation_language', explanation_language)
+    redis.hset(f'user:{ADMIN}', 'explanation_language', explanation_language)
+
+
+def test_each_explanation_language_is_generated_once(env, generated, redis):
     client, user, _ = env
     _store()
-    body = client.get(f'/ai/insights/{CH}/{VID}?lang=en', headers=user).json
+    _read_in(redis, 'en')
+    body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
     assert body['status'] == 'ready' and body['outputLanguage'] == 'en'
     assert generated == [('V', len(TRANSCRIPT), 'en', 'en')]
     # Chinese was already there, and Traditional Chinese is converted from it
-    assert client.get(f'/ai/insights/{CH}/{VID}?lang=zh', headers=user).json['outputLanguage'] == 'zh'
-    assert client.get(f'/ai/insights/{CH}/{VID}?lang=zhTraditional', headers=user).json['outputLanguage'] == 'zh'
+    _read_in(redis, 'zh')
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['outputLanguage'] == 'zh'
+    _read_in(redis, 'zhTraditional')
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['outputLanguage'] == 'zh'
     assert len(generated) == 1
 
 
-def test_traditional_chinese_converts_explanations_only(env):
+def test_explanation_language_ignores_the_interface_language(env, generated, redis):
+    client, user, _ = env
+    _store()
+    # Without a pick it follows the saved interface language; ?lang= no longer matters
+    redis.hset(f'user:{EMAIL}', 'language', 'zh')
+    assert client.get(f'/ai/insights/{CH}/{VID}?lang=en', headers=user).json['outputLanguage'] == 'zh'
+    redis.hset(f'user:{EMAIL}', 'language', 'ja')
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['outputLanguage'] == 'en'
+    _read_in(redis, 'zh')
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['outputLanguage'] == 'zh'
+
+
+def test_traditional_chinese_converts_explanations_only(env, redis):
     client, _, admin = env
+    _read_in(redis, 'zhTraditional')
     _store(overview=_overview(summary='这个视频讲的是光合作用', key_vocabulary=[
                {'word': 'photosynthesis', 'meaning': '光合作用的过程', 'example': ''}]),
            sentences=[{'translation': '这是第一句', 'words': [{'word': '后', 'lemma': '后', 'meaning': '后面'}],
                        'note': '注意连读'}] + _sentences(len(TRANSCRIPT) - 1))
-    body = client.get(f'/ai/insights/{CH}/{VID}?lang=zhTraditional', headers=admin).json
+    body = client.get(f'/ai/insights/{CH}/{VID}', headers=admin).json
     assert body['overview']['summary'] == '這個視頻講的是光合作用'
     assert body['overview']['key_vocabulary'][0] == {'word': 'photosynthesis', 'meaning': '光合作用的過程', 'example': ''}
     first = body['sentences'][0]
@@ -383,17 +405,19 @@ def test_glossary_trial_explains_the_first_words_only(env):
     assert client.post('/ai/glossary', json={'words': []}, headers=user).json['entries'] == {}
 
 
-def test_glossary_uses_the_explanation_language(env):
+def test_glossary_uses_the_explanation_language(env, redis):
     client, user, _ = env
     set_plan(PAID, EMAIL)
     _store_words('g1', [[_word('frugal', 'frugal', '节俭的')]])
     _store_words('g2', [[_word('frugal', 'frugal', 'careful with money')]], 'en')
-    assert client.post('/ai/glossary?lang=en', json={'words': ['frugal']}, headers=user).json['entries'][
-        'frugal']['meaning'] == 'careful with money'
-    assert client.post('/ai/glossary', json={'words': ['frugal']}, headers=user).json['entries'][
-        'frugal']['meaning'] == '节俭的'
-    assert client.post('/ai/glossary?lang=zhTraditional', json={'words': ['frugal']}, headers=user).json['entries'][
-        'frugal']['meaning'] == '節儉的'
+    meaning = lambda: client.post('/ai/glossary', json={'words': ['frugal']}, headers=user).json['entries'][
+        'frugal']['meaning']
+    _read_in(redis, 'en')
+    assert meaning() == 'careful with money'
+    _read_in(redis, 'zh')
+    assert meaning() == '节俭的'
+    _read_in(redis, 'zhTraditional')
+    assert meaning() == '節儉的'
 
 
 # Batch job

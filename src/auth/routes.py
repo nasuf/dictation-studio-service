@@ -24,7 +24,8 @@ google_token_model = auth_ns.model('GoogleToken', {
 login_model = auth_ns.model('Login', {
     'email': fields.String(required=True, description='Email'),
     'username': fields.String(required=True, description='Username'),
-    'avatar': fields.String(required=True, description='User avatar URL')
+    'avatar': fields.String(required=True, description='User avatar URL'),
+    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en')
 })
 
 # Add new model for email check
@@ -53,7 +54,8 @@ supabase_token_model = auth_ns.model('SupabaseToken', {
 user_info_model = auth_ns.model('UserInfo', {
     'email': fields.String(required=True, description='User email'),
     'avatar': fields.String(required=True, description='User avatar URL'),
-    'username': fields.String(required=True, description='Username')
+    'username': fields.String(required=True, description='Username'),
+    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en')
 })
 
 
@@ -110,7 +112,8 @@ class Login(Resource):
         try:
             data = request.json or {}
             email = login_service.resolve_login_email(data)
-            user_data = login_service.login(email, data.get('username'), data.get('avatar'))
+            user_data = login_service.login(email, data.get('username'), data.get('avatar'),
+                                            data.get('explanation_language'))
             return _with_tokens({"message": "Login successful", "user": user_data}, email)
         except AuthError as e:
             return {"error": e.message}, e.status

@@ -63,13 +63,15 @@ def _fake_chat(calls):
 
 # AI summary
 
-def test_summary_is_written_in_the_ui_language_and_counts_one_use(env, resource_redis, monkeypatch):
+def test_summary_is_written_in_the_explanation_language_and_counts_one_use(env, redis, resource_redis, monkeypatch):
     client, headers = env
     _add_video(resource_redis, CH, VID, level=3)
     calls = []
     monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    redis.hset(f'user:{EMAIL}', 'explanation_language', 'zh')
+    # The body's language (the interface language) no longer picks it
     resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
-                       json={'wrong': WRONG, 'weakPoints': {'wordEndings': 2, 'bogus': 'x'}, 'language': 'zh'})
+                       json={'wrong': WRONG, 'weakPoints': {'wordEndings': 2, 'bogus': 'x'}, 'language': 'ko'})
     assert resp.status_code == 200, resp.json
     body = resp.json
     assert body['summary'] == '你听得很仔细。' and body['tips'] == ['注意过去式 -ed']
@@ -77,9 +79,11 @@ def test_summary_is_written_in_the_ui_language_and_counts_one_use(env, resource_
     assert 'Simplified Chinese' in calls[0]['system']
     assert 'They went to the store.' in calls[0]['user'] and 'word endings' in calls[0]['user']
 
-    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG, 'language': 'ko'})
-    assert 'Korean' in calls[1]['system']
-    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG, 'language': 'xx'})
+    redis.hset(f'user:{EMAIL}', 'explanation_language', 'zhTraditional')
+    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
+    assert 'Traditional Chinese' in calls[1]['system']
+    redis.hdel(f'user:{EMAIL}', 'explanation_language')
+    client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
     assert 'English' in calls[2]['system']
 
 

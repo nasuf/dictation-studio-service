@@ -67,3 +67,20 @@ def test_feedback_of_another_user_requires_admin(user_client, redis):
     redis.hset(f'user:{EMAIL}', 'role', 'Admin')
     resp = client.get('/user/feedback', headers=headers, query_string={'userEmail': other})
     assert resp.status_code == 200 and resp.json[0]['message'] == 'secret'
+
+
+def test_explanation_language_is_validated(user_client, redis):
+    client, headers = user_client
+    resp = client.post('/user/config', headers=headers, json={'explanation_language': 'zhTraditional'})
+    assert resp.status_code == 200 and resp.json['config']['explanation_language'] == 'zhTraditional'
+    assert redis.hget(f'user:{EMAIL}', 'explanation_language') == 'zhTraditional'
+    assert client.post('/user/config', headers=headers, json={'explanation_language': 'ko'}).status_code == 400
+    assert redis.hget(f'user:{EMAIL}', 'explanation_language') == 'zhTraditional'
+
+
+def test_changing_the_interface_language_keeps_the_explanation_language(user_client, redis):
+    client, headers = user_client
+    redis.hset(f'user:{EMAIL}', 'language', 'zh')
+    resp = client.post('/user/config', headers=headers, json={'language': 'en'})
+    assert resp.json['config']['language'] == 'en' and resp.json['config']['explanation_language'] == 'zh'
+    assert redis.hget(f'user:{EMAIL}', 'explanation_language') == 'zh'

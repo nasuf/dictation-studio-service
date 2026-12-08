@@ -7,6 +7,7 @@ from auth import repository
 from auth.errors import AuthError
 from auth.supabase import get_supabase_user_email
 from payments import plans
+from users import explanation_language
 from config import (SUPABASE_AUTH_REQUIRED, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT,
                     USER_PLAN_DEFAULT, USER_ROLE_DEFAULT)
 
@@ -18,8 +19,8 @@ def _now_ms():
 
 
 def parse_user_data(user_data):
-    """The user hash without the password, with JSON fields (config, ...) decoded.
-    Its 'plan' field is stale (plans moved to Postgres); callers overlay the real one."""
+    """The user hash without the password, with JSON fields (config, ...) decoded and the explanation
+    language filled in. Its 'plan' field is stale (plans moved to Postgres); callers overlay the real one."""
     user_info = {}
     for k, v in user_data.items():
         if k != 'password':
@@ -27,7 +28,13 @@ def parse_user_data(user_data):
                 user_info[k] = json.loads(v)
             except json.JSONDecodeError:
                 user_info[k] = v
+    user_info[explanation_language.FIELD] = explanation_language.of_user(user_data)
     return user_info
+
+
+def _signup_explanation_language(value):
+    """The explanation language picked at sign-up, if it is a valid one."""
+    return {explanation_language.FIELD: value} if explanation_language.is_valid(value) else {}
 
 
 def resolve_login_email(data):
@@ -72,6 +79,7 @@ def save_userinfo(email, data):
         'role': USER_ROLE_DEFAULT,
         'dictation_config': json.loads(USER_DICTATION_CONFIG_DEFAULT),
         'language': USER_LANGUAGE_DEFAULT,
+        **_signup_explanation_language(data.get(explanation_language.FIELD)),
         'updated_at': now,
         'created_at': now
     }
@@ -80,10 +88,11 @@ def save_userinfo(email, data):
     redis_data['plan'] = USER_PLAN_DEFAULT
     redis_data['dictation_config'] = USER_DICTATION_CONFIG_DEFAULT
     repository.save_user(email, redis_data)
+    user_info[explanation_language.FIELD] = explanation_language.of_user(redis_data)
     return plans.with_plan(user_info, plans.ensure_plan(email))
 
 
-def login(email, username, avatar):
+def login(email, username, avatar, picked_explanation_language=None):
     """/auth/login: create the user with defaults, or update name and avatar keeping every other field.
     Returns the stored user info."""
     if not all([email, username, avatar]):
@@ -97,6 +106,7 @@ def login(email, username, avatar):
         user_data["role"] = USER_ROLE_DEFAULT
         user_data["dictation_config"] = USER_DICTATION_CONFIG_DEFAULT
         user_data["language"] = USER_LANGUAGE_DEFAULT
+        user_data.update(_signup_explanation_language(picked_explanation_language))
         user_data["created_at"] = _now_ms()
         logger.info(f"Creating new user: {email}")
     else:

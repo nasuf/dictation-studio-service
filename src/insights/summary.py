@@ -1,4 +1,4 @@
-"""AI summary of one dictation attempt, written in the user's interface language.
+"""AI summary of one dictation attempt, written in the user's explanation language.
 
 The client grades the attempt (utils/grading.ts) and sends the sentences the user got wrong plus
 the weak-point tallies it computed; this turns that into a short, encouraging study note. The
@@ -11,7 +11,7 @@ from insights.generator import MODEL, GenerationError, _chat
 
 logger = logging.getLogger(__name__)
 
-# UI language code -> what to tell the model to write in. Everything else falls back to English.
+# Language code -> what to tell the model to write in. Everything else falls back to English.
 OUTPUT_LANGUAGES = {
     'en': 'English',
     'zh': 'Simplified Chinese (简体中文)',

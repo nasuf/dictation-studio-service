@@ -10,15 +10,16 @@ from insights import service
 from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
+from users import explanation_language
 
 logger = logging.getLogger(__name__)
 
 ai_ns = Namespace('ai', description='AI features: video insights and the word glossary')
 
 
-def _ui_language():
-    """The interface language from ?lang= (en, zh, zhTraditional); Chinese when absent."""
-    return request.args.get('lang', 'zh')
+def _explanation_language(email):
+    """The language the user reads explanations in (users/explanation_language.py)."""
+    return explanation_language.for_email(email)
 
 
 @ai_ns.route('/insights/<string:channel_id>/<string:video_id>')
@@ -26,11 +27,12 @@ class VideoInsights(Resource):
     @jwt_required()
     @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found', 500: 'Server Error'})
     def get(self, channel_id, video_id):
-        """The video's overview and sentence analysis in the explanation language for ?lang= (the interface
-        language), trimmed to the user's AI access. The first request starts the generation: status is
+        """The video's overview and sentence analysis in the user's explanation language, trimmed to their
+        AI access. The first request starts the generation: status is
         'generating' while it fills in (poll again), then 'ready'; 'failed' or 'unavailable' otherwise."""
         try:
-            return service.get_video_insights(get_jwt_identity(), channel_id, video_id, _ui_language()), 200
+            email = get_jwt_identity()
+            return service.get_video_insights(email, channel_id, video_id, _explanation_language(email)), 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:
@@ -46,7 +48,8 @@ class UnlockOverview(Resource):
     def post(self, channel_id, video_id):
         """Spend one trial overview on this video (free if already unlocked or with full AI access)."""
         try:
-            result = service.get_video_insights(get_jwt_identity(), channel_id, video_id, _ui_language(),
+            email = get_jwt_identity()
+            result = service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
                                                 unlock_overview=True)
             if 'access' in result and not result['access']['overview']['allowed']:
                 return result, 403
@@ -68,7 +71,8 @@ class Glossary(Resource):
         if not isinstance(words, list):
             return {"error": "Expected a 'words' array"}, 400
         try:
-            return service.get_glossary(get_jwt_identity(), words, _ui_language()), 200
+            email = get_jwt_identity()
+            return service.get_glossary(email, words, _explanation_language(email)), 200
         except Exception as e:
             logger.error(f"Error getting the glossary: {str(e)}")
             return {"error": "An error occurred"}, 500
@@ -80,8 +84,8 @@ class DictationSummary(Resource):
     @ai_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 403: 'Quota used up',
                           404: 'Video not found', 503: 'Unavailable'})
     def post(self, channel_id, video_id):
-        """An AI-written summary of the user's attempt, in their interface language. Counts one use.
-        Body: {wrong: [{correct, typed}], weakPoints: {key: count}, language: 'en' | 'zh' | ...}"""
+        """An AI-written summary of the user's attempt, in their explanation language. Counts one use.
+        Body: {wrong: [{correct, typed}], weakPoints: {key: count}}"""
         body = request.get_json(silent=True) or {}
         wrong, weak_points = body.get('wrong', []), body.get('weakPoints', {})
         if not isinstance(wrong, list) or not isinstance(weak_points, dict):
@@ -90,8 +94,9 @@ class DictationSummary(Resource):
                  for w in wrong if isinstance(w, dict)]
         weak_points = {str(k): v for k, v in weak_points.items() if isinstance(v, int) and v > 0}
         try:
-            return service.summarize_dictation(get_jwt_identity(), channel_id, video_id, wrong, weak_points,
-                                               str(body.get('language', 'en'))), 200
+            email = get_jwt_identity()
+            return service.summarize_dictation(email, channel_id, video_id, wrong, weak_points,
+                                               _explanation_language(email)), 200
         except service.SummaryQuotaError as e:
             return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
         except ContentError as e:

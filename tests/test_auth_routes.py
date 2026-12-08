@@ -70,7 +70,7 @@ def test_refresh_token_returns_new_access_token_and_user(env):
     client, admin, refresh = env
     resp = client.post('/auth/refresh-token', headers=refresh)
     assert resp.status_code == 200 and resp.headers['x-ds-access-token']
-    assert json.loads(resp.data) == {'email': ADMIN, 'role': 'Admin'}
+    assert json.loads(resp.data) == {'email': ADMIN, 'role': 'Admin', 'explanation_language': 'en'}
 
 
 def test_check_email(env):
@@ -90,7 +90,7 @@ def test_users_list_is_admin_only_and_hides_passwords(env, redis):
         user = {'Authorization': 'Bearer ' + create_access_token(identity=USER)}
     assert client.get('/auth/users', headers=user).status_code == 403
     users = {u['email']: u for u in client.get('/auth/users', headers=admin).json['users']}
-    assert users[ADMIN] == {'email': ADMIN, 'role': 'Admin'}
+    assert users[ADMIN] == {'email': ADMIN, 'role': 'Admin', 'explanation_language': 'en'}
     assert users[USER]['plan'] == {'name': 'Pro'} and users[USER]['created_at'] == 5
 
 

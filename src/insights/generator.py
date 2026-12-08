@@ -81,16 +81,18 @@ JA_OVERVIEW_PROMPT_EN = EN_OVERVIEW_PROMPT_EN.replace("an English listening cour
     "English learners at about B1 level", "English-speaking learners of Japanese at about JLPT N4").replace(
     '"cefr": "one of A1-C2"', '"jlpt": "one of N5-N1"')
 
+# An English learner reading English explanations needs no translation: the analysis is the words and
+# what makes the sentence hard to catch by ear
 EN_SENTENCE_PROMPT_EN = """You are an English teacher explaining dictation sentences to an English learner at about B1 level.
 The input is JSON: context is the surrounding lines (only to help you understand, don't explain them), sentences are the sentences to explain (each with an index i).
 For each sentence to explain, output:
-- translation: what the sentence means, said again in plainer English (don't repeat it word for word)
+- translation: always an empty string (the learner reads the sentence itself, so don't restate it)
 - words: 0-4 words or phrases, each with
   word (as written), lemma (base form), pos (part of speech, short English abbreviation), ipa (IPA), meaning (a short, simple definition as used in this sentence)
   pick single words only from the sentence's candidates (common words were already removed); idioms or phrasal verbs made of common words (like figure out) may be listed
   if candidates is empty and there is no idiom, give an empty array; don't list names, places, fillers (um, uh), sound words or cut-off words
-- note: optional, one sentence on grammar, spoken English or a listening difficulty (linking, dropped sounds, idioms); an empty string if there is none
-Output JSON: {"items": [{"i": index, "translation": "...", "words": [...], "note": "..."}]}, in the input order, JSON only."""
+- note: one or two short sentences on what makes this sentence hard to catch or understand when listening: linking, weak forms, dropped sounds, fast or unclear speech, an idiom or an informal or tricky structure. Quote the exact words. Every sentence gets a note; for an easy one, point out its one trickiest sound.
+Output JSON: {"items": [{"i": index, "translation": "", "words": [...], "note": "..."}]}, in the input order, JSON only."""
 
 JA_SENTENCE_PROMPT_EN = """You are a Japanese teacher explaining dictation sentences to an English-speaking learner at about JLPT N4 (the subtitles may lack punctuation, with several sentences run together).
 The input is JSON: context is the surrounding lines (only to help you understand, don't explain them), sentences are the sentences to explain (each with an index i).

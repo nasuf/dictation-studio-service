@@ -66,3 +66,25 @@ def test_login_keeps_existing_user_data(auth_client, redis):
     assert resp.status_code == 200, resp.json
     assert resp.json['user']['role'] == 'Admin'
     assert resp.json['user']['plan'] == {'name': 'Pro'}
+
+
+def test_new_user_keeps_the_explanation_language_picked_at_sign_up(auth_client, redis):
+    flask_app, client = auth_client
+    resp = client.post('/auth/login', json={'username': 'u', 'avatar': 'a', 'explanation_language': 'zhTraditional',
+                                            'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert resp.status_code == 200, resp.json
+    assert resp.json['user']['explanation_language'] == 'zhTraditional'
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') == 'zhTraditional'
+    # A later login doesn't change it
+    client.post('/auth/login', json={'username': 'u', 'avatar': 'a', 'explanation_language': 'en',
+                                     'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') == 'zhTraditional'
+
+
+def test_invalid_sign_up_pick_falls_back_to_the_interface_language(auth_client, redis):
+    flask_app, client = auth_client
+    resp = client.post('/auth/userinfo', json={'username': 'u', 'avatar': 'a', 'explanation_language': 'xx',
+                                               'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert resp.status_code == 200, resp.json
+    assert resp.json['user']['explanation_language'] == 'en'
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') is None

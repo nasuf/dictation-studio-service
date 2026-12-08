@@ -3,14 +3,14 @@ import json
 import logging
 
 from payments import plans
-from users import repository
+from users import explanation_language, repository
 from users.errors import UserError
 
 logger = logging.getLogger(__name__)
 
 # The only user fields a client may write through POST /user/config.
 # Everything else (role, plan, quota, progress...) is server-managed.
-USER_CONFIG_FIELDS = {'language', 'dictation_config'}
+USER_CONFIG_FIELDS = {'language', 'dictation_config', explanation_language.FIELD}
 
 
 def _require_user(email):
@@ -37,8 +37,15 @@ def update_config(user_email, config_data):
     if forbidden:
         logger.warning(f"User {user_email} tried to write non-config fields: {forbidden}")
         raise UserError(f"Fields not allowed: {', '.join(forbidden)}", 400)
+    if explanation_language.FIELD in config_data and not explanation_language.is_valid(
+            config_data[explanation_language.FIELD]):
+        raise UserError("Unsupported explanation language", 400)
 
     user_data = _require_user(user_email)
+    # Keep the explanation language of a user who never picked one when their interface language changes
+    if 'language' in config_data and explanation_language.FIELD not in config_data \
+            and not user_data.get(explanation_language.FIELD):
+        repository.set_field(user_email, explanation_language.FIELD, explanation_language.of_user(user_data))
 
     for key, value in config_data.items():
         if isinstance(value, (dict, list)):
@@ -52,13 +59,19 @@ def update_config(user_email, config_data):
             repository.set_field(user_email, key, value)
 
     logger.info(f"Updated configuration for user: {user_email}")
-    return plans.attach_plan(repository.get_public_user_info(user_email), user_email)
+    return _public_info(user_email)
 
 
 def get_config(user_email):
     _require_user(user_email)
     logger.info(f"Retrieved configuration for user: {user_email}")
-    return plans.attach_plan(repository.get_public_user_info(user_email), user_email)
+    return _public_info(user_email)
+
+
+def _public_info(user_email):
+    info = repository.get_public_user_info(user_email)
+    info[explanation_language.FIELD] = explanation_language.of_user(info)
+    return plans.attach_plan(info, user_email)
 
 
 def list_all_users():
