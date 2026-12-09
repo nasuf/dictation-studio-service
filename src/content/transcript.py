@@ -74,17 +74,21 @@ class YouTubeTranscript(Resource):
 class VideoTranscript(Resource):
     @jwt_required()
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access',
-                       403: 'Dictation quota used up', 500: 'Server Error'})
+                       403: 'Not opened on the dictation quota', 500: 'Server Error'})
     def get(self, channel_id, video_id):
         """Get transcript for a specific video in a channel.
-        Free users get it while they have dictation quota left, or for videos they already dictated."""
+        Free users get it only for videos opened on their dictation quota (POST /user/register_dictation)."""
         try:
             email = get_jwt_identity()
+            transcript = transcript_service.get_transcript(channel_id, video_id)
             if not is_admin(email):
                 quota = check_dictation_quota(email, channel_id, video_id)
-                if not quota['canProceed']:
-                    return {"error": "Dictation quota used up", "quota": quota}, 403
-            return transcript_service.get_transcript(channel_id, video_id), 200
+                # notifyQuota: a free plan, and this video isn't on the quota yet
+                if quota['notifyQuota']:
+                    error = "Video not opened on the dictation quota" if quota['canProceed'] else "Dictation quota used up"
+                    # The title only, so the locked page can still name the video
+                    return {"error": error, "quota": quota, "title": transcript.get('title', '')}, 403
+            return transcript, 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:

@@ -120,7 +120,9 @@ def test_random_video_404_without_public_videos(env, resource_redis):
 # Transcripts
 
 def test_get_and_edit_transcript_items(env, resource_redis):
+    from payments.plans import register_dictation_video
     client, admin, user, _ = env
+    assert register_dictation_video(USER, CH, VID)
     got = client.get(f'/service/video-transcript/{CH}/{VID}', headers=user).json
     assert got == {'channel_id': CH, 'video_id': VID, 'title': 'V1', 'transcript': T1}
     assert client.get(f'/service/video-transcript/{CH}/nope', headers=user).status_code == 404
@@ -264,6 +266,17 @@ def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redi
 
     assert client.get('/service/videos', headers=user, query_string={'language': 'zh'}).json['total'] == 0
     assert client.get('/service/videos', headers=user, query_string={'sort': 'nope'}).status_code == 400
+
+
+def test_transcript_needs_the_video_opened_on_the_quota(env, redis):
+    """With quota left, a free user still opens the video on it before getting the transcript."""
+    from payments.plans import register_dictation_video
+    client, _, user, _ = env
+    resp = client.get(f'/service/video-transcript/{CH}/{VID}', headers=user)
+    assert resp.status_code == 403 and resp.json['quota']['canProceed'] is True and resp.json['title'] == 'V1'
+    assert 'transcript' not in resp.json
+    assert register_dictation_video(USER, CH, VID)
+    assert client.get(f'/service/video-transcript/{CH}/{VID}', headers=user).json['transcript'] == T1
 
 
 def test_transcript_needs_dictation_quota(env, redis):
