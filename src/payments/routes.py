@@ -313,18 +313,6 @@ class Invite(Resource):
             return {"error": "An error occurred while getting your invite code"}, 500
 
 
-@payment_ns.route('/invite/check')
-class InviteCheck(Resource):
-    @payment_ns.doc(params={'code': 'The invite code'}, responses={200: 'Success', 500: 'Server Error'})
-    def get(self):
-        """Whether an invite code exists and the discount it gives (for the sign-up form, before login)"""
-        try:
-            return referrals.check_code(request.args.get('code')), 200
-        except Exception as e:
-            logger.error(f"Error checking an invite code: {type(e).__name__}")
-            return {"error": "An error occurred while checking the invite code"}, 500
-
-
 @payment_ns.route('/invite/bind')
 class InviteBind(Resource):
     @jwt_required()

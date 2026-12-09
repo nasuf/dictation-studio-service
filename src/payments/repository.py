@@ -420,16 +420,25 @@ def invite_code_owner(code):
     return row['email'] if row else None
 
 
+# Whether %(email)s ever had a membership or AI, however they got it: a paid order, a plan that isn't Free
+# (lifetime members were granted theirs by an admin, without an order or always a history row), or any
+# plan or AI grant. Invite codes are only for accounts that never did.
+_WAS_MEMBER_SQL = """(
+    exists (select 1 from billing.zpay_orders where user_email = %(email)s and status = 'paid')
+    or exists (select 1 from billing.user_plans where email = %(email)s and coalesce(plan ->> 'name', 'Free') <> 'Free')
+    or exists (select 1 from billing.plan_history where email = %(email)s)
+    or exists (select 1 from billing.entitlement_history where email = %(email)s))"""
+
+
 def bind_referral(invitee, inviter, code, source):
-    """Bind the invitee to the inviter's code unless they're bound already or have a paid order.
+    """Bind the invitee to the inviter's code unless they're bound already or ever were a member.
     Records the 'bound' event in the same statement. Returns True if bound."""
     with db.connection() as conn:
-        return conn.execute("""
+        return conn.execute(f"""
             with bound as (
                 insert into billing.referrals (invitee_email, inviter_email, code, bind_source)
                 select %(invitee)s, %(inviter)s, %(code)s, %(source)s
-                where not exists (select 1 from billing.zpay_orders
-                                  where user_email = %(invitee)s and status = 'paid')
+                where not {_WAS_MEMBER_SQL.replace('%(email)s', '%(invitee)s')}
                 on conflict (invitee_email) do nothing
                 returning invitee_email
             ), logged as (
@@ -442,13 +451,13 @@ def bind_referral(invitee, inviter, code, source):
 
 
 def referral_state(email):
-    """In one round trip: the user's own invite code, whether they paid, their binding (as an invitee)
-    with the inviter's plan, their plan and AI expiry, and the people they invited."""
+    """In one round trip: the user's own invite code, whether they ever were a member, their binding (as an
+    invitee) with the inviter's plan, their plan and AI expiry, and the people they invited."""
     with db.connection() as conn:
         return conn.execute(f"""
             select
                 (select code from billing.invite_codes where email = %(email)s) as code,
-                exists (select 1 from billing.zpay_orders where user_email = %(email)s and status = 'paid') as has_paid,
+                {_WAS_MEMBER_SQL} as was_member,
                 (select json_build_object('inviter', r.inviter_email, 'code', r.code,
                                           'firstOrderId', r.first_order_id, 'discount', r.discount,
                                           'boundAt', {_ms('r.bound_at')},

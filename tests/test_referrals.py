@@ -45,13 +45,12 @@ def _events(email=TEST_EMAIL):
     return [e['event'] for e in reversed(repository.admin_list_referral_events(email))]
 
 
-def test_codes_are_stable_readable_and_checked_case_insensitively(client, redis):
+def test_codes_are_stable_readable_and_matched_case_insensitively(client, redis, auth_headers):
     code = referrals.get_or_create_code(INVITER)
     assert code == referrals.get_or_create_code(INVITER)
     assert len(code) == 6 and not set(code) & set('01OI')
-    assert client.get('/payment/invite/check', query_string={'code': f' {code.lower()} '}).json == {
-        'valid': True, 'discount': '0.80'}
-    assert client.get('/payment/invite/check', query_string={'code': 'ZZZZZZ'}).json == {'valid': False}
+    resp = client.post('/payment/invite/bind', headers=auth_headers, json={'code': f' {code.lower()} '})
+    assert resp.json == {'code': code, 'discount': '0.80'}
 
 
 def test_bind_refuses_own_code_unknown_code_a_second_code_and_paid_accounts(app, client, redis, auth_headers):
@@ -69,7 +68,27 @@ def test_bind_refuses_own_code_unknown_code_a_second_code_and_paid_accounts(app,
     payer = _headers(app, 'payer@example.test')
     order_id, amount = _buy(client, payer)
     _pay(client, order_id, amount)
-    assert client.post('/payment/invite/bind', headers=payer, json={'code': code}).status_code == 409
+    resp = client.post('/payment/invite/bind', headers=payer, json={'code': code})
+    assert resp.status_code == 409 and resp.json['reason'] == 'existing_member'
+
+
+def test_invite_codes_are_for_accounts_that_never_were_members(app, client, redis):
+    code = referrals.get_or_create_code(INVITER)
+    # A lifetime member granted by an admin: no order, no plan history
+    _lifetime('lifetime@example.test')
+    # Had a membership from a code, now expired back to Free
+    set_plan({'name': 'Free', 'expireTime': None, 'isRecurring': False}, 'lapsed@example.test')
+    # Only AI, granted by an admin
+    entitlements.grant_ai('ai@example.test', 7, 'admin')
+    for email in ('lifetime@example.test', 'lapsed@example.test', 'ai@example.test'):
+        resp = client.post('/payment/invite/bind', headers=_headers(app, email), json={'code': code})
+        assert resp.status_code == 409 and resp.json['reason'] == 'existing_member', email
+        assert not client.get('/payment/invite', headers=_headers(app, email)).json['canApply']
+
+    # Bound while new, then made a member another way: the discount is gone
+    referrals.bind(TEST_EMAIL, code, 'manual')
+    _lifetime(TEST_EMAIL)
+    assert referrals.offer_for(TEST_EMAIL) is None
 
 
 def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, redis, auth_headers):
@@ -159,7 +178,11 @@ def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, 
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
     order_id, amount = _buy(client, auth_headers)
 
+    # The grant goes through, then something after it fails
+    real_update = referrals.update_user_plan
+
     def boom(*args, **kwargs):
+        real_update(*args, **kwargs)
         raise RuntimeError('boom')
     monkeypatch.setattr(referrals, 'update_user_plan', boom)
     params = {'pid': 'testpid', 'trade_no': 'T', 'out_trade_no': order_id, 'type': 'alipay', 'name': 'n',
@@ -171,7 +194,9 @@ def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, 
 
     monkeypatch.undo()
     _pay(client, order_id, amount)
-    assert get_plan(INVITER)['name'] == 'Basic'
+    # Granted once, not again on the retry
+    plan = get_plan(INVITER)
+    assert plan['name'] == 'Basic' and abs(plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
     assert _events() == ['bound', 'first_order_paid', 'rewarded']
 
 

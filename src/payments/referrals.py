@@ -1,4 +1,5 @@
-"""Invite codes. A user who hasn't paid may bind someone's code; their first paid order is discounted
+"""Invite codes, for new users only. An account that never had a membership or AI (not even one
+granted by an admin or a code) may bind someone's code; its first paid order is discounted
 (30% off when the inviter is a lifetime member, else 20% off) and, once it's paid, rewards the inviter:
 30 days of membership, or 30 days of AI for a lifetime member, or nothing when they have lifetime AI
 too. Every step is recorded in billing.referral_events for the admin pages."""
@@ -23,7 +24,7 @@ REWARD_DAYS = 30
 
 
 class InviteError(PaymentError):
-    """A refused invite code. reason: not_found, own_code, already_bound, already_paid or race."""
+    """A refused invite code. reason: not_found, own_code, already_bound, existing_member or race."""
     def __init__(self, message, status, reason):
         super().__init__(message, status)
         self.reason = reason
@@ -56,14 +57,6 @@ def discounted(price, discount):
     return str((Decimal(price) * discount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
 
 
-def check_code(code):
-    """{valid, discount} for a code someone is about to enter."""
-    owner = repository.invite_code_owner(normalize(code)) if normalize(code) else None
-    if not owner:
-        return {'valid': False}
-    return {'valid': True, 'discount': str(discount_for(repository.get_plan(owner)))}
-
-
 def bind(invitee, code, source):
     """Bind the invitee to an invite code. Returns {code, discount}; raises PaymentError with the reason
     otherwise. Refusals for an existing code are recorded too, so the admin can see why one didn't apply."""
@@ -74,8 +67,9 @@ def bind(invitee, code, source):
         raise InviteError("Invite code not found", 404, 'not_found')
 
     def refuse(message, status, reason):
+        # What was typed, capped: it may carry any amount of whitespace
         repository.record_referral_event('bind_rejected', invitee, owner, code,
-                                         detail={'reason': reason, 'source': source, 'entered': entered})
+                                         detail={'reason': reason, 'source': source, 'entered': str(entered)[:32]})
         raise InviteError(message, status, reason)
 
     if owner == invitee:
@@ -83,10 +77,10 @@ def bind(invitee, code, source):
     state = repository.referral_state(invitee)
     if state['binding']:
         refuse("An invite code is already applied to this account", 409, 'already_bound')
-    if state['has_paid']:
-        refuse("Invite codes are only for a first payment", 409, 'already_paid')
+    if state['was_member']:
+        refuse("Invite codes are only for new users", 409, 'existing_member')
     if not repository.bind_referral(invitee, owner, code, source):
-        # Bound or paid in the meantime
+        # Bound, or got a membership, in the meantime
         refuse("An invite code can no longer be applied to this account", 409, 'race')
     logger.info(f"Bound {invitee} to the invite code of {owner} ({source})")
     return {'code': code, 'discount': str(discount_for(repository.get_plan(owner)))}
@@ -119,10 +113,11 @@ def bind_at_login(email, code, is_new):
 
 
 def offer_for(email, state=None):
-    """{inviter, code, discount} when the user's next order is discounted, else None."""
+    """{inviter, code, discount} when the user's next order is discounted, else None: they're bound and
+    still new (no membership since, from that order or any other way)."""
     state = state or repository.referral_state(email)
     binding = state['binding']
-    if not binding or state['has_paid'] or binding.get('firstOrderId'):
+    if not binding or state['was_member'] or binding.get('firstOrderId'):
         return None
     return {'inviter': binding['inviter'], 'code': binding['code'],
             'discount': discount_for(binding.get('inviterPlan'))}
@@ -157,12 +152,16 @@ def complete_order(order_id, order_data):
     reward_type, days = _reward_for(inviter)
     if not repository.claim_referral_reward(invitee, order_id, reward_type, days):
         return  # Rewarded already
+    # Recorded under its own id: the history tables let an id grant once, so a retry after a grant that
+    # went through but failed afterwards (e.g. clearing the quota) doesn't grant it again
+    reward_id = f"referral:{order_id}"
     try:
-        if reward_type == 'membership':
+        if reward_type == 'membership' and not repository.plan_granted_by_order(reward_id):
             # Basic, unless they have a higher tier, which update_user_plan keeps
-            update_user_plan(inviter, 'Basic', days, False, from_code=done['code'], source='referral')
-        elif reward_type == 'ai':
-            entitlements.grant_ai(inviter, days, 'referral', code=done['code'])
+            update_user_plan(inviter, 'Basic', days, False, from_order=reward_id, from_code=done['code'],
+                             source='referral')
+        elif reward_type == 'ai' and not repository.entitlement_granted_by_order(reward_id):
+            entitlements.grant_ai(inviter, days, 'referral', order_id=reward_id, code=done['code'])
     except Exception:
         repository.unclaim_referral_reward(invitee, order_id)
         raise
@@ -193,5 +192,5 @@ def summary_for(email):
         'applied': binding and {'code': binding['code'], 'used': bool(binding.get('firstOrderId')),
                                 'discount': str(offer['discount']) if offer else None},
         # A code can still be applied to this account
-        'canApply': not binding and not state['has_paid'],
+        'canApply': not binding and not state['was_member'],
     }
