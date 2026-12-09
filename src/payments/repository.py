@@ -1,12 +1,14 @@
 """Storage for payments.
 
-Postgres (billing schema, see migrations/001_billing.sql): plans, plan history, ZPAY orders, redeem codes.
+Postgres (billing schema, see migrations/001_billing.sql): plans, plan history, ZPAY orders, redeem codes,
+and (007_referrals.sql) invite codes and referrals.
 Redis: the user hash (existence, public info), the dictation quota and the short-lived order locks.
 
 Postgres is ~230 ms away, so each function here is one statement, except grant_plan (one transaction).
 """
 import json
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from config import USER_PREFIX, VERIFICATION_CODE_EXPIRE_SECONDS
@@ -385,3 +387,248 @@ def acquire_order_lock(order_id, token):
 
 def release_order_lock(order_id, token):
     redis_user_client.eval(RELEASE_LOCK_SCRIPT, 1, f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}", token)
+
+
+# Referrals (Postgres, see migrations/007_referrals.sql)
+
+def _ms(column):
+    """SQL for a timestamptz column as ms since epoch, like every other time the API sends."""
+    return f"(extract(epoch from {column}) * 1000)::bigint"
+
+
+def create_invite_code(email, code):
+    """The user's invite code: `code` if they had none and it's free. None if another user has `code`."""
+    try:
+        with db.connection() as conn:
+            return conn.execute("""
+                with created as (
+                    insert into billing.invite_codes (email, code) values (%(email)s, %(code)s)
+                    on conflict (email) do nothing
+                    returning code
+                )
+                select code from created
+                union all
+                select code from billing.invite_codes where email = %(email)s
+                limit 1""", {'email': email, 'code': code}).fetchone()['code']
+    except psycopg.errors.UniqueViolation:
+        return None
+
+
+def invite_code_owner(code):
+    with db.connection() as conn:
+        row = conn.execute("select email from billing.invite_codes where code = %s", (code,)).fetchone()
+    return row['email'] if row else None
+
+
+def bind_referral(invitee, inviter, code, source):
+    """Bind the invitee to the inviter's code unless they're bound already or have a paid order.
+    Records the 'bound' event in the same statement. Returns True if bound."""
+    with db.connection() as conn:
+        return conn.execute("""
+            with bound as (
+                insert into billing.referrals (invitee_email, inviter_email, code, bind_source)
+                select %(invitee)s, %(inviter)s, %(code)s, %(source)s
+                where not exists (select 1 from billing.zpay_orders
+                                  where user_email = %(invitee)s and status = 'paid')
+                on conflict (invitee_email) do nothing
+                returning invitee_email
+            ), logged as (
+                insert into billing.referral_events (event, invitee_email, inviter_email, code, detail)
+                select 'bound', invitee_email, %(inviter)s, %(code)s, jsonb_build_object('source', %(source)s::text)
+                from bound
+            )
+            select count(*) as bound from bound""",
+            {'invitee': invitee, 'inviter': inviter, 'code': code, 'source': source}).fetchone()['bound'] > 0
+
+
+def referral_state(email):
+    """In one round trip: the user's own invite code, whether they paid, their binding (as an invitee)
+    with the inviter's plan, their plan and AI expiry, and the people they invited."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select
+                (select code from billing.invite_codes where email = %(email)s) as code,
+                exists (select 1 from billing.zpay_orders where user_email = %(email)s and status = 'paid') as has_paid,
+                (select json_build_object('inviter', r.inviter_email, 'code', r.code,
+                                          'firstOrderId', r.first_order_id, 'discount', r.discount,
+                                          'boundAt', {_ms('r.bound_at')},
+                                          'inviterPlan', (select plan from billing.user_plans
+                                                          where email = r.inviter_email))
+                 from billing.referrals r where r.invitee_email = %(email)s) as binding,
+                (select plan from billing.user_plans where email = %(email)s) as plan,
+                (select expire_time from billing.entitlements where email = %(email)s and feature = 'ai') as ai_expire,
+                (select coalesce(json_agg(json_build_object(
+                            'email', invitee_email, 'boundAt', {_ms('bound_at')},
+                            'paidAt', {_ms('paid_at')}, 'rewardType', reward_type, 'rewardDays', reward_days)
+                        order by bound_at desc), '[]'::json)
+                 from billing.referrals where inviter_email = %(email)s) as invitees""",
+            {'email': email}).fetchone()
+
+
+def record_referral_event(event, invitee, inviter=None, code=None, order_id=None, detail=None):
+    with db.connection() as conn:
+        conn.execute("""insert into billing.referral_events (event, invitee_email, inviter_email, code, order_id, detail)
+                        values (%s, %s, %s, %s, %s, %s)""",
+                     (event, invitee, inviter, code, order_id, Jsonb(detail or {})))
+
+
+def complete_referral_order(invitee, order_id, discount, regular_amount, paid_amount):
+    """Mark order_id as the invitee's first paid order (again, on a retry). Returns {inviter_email, code},
+    or None if another order already was. The 'first_order_paid' event is recorded only the first time."""
+    with db.connection() as conn:
+        return conn.execute("""
+            with prev as (
+                select first_order_id from billing.referrals where invitee_email = %(invitee)s
+            ), done as (
+                update billing.referrals r
+                set first_order_id = %(order)s, discount = %(discount)s::numeric, regular_amount = %(regular)s::text,
+                    paid_amount = %(paid)s::text, paid_at = coalesce(r.paid_at, now())
+                where invitee_email = %(invitee)s and (first_order_id is null or first_order_id = %(order)s)
+                returning inviter_email, code
+            ), logged as (
+                insert into billing.referral_events (event, invitee_email, inviter_email, code, order_id, detail)
+                select 'first_order_paid', %(invitee)s, inviter_email, code, %(order)s,
+                       jsonb_build_object('discount', %(discount)s::numeric::text, 'regularAmount', %(regular)s::text,
+                                          'paidAmount', %(paid)s::text)
+                from done where (select first_order_id from prev) is null
+            )
+            select inviter_email, code from done""",
+            {'invitee': invitee, 'order': order_id, 'discount': discount,
+             'regular': regular_amount, 'paid': paid_amount}).fetchone()
+
+
+def claim_referral_reward(invitee, order_id, reward_type, reward_days):
+    """Record the inviter's reward for this first order. Only one caller wins; returns True if it did."""
+    with db.connection() as conn:
+        return conn.execute("""
+            update billing.referrals set reward_type = %s, reward_days = %s, rewarded_at = now()
+            where invitee_email = %s and first_order_id = %s and rewarded_at is null
+            returning 1""", (reward_type, reward_days, invitee, order_id)).fetchone() is not None
+
+
+def unclaim_referral_reward(invitee, order_id):
+    """Undo a claim whose grant failed, so a retry grants it."""
+    with db.connection() as conn:
+        conn.execute("""update billing.referrals set reward_type = null, reward_days = null, rewarded_at = null
+                        where invitee_email = %s and first_order_id = %s""", (invitee, order_id))
+
+
+# Admin views of billing data (Postgres)
+
+def admin_list_orders(status=None, email=None, limit=50, offset=0):
+    """ZPAY orders newest first, with the total matching count; the signed parameters are left out."""
+    with db.connection() as conn:
+        rows = conn.execute("""
+            select order_id, user_email, plan_name, duration, amount, pay_type, status, created_at, paid_at,
+                   trade_no, paid_source, plan_update_result, metadata -> 'referral' as referral,
+                   count(*) over () as total
+            from billing.zpay_orders
+            where (%(status)s::text is null or status = %(status)s)
+              and (%(email)s::text is null or user_email ilike '%%' || %(email)s || '%%')
+            order by created_at desc
+            limit %(limit)s offset %(offset)s""",
+            {'status': status, 'email': email, 'limit': limit, 'offset': offset}).fetchall()
+    return rows
+
+
+def admin_list_members(include_free=False, email=None):
+    """Every user with a paid plan or an AI pack (or every user), with their latest plan change,
+    paid order count and total."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select p.email, p.plan, e.expire_time as ai_expire_time, {_ms('p.updated_at')} as updated_at,
+                   h.source as last_source, h.granted_at as last_granted_at,
+                   coalesce(o.paid_orders, 0) as paid_orders, coalesce(o.paid_total, 0)::text as paid_total,
+                   c.code as invite_code
+            from billing.user_plans p
+            left join billing.entitlements e on e.email = p.email and e.feature = 'ai'
+            left join lateral (select source, granted_at from billing.plan_history
+                               where email = p.email order by id desc limit 1) h on true
+            left join lateral (select count(*) as paid_orders, sum(amount::numeric) as paid_total
+                               from billing.zpay_orders where user_email = p.email and status = 'paid') o on true
+            left join billing.invite_codes c on c.email = p.email
+            where (%(all)s or p.plan ->> 'name' <> 'Free' or e.email is not null)
+              and (%(email)s::text is null or p.email ilike '%%' || %(email)s || '%%')
+            order by p.updated_at desc""", {'all': include_free, 'email': email}).fetchall()
+
+
+def admin_member_detail(email):
+    """Everything billing knows about one user, in one round trip."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select
+                (select plan from billing.user_plans where email = %(email)s) as plan,
+                (select expire_time from billing.entitlements where email = %(email)s and feature = 'ai') as ai_expire_time,
+                (select code from billing.invite_codes where email = %(email)s) as invite_code,
+                (select coalesce(json_agg(json_build_object(
+                            'time', granted_at, 'daysAdded', days_added, 'orderId', order_id, 'code', code,
+                            'source', source) order by id desc), '[]'::json)
+                 from billing.plan_history where email = %(email)s) as plan_history,
+                (select coalesce(json_agg(json_build_object(
+                            'feature', feature, 'time', granted_at, 'daysAdded', days_added, 'orderId', order_id,
+                            'code', code, 'source', source) order by id desc), '[]'::json)
+                 from billing.entitlement_history where email = %(email)s) as entitlement_history,
+                (select coalesce(json_agg(json_build_object(
+                            'orderId', order_id, 'planName', plan_name, 'duration', duration, 'amount', amount,
+                            'payType', pay_type, 'status', status, 'createdAt', created_at, 'paidAt', paid_at,
+                            'tradeNo', trade_no, 'paidSource', paid_source, 'referral', metadata -> 'referral')
+                        order by created_at desc), '[]'::json)
+                 from billing.zpay_orders where user_email = %(email)s) as orders""",
+            {'email': email}).fetchone()
+
+
+_REFERRAL_JSON = f"""json_build_object(
+    'invitee', r.invitee_email, 'inviter', r.inviter_email, 'code', r.code, 'bindSource', r.bind_source,
+    'boundAt', {_ms('r.bound_at')}, 'firstOrderId', r.first_order_id, 'discount', r.discount,
+    'regularAmount', r.regular_amount, 'paidAmount', r.paid_amount, 'paidAt', {_ms('r.paid_at')},
+    'rewardType', r.reward_type, 'rewardDays', r.reward_days, 'rewardedAt', {_ms('r.rewarded_at')})"""
+
+
+def admin_list_referrals(email=None):
+    """Bindings newest first, as invitee or inviter of `email` if given."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select coalesce(json_agg({_REFERRAL_JSON} order by r.bound_at desc), '[]'::json) as referrals
+            from billing.referrals r
+            where %(email)s::text is null or r.invitee_email = %(email)s or r.inviter_email = %(email)s""",
+            {'email': email}).fetchone()['referrals']
+
+
+def admin_list_inviters():
+    """One row per invite code: who owns it, how many bound it, paid and what it earned."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select c.email, c.code, {_ms('c.created_at')} as created_at,
+                   count(r.invitee_email) as invited, count(r.paid_at) as paid,
+                   coalesce(sum(r.reward_days) filter (where r.reward_type = 'membership'), 0) as membership_days,
+                   coalesce(sum(r.reward_days) filter (where r.reward_type = 'ai'), 0) as ai_days,
+                   coalesce(sum(r.paid_amount::numeric), 0)::text as revenue
+            from billing.invite_codes c
+            left join billing.referrals r on r.inviter_email = c.email
+            group by c.email, c.code, c.created_at
+            order by count(r.paid_at) desc, count(r.invitee_email) desc, c.created_at desc""").fetchall()
+
+
+def admin_list_referral_events(email=None, limit=200):
+    """Referral events newest first, for `email` as invitee or inviter if given."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select id, event, invitee_email, inviter_email, code, order_id, detail, {_ms('created_at')} as created_at
+            from billing.referral_events
+            where %(email)s::text is null or invitee_email = %(email)s or inviter_email = %(email)s
+            order by id desc limit %(limit)s""", {'email': email, 'limit': limit}).fetchall()
+
+
+def admin_billing_overview():
+    """Headline numbers for the admin billing page."""
+    with db.connection() as conn:
+        return conn.execute("""
+            select
+                (select count(*) from billing.zpay_orders where status = 'paid') as paid_orders,
+                (select coalesce(sum(amount::numeric), 0)::text from billing.zpay_orders where status = 'paid') as revenue,
+                (select count(*) from billing.invite_codes) as invite_codes,
+                (select count(*) from billing.referrals) as bindings,
+                (select count(*) from billing.referrals where paid_at is not null) as converted,
+                (select coalesce(sum(reward_days), 0) from billing.referrals where reward_type = 'membership') as membership_days,
+                (select coalesce(sum(reward_days), 0) from billing.referrals where reward_type = 'ai') as ai_days
+            """).fetchone()

@@ -25,7 +25,8 @@ login_model = auth_ns.model('Login', {
     'email': fields.String(required=True, description='Email'),
     'username': fields.String(required=True, description='Username'),
     'avatar': fields.String(required=True, description='User avatar URL'),
-    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en')
+    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en'),
+    'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 
 # Add new model for email check
@@ -55,7 +56,8 @@ user_info_model = auth_ns.model('UserInfo', {
     'email': fields.String(required=True, description='User email'),
     'avatar': fields.String(required=True, description='User avatar URL'),
     'username': fields.String(required=True, description='Username'),
-    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en')
+    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en'),
+    'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 
 
@@ -113,7 +115,7 @@ class Login(Resource):
             data = request.json or {}
             email = login_service.resolve_login_email(data)
             user_data = login_service.login(email, data.get('username'), data.get('avatar'),
-                                            data.get('explanation_language'))
+                                            data.get('explanation_language'), data.get('invite_code'))
             return _with_tokens({"message": "Login successful", "user": user_data}, email)
         except AuthError as e:
             return {"error": e.message}, e.status

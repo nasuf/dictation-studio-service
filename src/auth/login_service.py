@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from auth import repository
 from auth.errors import AuthError
 from auth.supabase import get_supabase_user_email
-from payments import plans
+from payments import plans, referrals
 from users import explanation_language
 from config import (SUPABASE_AUTH_REQUIRED, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT,
                     USER_PLAN_DEFAULT, USER_ROLE_DEFAULT)
@@ -68,7 +68,8 @@ def save_userinfo(email, data):
             'username': data['username'],
             'updated_at': _now_ms()
         })
-        return _with_plan(parse_user_data(repository.get_user(email)), email)
+        return _with_invite(_with_plan(parse_user_data(repository.get_user(email)), email),
+                            email, data.get('invite_code'), is_new=False)
 
     now = _now_ms()
     user_info = {
@@ -89,10 +90,11 @@ def save_userinfo(email, data):
     redis_data['dictation_config'] = USER_DICTATION_CONFIG_DEFAULT
     repository.save_user(email, redis_data)
     user_info[explanation_language.FIELD] = explanation_language.of_user(redis_data)
-    return plans.with_plan(user_info, plans.ensure_plan(email))
+    return _with_invite(plans.with_plan(user_info, plans.ensure_plan(email)), email, data.get('invite_code'),
+                        is_new=True)
 
 
-def login(email, username, avatar, picked_explanation_language=None):
+def login(email, username, avatar, picked_explanation_language=None, invite_code=None):
     """/auth/login: create the user with defaults, or update name and avatar keeping every other field.
     Returns the stored user info."""
     if not all([email, username, avatar]):
@@ -117,7 +119,17 @@ def login(email, username, avatar, picked_explanation_language=None):
         logger.info(f"Updating existing user: {email}")
 
     repository.save_user(email, user_data)
-    return _with_plan(parse_user_data(repository.get_user(email)), email)
+    return _with_invite(_with_plan(parse_user_data(repository.get_user(email)), email), email, invite_code,
+                        is_new=not existing_user)
+
+
+def _with_invite(user_info, email, invite_code, is_new):
+    """Apply the invite code sent with the login (from sign-up or an invite link); the outcome goes back
+    as user_info['invite'] so the page can say whether it applied. A bad code never blocks the login."""
+    result = referrals.bind_at_login(email, invite_code, is_new)
+    if result is not None:
+        user_info['invite'] = result
+    return user_info
 
 
 def _with_plan(user_info, email):

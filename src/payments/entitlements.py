@@ -32,9 +32,13 @@ def _now_ms():
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
-def is_lifetime(plan):
-    expire_time = (plan or {}).get('expireTime')
+def is_lifetime_expiry(expire_time):
+    """Whether an expiry (ms) is a lifetime one, a century out."""
     return isinstance(expire_time, (int, float)) and expire_time > _now_ms() + LIFETIME_AFTER_MS
+
+
+def is_lifetime(plan):
+    return is_lifetime_expiry((plan or {}).get('expireTime'))
 
 
 def ai_expire_time(email):
@@ -61,8 +65,7 @@ def ai_access(email):
 
 
 def has_lifetime_ai(email):
-    expire_time = ai_expire_time(email)
-    return expire_time is not None and expire_time > _now_ms() + LIFETIME_AFTER_MS
+    return is_lifetime_expiry(ai_expire_time(email))
 
 
 def has_ai(email):

@@ -40,7 +40,7 @@ TEST_EMAIL = 'user@example.test'
 
 BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
                   'billing.entitlements, billing.entitlement_history, billing.ai_usage, billing.ai_video_unlocks, '
-                  'ai.video_insights')
+                  'billing.invite_codes, billing.referrals, billing.referral_events, ai.video_insights')
 
 
 @pytest.fixture(scope='session')

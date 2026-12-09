@@ -1,0 +1,262 @@
+"""Invite codes: binding, the first-order discount, the inviter's reward and the admin billing views."""
+import time
+
+from flask_jwt_extended import create_access_token
+
+from payments import entitlements, referrals, repository
+from payments import zpay_service as pz
+from conftest import TEST_EMAIL, get_plan, set_plan
+
+INVITER = 'inviter@example.test'
+ADMIN = 'admin@example.test'
+DAY_MS = 86400 * 1000
+
+
+def _headers(app, email):
+    with app.app_context():
+        return {'Authorization': 'Bearer ' + create_access_token(identity=email)}
+
+
+def _lifetime(email):
+    set_plan({'name': 'Premium', 'expireTime': int(time.time() * 1000) + 36500 * DAY_MS, 'isRecurring': False,
+              'status': 'active'}, email)
+
+
+def _products(client, headers):
+    return {(p['plan'], p['duration']): p for p in client.get('/zpay/products', headers=headers).json['products']}
+
+
+def _buy(client, headers, plan='Basic', duration=30):
+    resp = client.post('/zpay/create-order', headers=headers, json={'plan': plan, 'duration': duration,
+                                                                    'payType': 'alipay'})
+    assert resp.status_code == 200, resp.json
+    return resp.json['orderId'], resp.json['amount']
+
+
+def _pay(client, order_id, money):
+    params = {'pid': 'testpid', 'trade_no': f'T{order_id}', 'out_trade_no': order_id, 'type': 'alipay',
+              'name': 'n', 'money': money, 'trade_status': 'TRADE_SUCCESS', 'param': ''}
+    params['sign'] = pz.generate_zpay_signature(params, 'testkey')
+    params['sign_type'] = 'MD5'
+    assert client.get('/zpay/notify', query_string=params).data == b'success'
+
+
+def _events(email=TEST_EMAIL):
+    return [e['event'] for e in reversed(repository.admin_list_referral_events(email))]
+
+
+def test_codes_are_stable_readable_and_checked_case_insensitively(client, redis):
+    code = referrals.get_or_create_code(INVITER)
+    assert code == referrals.get_or_create_code(INVITER)
+    assert len(code) == 6 and not set(code) & set('01OI')
+    assert client.get('/payment/invite/check', query_string={'code': f' {code.lower()} '}).json == {
+        'valid': True, 'discount': '0.80'}
+    assert client.get('/payment/invite/check', query_string={'code': 'ZZZZZZ'}).json == {'valid': False}
+
+
+def test_bind_refuses_own_code_unknown_code_a_second_code_and_paid_accounts(app, client, redis, auth_headers):
+    own = referrals.get_or_create_code(TEST_EMAIL)
+    code = referrals.get_or_create_code(INVITER)
+    bind = lambda c: client.post('/payment/invite/bind', headers=auth_headers, json={'code': c})
+
+    assert bind(own).status_code == 400 and bind(own).json['reason'] == 'own_code'
+    assert bind('ZZZZZZ').status_code == 404
+    assert bind(code).json == {'code': code, 'discount': '0.80'}
+    assert bind(referrals.get_or_create_code('other@example.test')).status_code == 409
+    assert _events() == ['bind_rejected', 'bind_rejected', 'bound', 'bind_rejected']
+
+    # Someone who paid already gets no first-order discount
+    payer = _headers(app, 'payer@example.test')
+    order_id, amount = _buy(client, payer)
+    _pay(client, order_id, amount)
+    assert client.post('/payment/invite/bind', headers=payer, json={'code': code}).status_code == 409
+
+
+def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, redis, auth_headers):
+    code = referrals.get_or_create_code(INVITER)
+    referrals.bind(TEST_EMAIL, code, 'manual')
+
+    products = _products(client, auth_headers)
+    assert products[('Basic', 30)] == {**products[('Basic', 30)], 'price': '23.20', 'regularPrice': '29.00',
+                                       'discount': '0.80'}
+    assert products[('Premium', 365)]['price'] == '191.20'
+    # On top of the lifetime offer price
+    assert products[('Premium', 36500)]['price'] == '399.20' and products[('Premium', 36500)]['regularPrice'] == '499.00'
+
+    order_id, amount = _buy(client, auth_headers)
+    assert amount == '23.20'
+    _pay(client, order_id, amount)
+    assert get_plan()['name'] == 'Basic'
+    inviter_plan = get_plan(INVITER)
+    assert inviter_plan['name'] == 'Basic'
+    assert abs(inviter_plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
+    assert repository.get_plan_history(INVITER)[-1]['source'] == 'referral'
+
+    referral = repository.admin_list_referrals(TEST_EMAIL)[0]
+    assert referral['firstOrderId'] == order_id and referral['paidAmount'] == '23.20'
+    assert referral['regularAmount'] == '29.00' and referral['rewardType'] == 'membership'
+    assert referral['rewardDays'] == 30
+    assert _events() == ['bound', 'first_order_paid', 'rewarded']
+
+    # The discount was for the first order only
+    assert 'discount' not in _products(client, auth_headers)[('Basic', 30)]
+    # A repeated callback changes nothing
+    _pay(client, order_id, amount)
+    assert get_plan(INVITER)['expireTime'] == inviter_plan['expireTime']
+    assert _events() == ['bound', 'first_order_paid', 'rewarded']
+
+
+def test_a_paid_member_inviter_keeps_their_tier(client, redis, auth_headers):
+    set_plan({'name': 'Premium', 'expireTime': int(time.time() * 1000) + 10 * DAY_MS, 'isRecurring': False,
+              'status': 'active'}, INVITER)
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    order_id, amount = _buy(client, auth_headers)
+    _pay(client, order_id, amount)
+    plan = get_plan(INVITER)
+    assert plan['name'] == 'Premium'
+    assert abs(plan['expireTime'] - (time.time() * 1000 + 40 * DAY_MS)) < 60_000
+
+
+def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, redis, auth_headers):
+    _lifetime(INVITER)
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'signup')
+    products = _products(client, auth_headers)
+    assert products[('Basic', 30)]['price'] == '20.30'
+    assert products[('Premium', 36500)]['price'] == '349.30'
+
+    order_id, amount = _buy(client, auth_headers, 'Premium', 365)
+    assert amount == '167.30'
+    _pay(client, order_id, amount)
+    assert abs(entitlements.ai_expire_time(INVITER) - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
+    assert repository.admin_list_referrals(TEST_EMAIL)[0]['rewardType'] == 'ai'
+
+
+def test_a_lifetime_inviter_with_lifetime_ai_gets_no_reward(client, redis, auth_headers):
+    _lifetime(INVITER)
+    entitlements.grant_ai(INVITER, 36500, 'test')
+    ai_expire = entitlements.ai_expire_time(INVITER)
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    order_id, amount = _buy(client, auth_headers)
+    assert amount == '20.30'
+    _pay(client, order_id, amount)
+    assert entitlements.ai_expire_time(INVITER) == ai_expire
+    referral = repository.admin_list_referrals(TEST_EMAIL)[0]
+    assert referral['rewardType'] == 'none' and referral['rewardDays'] == 0
+
+
+def test_two_open_discounted_orders_reward_once(client, redis, auth_headers):
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    first, amount = _buy(client, auth_headers)
+    second, _ = _buy(client, auth_headers)
+    _pay(client, first, amount)
+    _pay(client, second, amount)
+    plan = get_plan(INVITER)
+    assert abs(plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
+    assert _events() == ['bound', 'first_order_paid', 'rewarded', 'extra_discounted_order']
+
+
+def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, monkeypatch):
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    order_id, amount = _buy(client, auth_headers)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('boom')
+    monkeypatch.setattr(referrals, 'update_user_plan', boom)
+    params = {'pid': 'testpid', 'trade_no': 'T', 'out_trade_no': order_id, 'type': 'alipay', 'name': 'n',
+              'money': amount, 'trade_status': 'TRADE_SUCCESS', 'param': ''}
+    params['sign'] = pz.generate_zpay_signature(params, 'testkey')
+    params['sign_type'] = 'MD5'
+    assert client.get('/zpay/notify', query_string=params).status_code == 500
+    assert repository.get_order(order_id)['status'] == 'pending'
+
+    monkeypatch.undo()
+    _pay(client, order_id, amount)
+    assert get_plan(INVITER)['name'] == 'Basic'
+    assert _events() == ['bound', 'first_order_paid', 'rewarded']
+
+
+def test_login_applies_an_invite_code_without_blocking_on_a_bad_one(redis):
+    from auth import login_service
+    code = referrals.get_or_create_code(INVITER)
+    user = login_service.login(TEST_EMAIL, 'u', 'a.png', invite_code=code)
+    assert user['invite'] == {'bound': True, 'code': code, 'discount': '0.80'}
+    assert repository.admin_list_referrals(TEST_EMAIL)[0]['bindSource'] == 'signup'
+
+    # The same code again at a later login (an email sign-up keeps it in its profile): nothing to tell
+    assert 'invite' not in login_service.login(TEST_EMAIL, 'u', 'a.png', invite_code=code.lower())
+    # Another code at a later login: refused, with the reason
+    again = login_service.login(TEST_EMAIL, 'u', 'a.png', invite_code=referrals.get_or_create_code('x@example.test'))
+    assert again['invite']['bound'] is False and again['invite']['reason'] == 'already_bound'
+
+    # Two first logins at once (the form and the session listener) both see a new user: the second has
+    # nothing to tell
+    twin = 'twin@example.test'
+    referrals.bind(twin, code, 'signup')
+    assert referrals.bind_at_login(twin, code, is_new=True) is None
+
+    other = login_service.login('new@example.test', 'n', 'a.png', invite_code='ZZZZZZ')
+    assert other['invite'] == {'bound': False, 'error': 'Invite code not found', 'reason': 'not_found'}
+    assert other['email'] == 'new@example.test'
+    assert 'invite' not in login_service.login('plain@example.test', 'p', 'a.png')
+
+
+def test_invite_summary(app, client, redis, auth_headers):
+    inviter = _headers(app, INVITER)
+    summary = client.get('/payment/invite', headers=inviter).json
+    assert summary['discount'] == '0.80' and summary['reward'] == 'membership' and summary['canApply']
+    referrals.bind(TEST_EMAIL, summary['code'], 'manual')
+    order_id, amount = _buy(client, auth_headers)
+    _pay(client, order_id, amount)
+
+    summary = client.get('/payment/invite', headers=inviter).json
+    assert (summary['invited'], summary['paid'], summary['membershipDays']) == (1, 1, 30)
+    mine = client.get('/payment/invite', headers=auth_headers).json
+    assert mine['applied'] == {'code': summary['code'], 'used': True, 'discount': None}
+    assert not mine['canApply']
+
+    _lifetime(INVITER)
+    summary = client.get('/payment/invite', headers=inviter).json
+    assert summary['discount'] == '0.70' and summary['reward'] == 'ai'
+
+
+def test_admin_billing_views(app, client, redis, auth_headers):
+    redis.hset(f'user:{ADMIN}', mapping={'role': 'Admin'})
+    redis.hset(f'user:{TEST_EMAIL}', mapping={'username': 'Tester'})
+    admin = _headers(app, ADMIN)
+    assert client.get('/payment/admin/orders', headers=auth_headers).status_code == 403
+
+    code = referrals.get_or_create_code(INVITER)
+    referrals.bind(TEST_EMAIL, code, 'manual')
+    order_id, amount = _buy(client, auth_headers)
+    _buy(client, _headers(app, 'pending@example.test'))
+    _pay(client, order_id, amount)
+
+    overview = client.get('/payment/admin/overview', headers=admin).json
+    assert overview['paid_orders'] == 1 and overview['revenue'] == '23.20'
+    assert (overview['bindings'], overview['converted'], overview['membership_days']) == (1, 1, 30)
+
+    orders = client.get('/payment/admin/orders', headers=admin, query_string={'status': 'paid'}).json
+    assert orders['total'] == 1 and orders['orders'][0]['orderId'] == order_id
+    assert orders['orders'][0]['username'] == 'Tester'
+    assert orders['orders'][0]['referral'] == {'inviter': INVITER, 'code': code, 'discount': '0.80',
+                                               'regularAmount': '29.00'}
+    assert 'payment_url' not in orders['orders'][0]
+    assert client.get('/payment/admin/orders', headers=admin).json['total'] == 2
+    assert client.get('/payment/admin/orders', headers=admin, query_string={'status': 'nope'}).status_code == 400
+
+    members = {m['email']: m for m in client.get('/payment/admin/members', headers=admin).json['members']}
+    assert members[TEST_EMAIL]['paidOrders'] == 1 and members[TEST_EMAIL]['paidTotal'] == '23.20'
+    assert members[INVITER]['lastSource'] == 'referral' and members[INVITER]['inviteCode'] == code
+
+    detail = client.get(f'/payment/admin/members/{INVITER}', headers=admin).json
+    assert detail['membership'] == 'active' and detail['planHistory'][0]['source'] == 'referral'
+    assert [r['invitee'] for r in detail['referrals']] == [TEST_EMAIL]
+    assert [e['event'] for e in detail['events']] == ['rewarded', 'first_order_paid', 'bound']
+
+    inviters = client.get('/payment/admin/inviters', headers=admin).json['inviters']
+    assert inviters[0] == {**inviters[0], 'email': INVITER, 'code': code, 'invited': 1, 'paid': 1,
+                           'membershipDays': 30, 'revenue': '23.20'}
+    referrals_list = client.get('/payment/admin/referrals', headers=admin).json['referrals']
+    assert referrals_list[0]['inviteeName'] == 'Tester'
+    events = client.get('/payment/admin/referral-events', headers=admin).json['events']
+    assert events[0]['event'] == 'rewarded' and events[0]['detail'] == {'rewardType': 'membership', 'rewardDays': 30}

@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import requests
 
 from config import ZPAY_KEY, ZPAY_NOTIFY_URL, ZPAY_PID, ZPAY_RETURN_URL
-from payments import entitlements, repository
+from payments import entitlements, referrals, repository
 from payments.errors import PaymentError
 from payments.plans import attach_plan, update_user_plan
 from payments.repository import PENDING_ORDER_EXPIRE_SECONDS
@@ -101,9 +101,26 @@ def release_order_lock(order_id: str, token: str):
     repository.release_order_lock(order_id, token)
 
 
-def products_for(user_email) -> list:
-    """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?}].
-    Lifetime members are sold the AI pack, and nothing once their AI is lifetime too."""
+def products_for(user_email, offer=None) -> list:
+    """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?, discount?}].
+    Lifetime members are sold the AI pack, and nothing once their AI is lifetime too. With an invite
+    code applied and nothing paid yet, every price is discounted (on top of any offer price)."""
+    offer = offer if offer is not None else referrals.offer_for(user_email)
+    products = _base_products(user_email)
+    if offer:
+        for product in products:
+            product.setdefault('regularPrice', product['price'])
+            product['price'] = referrals.discounted(product['price'], offer['discount'])
+            product['discount'] = str(offer['discount'])
+    return products
+
+
+def _undiscounted_price(user_email, plan_name, duration):
+    """The price without the invite code discount (an offer price stays)."""
+    return next(p['price'] for p in _base_products(user_email) if p['plan'] == plan_name and p['duration'] == duration)
+
+
+def _base_products(user_email) -> list:
     promo = _now_ms() < LIFETIME_PROMO_ENDS_MS
     lifetime_offer = {'lifetime': True, 'endsAt': LIFETIME_PROMO_ENDS_MS}
     if entitlements.is_lifetime(repository.get_plan(user_email)):
@@ -152,7 +169,8 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
         raise PaymentError("Plan, duration, and payType are required", 400)
     if pay_type not in ZPAY_PAYMENT_TYPES:
         raise PaymentError("Invalid payment type", 400)
-    product = next((p for p in products_for(user_email) if p['plan'] == plan_name and p['duration'] == duration),
+    offer = referrals.offer_for(user_email)
+    product = next((p for p in products_for(user_email, offer) if p['plan'] == plan_name and p['duration'] == duration),
                    None)
     if not product:
         raise PaymentError("This plan is not available for your account", 400)
@@ -186,7 +204,12 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
         'payment_url': payment_url,
         'metadata': {
             'zpay_params': zpay_params,
-            'signature': signature
+            'signature': signature,
+            # The invite code discount this order was priced with, granted with it
+            **({'referral': {'inviter': offer['inviter'], 'code': offer['code'],
+                             'discount': str(offer['discount']),
+                             'regularAmount': _undiscounted_price(user_email, plan_name, duration)}}
+               if offer else {}),
         }
     }
     store_order(order_id, order_data)
@@ -207,6 +230,8 @@ def _grant_order(order_id, order_data) -> dict:
     ai_days = duration if plan_name == AI_PACK else LIFETIME_DAYS if (plan_name, duration) == LIFETIME_PLAN else 0
     if ai_days and not repository.entitlement_granted_by_order(order_id):
         granted['aiPackExpireTime'] = entitlements.grant_ai(email, ai_days, 'zpay_order', order_id=order_id)
+    # Bought with an invite code: the inviter's reward (once, however often this is retried)
+    referrals.complete_order(order_id, order_data)
     return granted
 
 

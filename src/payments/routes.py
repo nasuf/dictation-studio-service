@@ -1,4 +1,5 @@
-"""HTTP layer for /payment: Stripe checkout and membership verification codes."""
+"""HTTP layer for /payment: Stripe checkout, membership verification codes, invite codes and the admin
+billing views."""
 import logging
 
 import stripe
@@ -8,7 +9,7 @@ from flask_restx import Namespace, Resource, fields
 
 from config import VERIFICATION_CODE_EXPIRE_SECONDS
 from core.auth_helpers import admin_required
-from payments import codes, stripe_service
+from payments import admin_billing, codes, referrals, stripe_service
 from payments.codes import DURATION_MAPPING
 from payments.errors import PaymentError
 
@@ -294,3 +295,136 @@ class GenerateCustomVerificationCode(Resource):
         except Exception as e:
             logger.error(f"Error generating custom verification code: {str(e)}")
             return {"error": "An error occurred while generating custom verification code"}, 500
+
+
+# Invite codes
+
+@payment_ns.route('/invite')
+class Invite(Resource):
+    @jwt_required()
+    @payment_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """The user's invite code (created the first time), what it gives and earns, and the code applied
+        to their own account"""
+        try:
+            return referrals.summary_for(get_jwt_identity()), 200
+        except Exception as e:
+            logger.error(f"Error getting the invite summary: {type(e).__name__}")
+            return {"error": "An error occurred while getting your invite code"}, 500
+
+
+@payment_ns.route('/invite/check')
+class InviteCheck(Resource):
+    @payment_ns.doc(params={'code': 'The invite code'}, responses={200: 'Success', 500: 'Server Error'})
+    def get(self):
+        """Whether an invite code exists and the discount it gives (for the sign-up form, before login)"""
+        try:
+            return referrals.check_code(request.args.get('code')), 200
+        except Exception as e:
+            logger.error(f"Error checking an invite code: {type(e).__name__}")
+            return {"error": "An error occurred while checking the invite code"}, 500
+
+
+@payment_ns.route('/invite/bind')
+class InviteBind(Resource):
+    @jwt_required()
+    @payment_ns.expect(payment_ns.model('InviteBind', {
+        'code': fields.String(required=True, description='The invite code')
+    }))
+    @payment_ns.doc(responses={200: 'Success', 400: 'Own code', 401: 'Unauthorized', 404: 'Code not found',
+                               409: 'Already applied or already paid', 500: 'Server Error'})
+    def post(self):
+        """Apply an invite code to the user's account before their first payment"""
+        try:
+            return referrals.bind(get_jwt_identity(), (request.json or {}).get('code'), 'manual'), 200
+        except referrals.InviteError as e:
+            return {"error": e.message, "reason": e.reason}, e.status
+        except Exception as e:
+            logger.error(f"Error applying an invite code: {type(e).__name__}")
+            return {"error": "An error occurred while applying the invite code"}, 500
+
+
+# Admin billing views (read-only)
+
+def _admin_view(load):
+    try:
+        return load(), 200
+    except ValueError as e:
+        return {"error": str(e)}, 400
+    except Exception as e:
+        logger.error(f"Error loading an admin billing view: {type(e).__name__}: {e}")
+        return {"error": "An error occurred while loading billing data"}, 500
+
+
+@payment_ns.route('/admin/overview')
+class AdminBillingOverview(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self):
+        """Paid orders, revenue, invite codes, bindings, conversions and rewarded days"""
+        return _admin_view(admin_billing.overview)
+
+
+@payment_ns.route('/admin/orders')
+class AdminOrders(Resource):
+    @jwt_required()
+    @admin_required()
+    @payment_ns.doc(params={'status': 'pending, paid, failed or expired', 'email': 'Part of the email',
+                            'limit': 'Page size (max 200)', 'offset': 'Rows to skip'})
+    def get(self):
+        """ZPAY orders, newest first"""
+        args = request.args
+        return _admin_view(lambda: admin_billing.list_orders(args.get('status'), args.get('email'),
+                                                             args.get('limit', 50), args.get('offset', 0)))
+
+
+@payment_ns.route('/admin/members')
+class AdminMembers(Resource):
+    @jwt_required()
+    @admin_required()
+    @payment_ns.doc(params={'all': '1 to include Free users', 'email': 'Part of the email'})
+    def get(self):
+        """Users with a membership or an AI pack, with what they paid"""
+        args = request.args
+        return _admin_view(lambda: {"members": admin_billing.list_members(args.get('all') == '1',
+                                                                          args.get('email'))})
+
+
+@payment_ns.route('/admin/members/<string:email>')
+class AdminMemberDetail(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self, email):
+        """One user's plan, AI pack, plan and AI history, orders and referrals"""
+        return _admin_view(lambda: admin_billing.member_detail(email))
+
+
+@payment_ns.route('/admin/referrals')
+class AdminReferrals(Resource):
+    @jwt_required()
+    @admin_required()
+    @payment_ns.doc(params={'email': 'Only bindings with this user as invitee or inviter'})
+    def get(self):
+        """Every invite code binding, its first order and the inviter's reward"""
+        return _admin_view(lambda: {"referrals": admin_billing.list_referrals(request.args.get('email'))})
+
+
+@payment_ns.route('/admin/inviters')
+class AdminInviters(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self):
+        """Every invite code with its bindings, paying friends and rewards"""
+        return _admin_view(lambda: {"inviters": admin_billing.list_inviters()})
+
+
+@payment_ns.route('/admin/referral-events')
+class AdminReferralEvents(Resource):
+    @jwt_required()
+    @admin_required()
+    @payment_ns.doc(params={'email': 'Only events with this user', 'limit': 'Max events (500)'})
+    def get(self):
+        """The referral audit trail, newest first"""
+        args = request.args
+        return _admin_view(lambda: {"events": admin_billing.list_referral_events(args.get('email'),
+                                                                                 args.get('limit', 200))})
