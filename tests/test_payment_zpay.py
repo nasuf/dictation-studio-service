@@ -170,7 +170,7 @@ def _products(client, headers):
 def test_non_lifetime_users_can_buy_memberships_only(client, auth_headers, redis):
     products = _products(client, auth_headers)
     assert {k: p['price'] for k, p in products.items()} == {
-        ('Basic', 30): '29.00', ('Basic', 90): '69.00', ('Premium', 365): '239.00', ('Premium', 36500): '499.00'}
+        ('Basic', 30): '29.00', ('Basic', 90): '69.00', ('Premium', 365): '239.00', ('Premium', 36500): '369.00'}
     assert products[('Premium', 36500)]['lifetime'] and products[('Premium', 36500)]['endsAt'] == pz.LIFETIME_PROMO_ENDS_MS
     for plan, duration in (('AI', 30), ('Pro', 90), ('Basic', 365), ('Basic', 36500)):
         resp = client.post('/zpay/create-order', headers=auth_headers,
@@ -201,9 +201,9 @@ def test_lifetime_offer_includes_lifetime_ai(client, auth_headers, redis):
     set_plan({'name': 'Basic', 'expireTime': int(time.time() * 1000) + 10 * DAY_MS, 'isRecurring': False,
               'status': 'active'})
     order_id = _create(client, auth_headers, 'Premium', 36500)
-    assert order_field(order_id, 'amount') == '499.00'
-    assert _notify(client, order_id, '499.00').data == b'success'
-    assert _notify(client, order_id, '499.00').data == b'success'
+    assert order_field(order_id, 'amount') == '369.00'
+    assert _notify(client, order_id, '369.00').data == b'success'
+    assert _notify(client, order_id, '369.00').data == b'success'
     plan = get_plan()
     assert plan['name'] == 'Premium' and entitlements.is_lifetime(plan)
     assert entitlements.ai_access(TEST_EMAIL) == 'ai_pack' and entitlements.has_lifetime_ai(TEST_EMAIL)
@@ -216,10 +216,10 @@ def test_lifetime_offer_retry_grants_only_what_failed(client, auth_headers, redi
     from payments import entitlements
     order_id = _create(client, auth_headers, 'Premium', 36500)
     with mock.patch.object(pz.entitlements, 'grant_ai', side_effect=RuntimeError('boom')):
-        assert _notify(client, order_id, '499.00').status_code == 500
+        assert _notify(client, order_id, '369.00').status_code == 500
     assert _status(redis, order_id) == 'pending' and entitlements.is_lifetime(get_plan())
     expire_time = get_plan()['expireTime']
-    assert _notify(client, order_id, '499.00').data == b'success'
+    assert _notify(client, order_id, '369.00').data == b'success'
     # The plan wasn't extended a second time
     assert get_plan()['expireTime'] == expire_time
     assert entitlements.has_lifetime_ai(TEST_EMAIL)
@@ -230,10 +230,10 @@ def test_lifetime_member_buys_lifetime_ai(client, auth_headers, redis):
     from payments import entitlements
     set_plan(LIFETIME)
     products = _products(client, auth_headers)
-    assert products[('AI', 36500)]['price'] == '199.00' and products[('AI', 36500)]['lifetime']
+    assert products[('AI', 36500)]['price'] == '169.00' and products[('AI', 36500)]['lifetime']
     assert ('Premium', 36500) not in products
     order_id = _create(client, auth_headers, 'AI', 36500)
-    assert _notify(client, order_id, '199.00').data == b'success'
+    assert _notify(client, order_id, '169.00').data == b'success'
     assert entitlements.has_lifetime_ai(TEST_EMAIL)
     assert get_plan() == LIFETIME
     assert _products(client, auth_headers) == {}

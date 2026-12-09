@@ -46,8 +46,8 @@ MEMBERSHIP_PRODUCTS = {
 # AI, and for lifetime members (who have no AI) lifetime AI on its own
 LIFETIME_DAYS = 36500
 LIFETIME_PLAN = ('Premium', LIFETIME_DAYS)
-LIFETIME_PRICE = '499.00'
-LIFETIME_AI_PRICE = '199.00'
+LIFETIME_PRICE = '369.00'
+LIFETIME_AI_PRICE = '169.00'
 LIFETIME_PROMO_ENDS_MS = int(datetime(2027, 1, 1, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 AI_PACK = 'AI'
 AI_PACK_PRODUCTS = {
