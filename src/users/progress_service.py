@@ -85,18 +85,24 @@ def get_video_progress(user_email, channel_id, video_id):
 
 
 def get_channel_completion(user_email, channel_id):
-    """{video_id: overallCompletion} for every video in the channel, 0 if not started."""
+    """({video_id: overallCompletion} for every video in the channel, 0 if not started,
+    [video_id] of the started ones). A video is started once it has a progress record, which
+    opening it on the quota creates at 0%."""
     if not repository.channel_exists(channel_id):
         raise UserError("Channel not found", 404)
     user_data = _require_user(user_email)
 
     dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
     channel_progress = {}
+    started = []
     for video_id in repository.iter_channel_video_ids(channel_id):
-        channel_progress[video_id] = dictation_progress.get(f"{channel_id}:{video_id}", {}).get('overallCompletion', 0)
+        record = dictation_progress.get(f"{channel_id}:{video_id}")
+        channel_progress[video_id] = (record or {}).get('overallCompletion', 0)
+        if record is not None:
+            started.append(video_id)
 
     logger.info(f"Retrieved dictation progress for user: {user_email}, channel: {channel_id}")
-    return channel_progress
+    return channel_progress, started
 
 
 def get_started_channel_progress(user_email, channel_id):
@@ -112,14 +118,12 @@ def get_started_channel_progress(user_email, channel_id):
 
 
 def get_all_progress(user_email):
-    """Every video with typed input, joined with channel and video details."""
+    """Every started video, joined with channel and video details. That includes videos opened on
+    the quota and not typed in yet, so the user can see which ones they already have."""
     user_data = _require_user(user_email)
 
     all_progress = []
     for key, value in json.loads(user_data.get('dictation_progress', '{}')).items():
-        # value['userInput'] could be {}, if so then skip it
-        if not value.get('userInput'):
-            continue
         channel_id, video_id = key.split(':')
 
         channel_info = repository.get_channel(channel_id)

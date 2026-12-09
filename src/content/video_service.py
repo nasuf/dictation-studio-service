@@ -357,9 +357,10 @@ LIBRARY_PAGE_MAX = 60
 def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0, limit=24):
     """One page of the public videos of every public channel, without transcripts.
 
-    `progress` is the user's {"<channel_id>:<video_id>": completion}. Sorts: recent (newest first),
-    channel (by channel name, newest first within it), difficulty (easiest first, ungraded last),
-    progress (furthest along first, untouched last). Returns {videos, total, next_offset}.
+    `progress` is the user's {"<channel_id>:<video_id>": completion}, with an entry for every started
+    video (opened on the quota counts, at 0%). Sorts: recent (newest first), channel (by channel name,
+    newest first within it), difficulty (easiest first, ungraded last), progress (furthest along first,
+    then started at 0%, untouched last). Returns {videos, total, next_offset}.
     """
     if sort not in LIBRARY_SORTS:
         raise ContentError(f"Invalid sort. Use one of: {', '.join(LIBRARY_SORTS)}", 400)
@@ -377,7 +378,9 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
             video['channel_id'] = channel_id
             video['channel_name'] = channel.get('name', channel_id)
             video['channel_image_url'] = channel.get('image_url', '')
-            video['progress'] = progress.get(f"{channel_id}:{video['video_id']}", 0)
+            key = f"{channel_id}:{video['video_id']}"
+            video['progress'] = progress.get(key, 0)
+            video['started'] = key in progress
             videos.append(video)
 
     def added(video):
@@ -390,7 +393,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
     elif sort == 'difficulty':
         videos.sort(key=lambda v: (v['difficulty'] or {}).get('level') or 99)
     elif sort == 'progress':
-        videos.sort(key=lambda v: -v['progress'])
+        videos.sort(key=lambda v: (-v['progress'], not v['started']))
 
     page = videos[offset:offset + limit]
     next_offset = offset + len(page) if offset + len(page) < len(videos) else None

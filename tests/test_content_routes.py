@@ -245,11 +245,17 @@ def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redi
     assert recent['total'] == 2 and recent['next_offset'] is None
     assert 'transcript' not in recent['videos'][0]
     assert recent['videos'][1]['channel_name'] == 'One' and recent['videos'][1]['progress'] == 40
+    assert recent['videos'][1]['started'] is True and recent['videos'][0]['started'] is False
 
     by_channel = client.get('/service/videos', headers=user, query_string={'sort': 'channel'}).json
     assert [v['channel_name'] for v in by_channel['videos']] == ['Alpha', 'One']
     by_progress = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json
     assert by_progress['videos'][0]['video_id'] == VID
+    # Opened on the quota at 0% comes before untouched, though it is older
+    redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'userInput': {}, 'overallCompletion': 0}}))
+    opened = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json['videos']
+    assert [(v['video_id'], v['started']) for v in opened] == [(VID, True), ('vid00000003', False)]
+    redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'overallCompletion': 40}}))
 
     page = client.get('/service/videos', headers=user, query_string={'limit': 1}).json
     assert len(page['videos']) == 1 and page['next_offset'] == 1

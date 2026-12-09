@@ -104,8 +104,8 @@ class ChannelDictationProgress(Resource):
             channel_id = request.args.get('channelId')
             if not channel_id:
                 return {"error": "channelId is required"}, 400
-            progress = progress_service.get_channel_completion(get_jwt_identity(), channel_id)
-            return {"channelId": channel_id, "progress": progress}, 200
+            progress, started = progress_service.get_channel_completion(get_jwt_identity(), channel_id)
+            return {"channelId": channel_id, "progress": progress, "started": started}, 200
         except UserError as e:
             return _error(e)
         except Exception as e:

@@ -91,22 +91,28 @@ def test_channel_progress_endpoints(env, redis, resource_redis):
     client.post('/user/progress', headers=user, json=_progress(overallCompletion=70))
 
     by_query = client.get('/user/progress/channel', headers=user, query_string={'channelId': CH}).json
-    assert by_query == {'channelId': CH, 'progress': {VID: 70, 'vid00000002': 0}}
+    assert by_query == {'channelId': CH, 'progress': {VID: 70, 'vid00000002': 0}, 'started': [VID]}
     assert client.get('/user/progress/channel', headers=user, query_string={'channelId': 'nope'}).status_code == 404
 
     by_path = client.get(f'/user/progress/{CH}', headers=user).json
     assert by_path == {'channelId': CH, 'progress': [{'videoId': VID, 'overallCompletion': 70}]}
 
 
-def test_all_progress_skips_empty_input_and_unknown_videos(env, redis):
+def test_all_progress_lists_started_videos_and_skips_unknown_ones(env, redis, resource_redis):
     client, user, admin = env
+    resource_redis.hset(f'video:{CH}:vid00000008', mapping={'title': 'Opened', 'link': 'https://y/8'})
     redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({
         f'{CH}:{VID}': {'userInput': {'0': 'x'}, 'overallCompletion': 30},
         f'{CH}:vid00000009': {'userInput': {'0': 'x'}, 'overallCompletion': 10},
+        # Opened on the quota, nothing typed yet
         f'{CH}:vid00000008': {'userInput': {}, 'overallCompletion': 0},
     }))
-    expected = {'progress': [{'channelId': CH, 'channelName': 'Channel One', 'videoId': VID,
-                              'videoTitle': 'Video One', 'videoLink': 'https://y/1', 'overallCompletion': 30}]}
+    expected = {'progress': [
+        {'channelId': CH, 'channelName': 'Channel One', 'videoId': VID,
+         'videoTitle': 'Video One', 'videoLink': 'https://y/1', 'overallCompletion': 30},
+        {'channelId': CH, 'channelName': 'Channel One', 'videoId': 'vid00000008',
+         'videoTitle': 'Opened', 'videoLink': 'https://y/8', 'overallCompletion': 0},
+    ]}
     assert client.get('/user/all-progress', headers=user).json == expected
     assert client.get('/user/all-progress', headers=admin, query_string={'userEmail': EMAIL}).json == expected
     assert client.get('/user/all-progress', headers=user, query_string={'userEmail': ADMIN}).status_code == 403
