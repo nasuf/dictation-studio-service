@@ -159,6 +159,7 @@ class YouTubeVideoListByChannel(Resource):
             for video in videos:
                 video.pop('transcript', None)
                 video.pop('original_transcript', None)
+                video.pop('review_count', None)
         return {"channel_id": channel_id, "videos": videos}, 200
 
 def _user_progress(email):

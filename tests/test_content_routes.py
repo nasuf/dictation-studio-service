@@ -224,6 +224,36 @@ def test_mark_refined(env, resource_redis):
     assert client.get(f'/service/{CH}/nope/mark-refined', headers=user).status_code == 404
 
 
+def test_review_marks_save_list_and_clear_on_refined(env, resource_redis):
+    client, admin, user, _ = env
+    url = f'/service/{CH}/{VID}/review-marks'
+    assert client.get(url, headers=admin).json == {'marks': []}
+    marks = [{'start': 2.0, 'end': 3.0, 'kinds': ['time', 'bogus'], 'detail': 'off'},
+             {'start': 0.0, 'end': 1.0, 'kinds': ['missing'], 'detail': 'Whisper heard: x y'}]
+    saved = client.put(url, headers=admin, json={'marks': marks}).json['marks']
+    # Sorted by time, unknown kinds dropped
+    assert [m['start'] for m in saved] == [0.0, 2.0] and saved[1]['kinds'] == ['time']
+    assert client.get(url, headers=admin).json['marks'] == saved
+    assert client.get(url, headers=user).status_code == 403
+    assert client.put(url, headers=admin, json={'marks': [{'start': 'x', 'end': 1}]}).status_code == 400
+    assert client.put(url, headers=admin, json={'marks': [{'start': 1, 'end': 2, 'kinds': []}]}).status_code == 400
+    assert client.get(f'/service/{CH}/nope/review-marks', headers=admin).status_code == 404
+
+    # The admin video list counts them; users never see them
+    videos = {v['video_id']: v for v in client.get(f'/service/video-list/{CH}', headers=admin).json['videos']}
+    assert videos[VID]['review_count'] == 2 and 'review_marks' not in videos[VID]
+    assert 'review_count' not in videos[VID2]
+    for v in client.get(f'/service/video-list/{CH}', headers=user).json['videos']:
+        assert 'review_count' not in v and 'review_marks' not in v
+
+    # Marking it refined means it was checked
+    client.post(f'/service/{CH}/{VID}/mark-refined', headers=admin, json={'is_refined': True})
+    assert 'review_marks' not in _video(resource_redis)
+    client.put(url, headers=admin, json={'marks': saved})
+    client.put(url, headers=admin, json={'marks': []})
+    assert 'review_marks' not in _video(resource_redis)
+
+
 def test_youtube_transcript_download(env):
     client, admin, user, _ = env
     with mock.patch.object(transcript_routes, 'download_transcript_from_youtube_transcript_api', return_value=T1):

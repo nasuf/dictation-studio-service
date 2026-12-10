@@ -232,6 +232,38 @@ mark_video_refined_model = ns.model('MarkVideoRefined', {
     'is_refined': fields.Boolean(required=True, description='Whether the video transcript is marked as refined')
 })
 
+review_marks_model = ns.model('ReviewMarks', {
+    'marks': fields.List(fields.Raw, required=True,
+                         description='[{start, end, kinds, detail}]; an empty list removes them'),
+})
+
+
+@ns.route('/<string:channel_id>/<string:video_id>/review-marks')
+class VideoReviewMarks(Resource):
+    @jwt_required()
+    @admin_required()
+    @ns.doc(responses={200: 'Success', 401: 'Unauthorized Access', 403: 'Admins only', 404: 'Not Found'})
+    def get(self, channel_id, video_id):
+        """The places auto-refine wasn't sure of, for checking by hand"""
+        try:
+            return {"marks": transcript_service.get_review_marks(channel_id, video_id)}, 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+
+    @jwt_required()
+    @admin_required()
+    @ns.expect(review_marks_model)
+    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 403: 'Admins only',
+                       404: 'Not Found'})
+    def put(self, channel_id, video_id):
+        """Replace the video's review marks"""
+        try:
+            marks = transcript_service.save_review_marks(channel_id, video_id, (request.json or {}).get('marks'))
+            return {"marks": marks}, 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+
+
 @ns.route('/<string:channel_id>/transcript-filters')
 class TranscriptFilters(Resource):
     @jwt_required()

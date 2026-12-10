@@ -382,6 +382,8 @@ def mark_refined(channel_id, video_id, is_refined):
     repository.set_video_field(channel_id, video_id, 'is_refined', str(is_refined).lower())
     if is_refined:
         repository.set_video_field(channel_id, video_id, 'refined_at', _now_ms())
+        # Refined means reviewed: the places left to check are done
+        repository.delete_video_field(channel_id, video_id, 'review_marks')
     else:
         repository.delete_video_field(channel_id, video_id, 'refined_at')
     repository.set_video_field(channel_id, video_id, 'updated_at', _now_ms())
@@ -400,3 +402,41 @@ def get_refined_status(channel_id, video_id):
 
     refined_at = video_data.get('refined_at')
     return video_data.get('is_refined', 'false').lower() == 'true', int(refined_at) if refined_at else None
+
+
+# Review marks: the places auto-refine wasn't sure of, for an admin to check by hand.
+# Each is {start, end, kinds, detail}: anchored by time, so they still point at the right row after
+# rows are merged or split.
+
+REVIEW_KINDS = ('text', 'time', 'added', 'changed', 'dropped', 'missing')
+
+
+def get_review_marks(channel_id, video_id):
+    video_data = repository.get_video(channel_id, video_id)
+    if not video_data:
+        raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
+    return json.loads(video_data.get('review_marks') or '[]')
+
+
+def save_review_marks(channel_id, video_id, marks):
+    """Replace the video's marks (an empty list removes them). Returns the marks saved."""
+    if not repository.get_video(channel_id, video_id):
+        raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
+    if not isinstance(marks, list):
+        raise ContentError("marks must be a list", 400)
+    clean = []
+    for m in marks:
+        try:
+            start, end = float(m['start']), float(m['end'])
+        except (KeyError, TypeError, ValueError):
+            raise ContentError("Each mark needs a numeric start and end", 400)
+        kinds = [k for k in m.get('kinds') or [] if k in REVIEW_KINDS]
+        if not kinds or end < start:
+            raise ContentError(f"Invalid mark at {start}", 400)
+        clean.append({'start': start, 'end': end, 'kinds': kinds, 'detail': str(m.get('detail') or '')[:500]})
+    clean.sort(key=lambda m: m['start'])
+    if clean:
+        repository.set_video_field(channel_id, video_id, 'review_marks', json.dumps(clean, ensure_ascii=False))
+    else:
+        repository.delete_video_field(channel_id, video_id, 'review_marks')
+    return clean

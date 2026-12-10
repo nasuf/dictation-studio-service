@@ -325,6 +325,9 @@ def _decode_video(video_data):
     if 'updated_at' in video_data:
         video_data['updated_at'] = int(video_data['updated_at'])
     video_data['is_refined'] = video_data.get('is_refined', 'false').lower() == 'true'
+    # The admin video table shows how many places are left to check; the marks come from their own route
+    if 'review_marks' in video_data:
+        video_data['review_count'] = len(json.loads(video_data.pop('review_marks')))
     if 'refined_at' in video_data:
         video_data['refined_at'] = int(video_data['refined_at'])
     return video_data
@@ -375,6 +378,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
         for video in list_channel_videos(channel_id, VISIBILITY_PUBLIC):
             video.pop('transcript', None)
             video.pop('original_transcript', None)
+            video.pop('review_count', None)
             video['channel_id'] = channel_id
             video['channel_name'] = channel.get('name', channel_id)
             video['channel_image_url'] = channel.get('image_url', '')
