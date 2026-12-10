@@ -1,21 +1,36 @@
-"""Video difficulty level (1 easiest - 5 hardest) from the transcript, no AI involved.
+"""Video difficulty level (1 easiest - 5 hardest), no AI involved.
 
-Score = weighted speaking rate, sentence length and share of rare words, each scaled to [0, 1] over
-the range seen in our English videos (5th-95th percentile, December 2026). Only English for now.
+Four measures, each scaled to [0, 1] over the range seen in our English videos (5th-95th percentile,
+December 2026), weighted by how much they lowered our users' dictation accuracy:
+- words_per_sentence: how much one dictation step asks the learner to hold (the strongest effect)
+- wpm: speaking rate. From the audio when known (the video's audio_metrics, see jobs.regrade_difficulty:
+  words Whisper heard over the time they take, music and long silences left out). Otherwise the median
+  of the sentences' rates, scaled to the audio measure, so one pause or song doesn't slow a whole video
+- rare_ratio: share of rare words, names left out
+- clarity: share of the words Whisper heard (accent, noise, overlapping voices, music); unknown is typical
+The level cutoffs split our videos' scores into fifths. Only English for now.
 """
 import hashlib
 import json
 import re
+import statistics
 
 from wordfreq import zipf_frequency
 
-VERSION = 1
+VERSION = 2
 WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 # Below this Zipf frequency a word is rare for a learner (vocabulary=3.8, syllable=3.3)
 RARE_ZIPF = 3.5
-RANGES = {'wpm': (120, 200), 'words_per_sentence': (11.5, 19.5), 'rare_ratio': (0.015, 0.09)}
-WEIGHTS = {'wpm': 0.35, 'words_per_sentence': 0.25, 'rare_ratio': 0.40}
-LEVEL_CUTOFFS = (0.25, 0.42, 0.58, 0.75)
+# (easiest, hardest): clarity runs backwards, a higher share heard is easier
+RANGES = {'words_per_sentence': (11.5, 18.5), 'wpm': (137, 202), 'rare_ratio': (0.013, 0.09),
+          'clarity': (0.997, 0.957)}
+WEIGHTS = {'words_per_sentence': 0.35, 'wpm': 0.30, 'rare_ratio': 0.20, 'clarity': 0.15}
+LEVEL_CUTOFFS = (0.334, 0.405, 0.466, 0.573)
+# The median sentence rate of a transcript times this is about the rate measured on the audio
+TEXT_TO_AUDIO_WPM = 1.04
+TYPICAL_CLARITY = 0.985
+# A sentence's own rate needs enough words and time to mean anything
+RATE_MIN_WORDS, RATE_MIN_SECONDS = 4, 0.5
 MIN_WORDS = 30
 
 
@@ -25,53 +40,72 @@ def transcript_hash(transcript_json):
 
 def _features(transcript):
     words = content_words = rare = sentences = 0
-    speech_seconds = 0.0
+    rates = []
     for item in transcript:
         found = WORD.findall(item.get('transcript', ''))
         if not found:
             continue
         sentences += 1
         words += len(found)
-        speech_seconds += max(0.0, float(item.get('end', 0)) - float(item.get('start', 0)))
+        seconds = float(item.get('end', 0)) - float(item.get('start', 0))
+        if len(found) >= RATE_MIN_WORDS and seconds >= RATE_MIN_SECONDS:
+            rates.append(len(found) / seconds * 60)
         for i, word in enumerate(found):
             if i > 0 and word[0].isupper():  # most likely a name
                 continue
             content_words += 1
             if zipf_frequency(word.lower(), 'en') < RARE_ZIPF:
                 rare += 1
-    if words < MIN_WORDS or speech_seconds <= 0 or not content_words:
+    if words < MIN_WORDS or not rates or not content_words:
         return None
-    return {'wpm': words / speech_seconds * 60, 'words_per_sentence': words / sentences,
+    return {'text_wpm': statistics.median(rates), 'words_per_sentence': words / sentences,
             'rare_ratio': rare / content_words}
 
 
-def grade(transcript, language):
-    """{level, wpm, words_per_sentence, rare_ratio} or None if the video can't be graded."""
+def _scaled(value, low, high):
+    return min(1.0, max(0.0, (value - low) / (high - low)))
+
+
+def grade(transcript, language, audio=None):
+    """{level, score, wpm, words_per_sentence, rare_ratio, clarity, from_audio} or None if the video
+    can't be graded. audio: {wpm, clarity} measured on the video's audio, if known."""
     if language != 'en':
         return None
     features = _features(transcript)
     if not features:
         return None
-    score = sum(WEIGHTS[k] * min(1.0, max(0.0, (features[k] - lo) / (hi - lo))) for k, (lo, hi) in RANGES.items())
-    return {'level': 1 + sum(score >= cutoff for cutoff in LEVEL_CUTOFFS),
-            'wpm': round(features['wpm']), 'words_per_sentence': round(features['words_per_sentence'], 1),
-            'rare_ratio': round(features['rare_ratio'], 3)}
+    audio_wpm, clarity = (audio.get('wpm'), audio.get('clarity')) if audio else (None, None)
+    from_audio = bool(audio_wpm and clarity)
+    measures = {'words_per_sentence': features['words_per_sentence'], 'rare_ratio': features['rare_ratio'],
+                'wpm': audio_wpm if audio_wpm and clarity else features['text_wpm'] * TEXT_TO_AUDIO_WPM,
+                'clarity': clarity if audio_wpm and clarity else TYPICAL_CLARITY}
+    score = sum(WEIGHTS[k] * _scaled(measures[k], *RANGES[k]) for k in WEIGHTS)
+    return {'level': 1 + sum(score >= cutoff for cutoff in LEVEL_CUTOFFS), 'score': round(score, 3),
+            'wpm': round(measures['wpm']), 'words_per_sentence': round(measures['words_per_sentence'], 1),
+            'rare_ratio': round(measures['rare_ratio'], 3),
+            'clarity': round(measures['clarity'], 3) if from_audio else None, 'from_audio': from_audio}
 
 
 def cached_grade(video_data, language):
     """(grade or None, new 'difficulty' field value or None if the stored one is still current).
 
-    The stored value remembers the transcript hash and VERSION, so edits and threshold changes regrade.
+    The stored value remembers VERSION and the hashes of the transcript and the audio metrics, so
+    edits, new audio metrics and threshold changes regrade.
     """
     transcript_json = video_data.get('transcript')
     if not transcript_json:
         return None, None
-    key = f"{VERSION}:{language}:{transcript_hash(transcript_json)}"
+    audio_json = video_data.get('audio_metrics') or ''
+    key = f"{VERSION}:{language}:{transcript_hash(transcript_json)}:{transcript_hash(audio_json) if audio_json else '-'}"
     try:
         stored = json.loads(video_data.get('difficulty') or 'null')
     except json.JSONDecodeError:
         stored = None
     if isinstance(stored, dict) and stored.get('key') == key:
         return stored.get('grade'), None
-    result = grade(json.loads(transcript_json), language)
+    try:
+        audio = json.loads(audio_json) if audio_json else None
+    except json.JSONDecodeError:
+        audio = None
+    result = grade(json.loads(transcript_json), language, audio if isinstance(audio, dict) else None)
     return result, json.dumps({'key': key, 'grade': result})

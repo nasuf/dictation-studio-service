@@ -49,7 +49,7 @@ def _add_video(resource_redis, channel_id, video_id, level=None, visibility='pub
         'transcript': json.dumps(transcript), 'created_at': updated_at, 'updated_at': updated_at})
 
 
-def _fake_grade(transcript, language):
+def _fake_grade(transcript, language, audio=None):
     level = transcript[0]['transcript'].split()[-1]
     return None if level == 'None' else {'level': int(level), 'wpm': 150, 'words_per_sentence': 12, 'rare_ratio': 0.02}
 
