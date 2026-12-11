@@ -1,4 +1,6 @@
-"""POST /ai/voice-token: quota check, one use per token, DashScope failures."""
+"""POST /ai/voice-token: quota check, one use per token, the shared token renewed in the background,
+DashScope failures."""
+import json
 import time
 from unittest import mock
 
@@ -19,9 +21,10 @@ EMAIL = 'a@x'
 @pytest.fixture
 def env(redis, monkeypatch):
     monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-test')
-    monkeypatch.setattr(tokens, '_cache', {'token': None, 'expires_at': 0})
-    # No background renewal thread in tests (test_renewal_* drive it directly)
-    monkeypatch.setattr(tokens, '_refresher', {'started': True})
+    # No renewal thread in tests: renewals run inline, and test_renewal_* drive them directly
+    monkeypatch.setattr(tokens, '_renewal', {'started': True})
+    monkeypatch.setattr(tokens, '_spawn', lambda work: work())
+    monkeypatch.setattr(tokens, 'WAIT_S', 0.3)
     flask_app = Flask(__name__)
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
@@ -32,11 +35,15 @@ def env(redis, monkeypatch):
     return flask_app.test_client(), headers
 
 
-def _response(token='st-abc', ttl=120):
+def _response(token='st-abc', ttl=tokens.TOKEN_TTL_S):
     resp = mock.Mock(status_code=200)
     resp.raise_for_status.return_value = None
     resp.json.return_value = {'token': token, 'expires_at': int(time.time()) + ttl}
     return resp
+
+
+def _store(redis, token, ttl):
+    redis.set(tokens.REDIS_KEY, json.dumps({'token': token, 'expires_at': int(time.time()) + ttl}))
 
 
 def test_token_counts_one_use_until_the_trial_is_used_up(env):
@@ -52,9 +59,10 @@ def test_token_counts_one_use_until_the_trial_is_used_up(env):
             assert body['quota']['used'] == i + 1
         resp = client.post('/ai/voice-token', headers=headers)
     assert resp.status_code == 403 and resp.get_json()['quota']['canProceed'] is False
-    # The token is shared until it is close to expiring
+    # One token is shared until it is due for renewal
     assert post.call_count == 1
     assert post.call_args.kwargs['headers'] == {'Authorization': 'Bearer sk-test'}
+    assert post.call_args.kwargs['params'] == {'expire_in_seconds': tokens.TOKEN_TTL_S}
 
 
 def test_full_access_gets_the_monthly_limit(env):
@@ -65,24 +73,58 @@ def test_full_access_gets_the_monthly_limit(env):
     assert quota['period'] == 'month' and quota['limit'] == entitlements.AI_LIMITS['shadowing'][1]
 
 
-def test_dashscope_failure_is_retried_and_not_counted(env):
+def test_a_stored_token_is_handed_out_without_asking_dashscope(env, redis):
     client, headers = env
-    with mock.patch.object(tokens.requests, 'post', side_effect=[requests.Timeout(), _response()]):
-        assert client.post('/ai/voice-token', headers=headers).status_code == 200
-    tokens._cache.update(token=None, expires_at=0)
-    with mock.patch.object(tokens.requests, 'post', side_effect=requests.Timeout()) as post:
+    _store(redis, 'st-shared', 900)
+    with mock.patch.object(tokens.requests, 'post') as post:
+        assert client.post('/ai/voice-token', headers=headers).get_json()['token'] == 'st-shared'
+    assert post.call_count == 0
+
+
+def test_no_token_and_dashscope_down_fails_fast_and_is_not_counted(env):
+    client, headers = env
+    with mock.patch.object(tokens.requests, 'post', side_effect=requests.Timeout()):
+        started = time.time()
         assert client.post('/ai/voice-token', headers=headers).status_code == 503
-    assert post.call_count == tokens.ATTEMPTS
-    assert entitlements.ai_quota(EMAIL, 'shadowing')['used'] == 1
+    assert time.time() - started < 5
+    assert entitlements.ai_quota(EMAIL, 'shadowing')['used'] == 0
 
 
-
-def test_token_close_to_expiry_is_replaced(env):
+def test_a_token_about_to_expire_is_not_handed_out(env, redis):
     client, headers = env
-    with mock.patch.object(tokens.requests, 'post', side_effect=[_response('st-1', ttl=20), _response('st-2')]):
-        first = client.post('/ai/voice-token', headers=headers).get_json()['token']
-        second = client.post('/ai/voice-token', headers=headers).get_json()['token']
-    assert (first, second) == ('st-1', 'st-2')
+    _store(redis, 'st-old', tokens.MIN_REMAINING_S - 5)
+    with mock.patch.object(tokens.requests, 'post', return_value=_response('st-new')):
+        assert client.post('/ai/voice-token', headers=headers).get_json()['token'] == 'st-new'
+
+
+def test_renewal_waits_until_the_token_is_due(env, redis):
+    _store(redis, 'st-old', tokens.REFRESH_AHEAD_S + 100)
+    with mock.patch.object(tokens.requests, 'post') as post:
+        wait = tokens._renew_if_due()
+    assert post.call_count == 0 and 95 <= wait <= 100
+
+    _store(redis, 'st-old', tokens.REFRESH_AHEAD_S - 10)
+    with mock.patch.object(tokens.requests, 'post', return_value=_response('st-new')):
+        wait = tokens._renew_if_due()
+    assert tokens._stored()[0] == 'st-new'
+    assert tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S - 5 <= wait <= tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S
+    assert redis.get(tokens.LOCK_KEY) is None
+
+
+def test_a_failed_renewal_keeps_the_old_token_and_retries_soon(env, redis):
+    client, headers = env
+    _store(redis, 'st-old', 600)
+    with mock.patch.object(tokens.requests, 'post', side_effect=requests.ConnectionError()):
+        assert tokens._renew_if_due() == tokens.RETRY_S
+        assert client.post('/ai/voice-token', headers=headers).get_json()['token'] == 'st-old'
+    assert redis.get(tokens.LOCK_KEY) is None
+
+
+def test_only_one_worker_renews_at_a_time(env, redis):
+    redis.set(tokens.LOCK_KEY, 'other', ex=60)
+    with mock.patch.object(tokens.requests, 'post') as post:
+        assert tokens._renew_if_due() == tokens.RETRY_S
+    assert post.call_count == 0
 
 
 def test_quota_reads_without_using_any(env):
@@ -94,24 +136,3 @@ def test_quota_reads_without_using_any(env):
         client.post('/ai/voice-token', headers=headers)
     assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
     assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
-
-
-def test_renewal_replaces_the_token_before_it_expires(env):
-    tokens._cache.update(token='st-old', expires_at=int(time.time()) + tokens.REFRESH_AHEAD_S + 100)
-    with mock.patch.object(tokens.requests, 'post') as post:
-        wait = tokens._refresh_once()
-    assert post.call_count == 0 and 95 <= wait <= 100
-    tokens._cache.update(expires_at=int(time.time()) + tokens.REFRESH_AHEAD_S - 10)
-    with mock.patch.object(tokens.requests, 'post', return_value=_response('st-new', ttl=tokens.TOKEN_TTL_S)):
-        wait = tokens._refresh_once()
-    assert tokens._cache['token'] == 'st-new'
-    assert tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S - 5 <= wait <= tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S
-
-
-def test_a_failed_renewal_keeps_the_old_token_and_retries_soon(env):
-    client, headers = env
-    tokens._cache.update(token='st-old', expires_at=int(time.time()) + 120)
-    with mock.patch.object(tokens.requests, 'post', side_effect=requests.ConnectionError()):
-        assert tokens._refresh_once() == tokens.RETRY_S
-        # The old token is still handed out meanwhile, without waiting on DashScope
-        assert client.post('/ai/voice-token', headers=headers).get_json()['token'] == 'st-old'

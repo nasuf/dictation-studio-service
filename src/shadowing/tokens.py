@@ -3,31 +3,44 @@
 Relaying audio through the US server added seconds of delay, so the browser connects to DashScope
 itself with a temporary token. Each token is one use of the 'shadowing' quota, and the browser
 uses it for one utterance. The real API key never leaves the server.
+
+The link from the VPS to Beijing is unreliable: a token request often stalls in the TLS handshake for
+10-15 s, and most attempts with a short timeout fail. So one token, shared by every worker through
+Redis, is renewed in the background long before it expires, and a user's request only reads it.
+Only when there is none at all (the first start, or Beijing unreachable for twenty minutes) does a
+request wait, and never longer than WAIT_S, well inside gunicorn's 30 s worker timeout.
 """
+import json
 import logging
 import os
+import random
 import threading
 import time
 
 import requests
 
+from core.redis_manager import RedisManager
 from payments import entitlements
 from shadowing.upstream import MODEL, URL as REALTIME_URL
 
 logger = logging.getLogger(__name__)
 
 TOKEN_URL = 'https://dashscope.aliyuncs.com/api/v1/tokens'
-# A token only has to be valid when the browser opens its websocket; an open session outlives it.
-# The link from the US server to Beijing is unreliable (connecting has taken 1-12 s, with packet
-# loss), so a shared token is kept ready and renewed in the background REFRESH_AHEAD_S before it
-# expires: a user's request only waits for DashScope when no token is ready at all.
-TOKEN_TTL_S = 600
-REFRESH_AHEAD_S = 240
-MIN_REMAINING_S = 30
-# After a failed background renewal, try again this soon
+# The longest DashScope allows
+TOKEN_TTL_S = 1800
+# Renewal starts once this much is left, and retries every RETRY_S until it gets through
+REFRESH_AHEAD_S = 1200
 RETRY_S = 15
+# A token handed out must stay valid this long: the browser opens its websocket right away
+MIN_REMAINING_S = 60
+# Each attempt may take long, as it runs in the background (DNS gives four addresses, tried in turn)
+REQUEST_TIMEOUT = (10, 10)
+# A request finding no token waits this long for the renewal it started
+WAIT_S = 12
+REDIS_KEY = 'voice_token'
+LOCK_KEY = 'voice_token:renewing'
+LOCK_S = 60
 QUOTA_KIND = 'shadowing'
-ATTEMPTS = 2
 
 
 class TokenError(Exception):
@@ -36,6 +49,7 @@ class TokenError(Exception):
 
 def issue(email):
     """(credentials, quota). credentials is None when the quota is used up."""
+    start_renewal()
     status = entitlements.ai_quota(email, QUOTA_KIND)
     if not status['canProceed']:
         return None, status
@@ -46,66 +60,104 @@ def issue(email):
     return {'url': REALTIME_URL, 'model': MODEL, 'token': token, 'expiresAt': expires_at}, status
 
 
-_cache = {'token': None, 'expires_at': 0}
-_lock = threading.Lock()
-_refresher = {'started': False}
+def _redis():
+    return RedisManager.get_user_client()
+
+
+def _stored():
+    """(token, expires_at) from Redis, or None."""
+    raw = _redis().get(REDIS_KEY)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return data['token'], int(data['expires_at'])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _usable():
+    stored = _stored()
+    return stored if stored and stored[1] - time.time() > MIN_REMAINING_S else None
+
+
+def _spawn(work):
+    """Run work in the background (tests replace this to run it inline)."""
+    threading.Thread(target=work, daemon=True, name='voice-token-renewal').start()
 
 
 def _fetch_token():
-    with _lock:
-        if not (_cache['token'] and _cache['expires_at'] - time.time() > MIN_REMAINING_S):
-            token, expires_at = _request_token()
-            _cache.update(token=token, expires_at=expires_at)
-        _start_refresher()
-        return _cache['token'], _cache['expires_at']
+    token = _usable()
+    if token:
+        return token
+    _spawn(_renew_if_due)
+    deadline = time.time() + WAIT_S
+    while True:
+        token = _usable()
+        if token:
+            return token
+        if time.time() >= deadline:
+            raise TokenError('no token yet: DashScope unreachable')
+        time.sleep(0.25)
 
 
-def _refresh_once():
-    """Renew the shared token if it is close to expiring; returns how long to wait before checking again."""
-    wait = _cache['expires_at'] - REFRESH_AHEAD_S - time.time()
-    if wait > 0:
-        return wait
+def _renew_if_due():
+    """Renew the shared token when it is due and no other worker is renewing it. Returns how long to
+    wait before checking again."""
+    stored = _stored()
+    remaining = stored[1] - time.time() if stored else 0
+    if remaining > REFRESH_AHEAD_S:
+        return remaining - REFRESH_AHEAD_S
+    if not _redis().set(LOCK_KEY, os.getpid(), nx=True, ex=LOCK_S):
+        return RETRY_S
     try:
         token, expires_at = _request_token()
     except TokenError as e:
         logger.warning(f"Voice token renewal failed, retrying in {RETRY_S} s: {e}")
         return RETRY_S
-    with _lock:
-        _cache.update(token=token, expires_at=expires_at)
+    finally:
+        _redis().delete(LOCK_KEY)
+    _redis().set(REDIS_KEY, json.dumps({'token': token, 'expires_at': expires_at}),
+                 ex=max(1, int(expires_at - time.time())))
+    logger.info(f"Voice token renewed, valid for {int(expires_at - time.time())} s")
     return max(1, expires_at - REFRESH_AHEAD_S - time.time())
 
 
-def _refresh_loop():
+def _renewal_loop():
     while True:
         try:
-            time.sleep(_refresh_once())
+            wait = _renew_if_due()
         except Exception as e:
             logger.error(f"Voice token renewal crashed: {type(e).__name__}: {e}")
-            time.sleep(RETRY_S)
+            wait = RETRY_S
+        # Workers spread out, so they don't all try at the same moment
+        time.sleep(wait + random.uniform(0, 3))
 
 
-def _start_refresher():
-    """From the first voice-input request on, each worker keeps its token renewed (started lazily, after
-    gunicorn forks). Called with _lock held."""
-    if _refresher['started']:
-        return
-    _refresher['started'] = True
-    threading.Thread(target=_refresh_loop, daemon=True, name='voice-token-refresh').start()
+_renewal = {'started': False}
+_renewal_lock = threading.Lock()
+
+
+def start_renewal():
+    """Keep the shared token renewed from this process, from its first voice request on (the page asks
+    for the voice quota when it opens, before any answer)."""
+    with _renewal_lock:
+        if _renewal['started']:
+            return
+        _renewal['started'] = True
+    threading.Thread(target=_renewal_loop, daemon=True, name='voice-token-renewal-loop').start()
 
 
 def _request_token():
     api_key = os.environ.get('DASHSCOPE_API_KEY')
     if not api_key:
         raise TokenError('DASHSCOPE_API_KEY is not set')
-    for attempt in range(ATTEMPTS):
-        try:
-            resp = requests.post(TOKEN_URL, params={'expire_in_seconds': TOKEN_TTL_S},
-                                 headers={'Authorization': f'Bearer {api_key}'}, timeout=(5, 6))
-            resp.raise_for_status()
-            data = resp.json()
-            return data['token'], int(data.get('expires_at') or time.time() + TOKEN_TTL_S)
-        except (requests.RequestException, ValueError, KeyError) as e:
-            # A rejected key won't work on retry
-            status = getattr(getattr(e, 'response', None), 'status_code', None)
-            if status in (401, 403) or attempt == ATTEMPTS - 1:
-                raise TokenError(f'token request failed: {type(e).__name__} {status or ""}'.strip()) from e
+    try:
+        resp = requests.post(TOKEN_URL, params={'expire_in_seconds': TOKEN_TTL_S},
+                             headers={'Authorization': f'Bearer {api_key}'}, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json()
+        return data['token'], int(data.get('expires_at') or time.time() + TOKEN_TTL_S)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
+        raise TokenError(f'token request failed: {type(e).__name__} {status or ""}'.strip()) from e

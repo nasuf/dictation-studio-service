@@ -227,6 +227,8 @@ class VoiceQuota(Resource):
     def get(self):
         """The voice-input quota as it stands, without using any (shown before the first answer)."""
         try:
+            # The page asks for this when it opens: have a token ready by the first answer
+            tokens.start_renewal()
             return entitlements.ai_quota(get_jwt_identity(), tokens.QUOTA_KIND), 200
         except Exception as e:
             logger.error(f"Error getting the voice quota: {type(e).__name__}")
