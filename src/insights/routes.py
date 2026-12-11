@@ -6,7 +6,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from flask_restx import Namespace, Resource
 
 from content.errors import ContentError
-from insights import service
+from insights import semantic_service, service
 from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
@@ -126,6 +126,78 @@ class DictationSummaryQuota(Resource):
             return entitlements.ai_quota(get_jwt_identity(), service.SUMMARY_KIND), 200
         except Exception as e:
             logger.error(f"Error getting the summary quota: {type(e).__name__}")
+            return {"error": "An error occurred"}, 500
+
+
+def _semantic_error(e):
+    if isinstance(e, semantic_service.SemanticQuotaError):
+        return {"error": "Semantic dictation quota used up", "quota": e.quota}, 403
+    if isinstance(e, semantic_service.SemanticInputError):
+        return {"error": str(e)}, 400
+    if isinstance(e, ContentError):
+        return {"error": e.message}, e.status
+    logger.error(f"Semantic dictation error: {type(e).__name__}: {e}")
+    return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/semantic/<string:channel_id>/<string:video_id>')
+class SemanticSession(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found'})
+    def get(self, channel_id, video_id):
+        """The user's semantic dictation of a video: their retellings with the AI scores so far, the overall
+        summary, and the quota. Poll while an answer is 'scoring' or the summary is 'generating'."""
+        try:
+            return semantic_service.get_session(get_jwt_identity(), channel_id, video_id), 200
+        except Exception as e:
+            return _semantic_error(e)
+
+
+@ai_ns.route('/semantic/<string:channel_id>/<string:video_id>/answers')
+class SemanticAnswer(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 403: 'Quota used up',
+                          404: 'Video not found'})
+    def post(self, channel_id, video_id):
+        """Store the retelling of one sentence. Body: {index, retelling}. Every 5 waiting retellings are
+        scored in the background. Returns the session."""
+        body = request.get_json(silent=True) or {}
+        index, retelling = body.get('index'), body.get('retelling')
+        if not isinstance(index, int) or isinstance(index, bool) or not isinstance(retelling, str):
+            return {"error": "Expected 'index' to be an integer and 'retelling' a string"}, 400
+        try:
+            email = get_jwt_identity()
+            return semantic_service.save_answer(email, channel_id, video_id, index, retelling,
+                                                _explanation_language(email)), 200
+        except Exception as e:
+            return _semantic_error(e)
+
+
+@ai_ns.route('/semantic/<string:channel_id>/<string:video_id>/summary')
+class SemanticSummary(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 400: 'Too few sentences retold', 401: 'Unauthorized',
+                          403: 'Quota used up', 404: 'Video not found'})
+    def post(self, channel_id, video_id):
+        """Score the retellings left and write the overall summary in the background, in the user's
+        explanation language. Needs at least half the sentences retold. Returns the session."""
+        try:
+            email = get_jwt_identity()
+            return semantic_service.request_summary(email, channel_id, video_id, _explanation_language(email)), 200
+        except Exception as e:
+            return _semantic_error(e)
+
+
+@ai_ns.route('/semantic-quota')
+class SemanticQuota(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """The semantic dictation quota (videos per 30 days) as it stands, without using any."""
+        try:
+            return entitlements.ai_quota(get_jwt_identity(), semantic_service.QUOTA_KIND), 200
+        except Exception as e:
+            logger.error(f"Error getting the semantic quota: {type(e).__name__}")
             return {"error": "An error occurred"}, 500
 
 

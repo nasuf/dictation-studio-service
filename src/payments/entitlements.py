@@ -21,8 +21,10 @@ TRIAL_GLOSSARY_WORDS = 3        # explained words in the missed-words notebook
 AI_LIMITS = {
     'shadowing': (5, 1500),
     'dictation_summary': (3, 100),
+    # Videos practised in semantic dictation: the scoring and the overall summary count as one use
+    'semantic_dictation': (2, 100),
 }
-TRIAL_PER_30_DAYS = {'dictation_summary'}
+TRIAL_PER_30_DAYS = {'dictation_summary', 'semantic_dictation'}
 
 # Premium further out than this is a lifetime membership (lifetime codes add 36500 days)
 LIFETIME_AFTER_MS = 365 * 50 * 86400000

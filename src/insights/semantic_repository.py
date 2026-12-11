@@ -1,0 +1,143 @@
+"""Postgres access for semantic dictation (ai.semantic_sessions and ai.semantic_answers, migration 008).
+
+Scoring claims the unscored answers first (scoring_since), so two runs never score the same answer; its
+results only land while the answer still holds the retelling it scored. The overall summary is claimed
+the same way (summary_started_at), and only the claiming run may write it.
+"""
+from datetime import timedelta
+
+from psycopg.types.json import Jsonb
+
+from core import db
+
+# A claim older than this was interrupted (deploy, crash, timeout) and the answer may be claimed again
+STALE_CLAIM = timedelta(minutes=2)
+
+_KEY = "email = %(email)s and channel_id = %(channel)s and video_id = %(video)s"
+
+
+def _key(email, channel_id, video_id, **extra):
+    return {'email': email, 'channel': channel_id, 'video': video_id, **extra}
+
+
+def get_session(email, channel_id, video_id):
+    with db.connection() as conn:
+        return conn.execute(f"""select charged, summary_status, summary_started_at, summary, summary_scored,
+                                       summary_at, summary_started_at < now() - %(stale)s as summary_stale
+                                from ai.semantic_sessions where {_KEY}""",
+                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()
+
+
+def get_answers(email, channel_id, video_id):
+    """Every answer of the session, in sentence order."""
+    with db.connection() as conn:
+        return conn.execute(f"""select sentence_index, original, retelling, attempts, result,
+                                       scoring_since is not null and scoring_since >= now() - %(stale)s as scoring
+                                from ai.semantic_answers where {_KEY} order by sentence_index""",
+                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchall()
+
+
+def save_answer(email, channel_id, video_id, index, original, retelling, max_attempts):
+    """Store (or replace) the retelling of one sentence; a replaced one is scored again.
+    Returns the attempt number, or None when a scored sentence was answered max_attempts times already.
+    Replacing an answer not yet scored (or claimed for scoring) costs no attempt, and an unchanged
+    retelling keeps its score and attempt count."""
+    params = _key(email, channel_id, video_id, index=index, original=original, retelling=retelling,
+                  max=max_attempts)
+    with db.connection() as conn, conn.transaction():
+        conn.execute("""insert into ai.semantic_sessions (email, channel_id, video_id)
+                        values (%(email)s, %(channel)s, %(video)s) on conflict do nothing""", params)
+        row = conn.execute("""
+            insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling)
+            values (%(email)s, %(channel)s, %(video)s, %(index)s, %(original)s, %(retelling)s)
+            on conflict (email, channel_id, video_id, sentence_index) do update set
+                original = excluded.original, retelling = excluded.retelling,
+                attempts = ai.semantic_answers.attempts
+                           + (ai.semantic_answers.result is not null or ai.semantic_answers.scoring_since is not null)::int,
+                result = null, scoring_since = null, answered_at = now(), scored_at = null
+            where ai.semantic_answers.retelling is distinct from excluded.retelling
+              and (ai.semantic_answers.attempts < %(max)s
+                   or (ai.semantic_answers.result is null and ai.semantic_answers.scoring_since is null))
+            returning attempts""", params).fetchone()
+        if row:
+            return row['attempts']
+        current = conn.execute(f"""select attempts, retelling from ai.semantic_answers
+                                   where {_KEY} and sentence_index = %(index)s""", params).fetchone()
+        return current['attempts'] if current['retelling'] == retelling else None
+
+
+def count_pending(email, channel_id, video_id):
+    """Unscored answers no live run has claimed."""
+    with db.connection() as conn:
+        return conn.execute(f"""select count(*) as n from ai.semantic_answers
+                                where {_KEY} and result is null
+                                  and (scoring_since is null or scoring_since < now() - %(stale)s)""",
+                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()['n']
+
+
+def claim_pending(email, channel_id, video_id, limit):
+    """Claim up to `limit` unscored answers (the earliest sentences first) that no live request holds."""
+    with db.connection() as conn:
+        # Materialized, so the limit holds: a subquery in the where clause may be run more than once
+        return conn.execute(f"""
+            with picked as materialized (
+                select sentence_index from ai.semantic_answers
+                where {_KEY} and result is null
+                  and (scoring_since is null or scoring_since < now() - %(stale)s)
+                order by sentence_index limit %(limit)s
+                for update skip locked)
+            update ai.semantic_answers a set scoring_since = now() from picked
+            where a.email = %(email)s and a.channel_id = %(channel)s and a.video_id = %(video)s
+              and a.sentence_index = picked.sentence_index
+            returning a.sentence_index, a.original, a.retelling""",
+            _key(email, channel_id, video_id, limit=limit, stale=STALE_CLAIM)).fetchall()
+
+
+def save_result(email, channel_id, video_id, index, retelling, result):
+    """Store a score, unless the answer was replaced while it was being scored."""
+    with db.connection() as conn:
+        conn.execute(f"""update ai.semantic_answers set result = %(result)s, scoring_since = null, scored_at = now()
+                         where {_KEY} and sentence_index = %(index)s and retelling = %(retelling)s""",
+                     _key(email, channel_id, video_id, index=index, retelling=retelling, result=Jsonb(result)))
+
+
+def release(email, channel_id, video_id, indexes):
+    """Give back claims after a failed scoring, so the next request retries them."""
+    with db.connection() as conn:
+        conn.execute(f"""update ai.semantic_answers set scoring_since = null
+                         where {_KEY} and sentence_index = any(%(indexes)s) and result is null""",
+                     _key(email, channel_id, video_id, indexes=list(indexes)))
+
+
+def mark_charged(email, channel_id, video_id):
+    """True only for the request that marked the session charged (so the quota use is recorded once)."""
+    with db.connection() as conn:
+        row = conn.execute(f"""update ai.semantic_sessions set charged = true where {_KEY} and not charged
+                               returning 1 as marked""", _key(email, channel_id, video_id)).fetchone()
+    return row is not None
+
+
+def claim_summary(email, channel_id, video_id):
+    """started_at if this run may write the summary: none is being written, or that one stalled."""
+    with db.connection() as conn:
+        row = conn.execute(f"""
+            update ai.semantic_sessions set summary_status = 'generating', summary_started_at = now()
+            where {_KEY} and (summary_status is distinct from 'generating' or summary_started_at < now() - %(stale)s)
+            returning summary_started_at""", _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()
+    return row['summary_started_at'] if row else None
+
+
+def save_summary(email, channel_id, video_id, started_at, summary, scored):
+    with db.connection() as conn:
+        conn.execute(f"""update ai.semantic_sessions set summary_status = 'ready', summary = %(summary)s,
+                                summary_scored = %(scored)s, summary_at = now()
+                         where {_KEY} and summary_started_at = %(started)s""",
+                     _key(email, channel_id, video_id, summary=Jsonb(summary), scored=scored, started=started_at))
+
+
+def fail_summary(email, channel_id, video_id, started_at):
+    """Mark the summary failed; an earlier one stays readable."""
+    with db.connection() as conn:
+        conn.execute(f"""update ai.semantic_sessions set summary_status = 'failed'
+                         where {_KEY} and summary_started_at = %(started)s""",
+                     _key(email, channel_id, video_id, started=started_at))
