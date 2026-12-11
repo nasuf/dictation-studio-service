@@ -20,6 +20,8 @@ EMAIL = 'a@x'
 def env(redis, monkeypatch):
     monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-test')
     monkeypatch.setattr(tokens, '_cache', {'token': None, 'expires_at': 0})
+    # No background renewal thread in tests (test_renewal_* drive it directly)
+    monkeypatch.setattr(tokens, '_refresher', {'started': True})
     flask_app = Flask(__name__)
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
@@ -92,3 +94,24 @@ def test_quota_reads_without_using_any(env):
         client.post('/ai/voice-token', headers=headers)
     assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
     assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1
+
+
+def test_renewal_replaces_the_token_before_it_expires(env):
+    tokens._cache.update(token='st-old', expires_at=int(time.time()) + tokens.REFRESH_AHEAD_S + 100)
+    with mock.patch.object(tokens.requests, 'post') as post:
+        wait = tokens._refresh_once()
+    assert post.call_count == 0 and 95 <= wait <= 100
+    tokens._cache.update(expires_at=int(time.time()) + tokens.REFRESH_AHEAD_S - 10)
+    with mock.patch.object(tokens.requests, 'post', return_value=_response('st-new', ttl=tokens.TOKEN_TTL_S)):
+        wait = tokens._refresh_once()
+    assert tokens._cache['token'] == 'st-new'
+    assert tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S - 5 <= wait <= tokens.TOKEN_TTL_S - tokens.REFRESH_AHEAD_S
+
+
+def test_a_failed_renewal_keeps_the_old_token_and_retries_soon(env):
+    client, headers = env
+    tokens._cache.update(token='st-old', expires_at=int(time.time()) + 120)
+    with mock.patch.object(tokens.requests, 'post', side_effect=requests.ConnectionError()):
+        assert tokens._refresh_once() == tokens.RETRY_S
+        # The old token is still handed out meanwhile, without waiting on DashScope
+        assert client.post('/ai/voice-token', headers=headers).get_json()['token'] == 'st-old'
