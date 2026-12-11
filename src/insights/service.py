@@ -202,7 +202,7 @@ class SummaryQuotaError(Exception):
         self.quota = quota
 
 
-def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language):
+def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language, mistakes=None):
     """The AI-written summary of one attempt, counting one use of the dictation-summary quota.
     Raises SummaryQuotaError when the quota is used up."""
     video = content_repository.get_video(channel_id, video_id)
@@ -216,7 +216,11 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
     except json.JSONDecodeError:
         grade = None
     level = ((grade or {}).get('grade') or {}).get('level')
-    result = summary.generate_dictation_summary(video.get('title', ''), level, wrong, weak_points, ui_language)
+    mistakes = mistakes or {}
+    result = summary.generate_dictation_summary(video.get('title', ''), level, wrong, weak_points, ui_language,
+                                                left_out=mistakes.get('left_out'),
+                                                written_wrong=mistakes.get('written_wrong'),
+                                                weak_points_left_out=mistakes.get('weak_points_left_out'))
     entitlements.record_ai_usage(email, SUMMARY_KIND)
     quota = {**quota, 'used': quota['used'] + 1, 'canProceed': quota['used'] + 1 < quota['limit']}
     return {'summary': result['summary'], 'tips': result['tips'], 'encouragement': result['encouragement'],

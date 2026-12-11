@@ -87,6 +87,34 @@ def test_summary_is_written_in_the_explanation_language_and_counts_one_use(env, 
     assert 'English' in calls[2]['system']
 
 
+def test_summary_is_told_what_was_left_out_and_what_was_written_wrong(env, resource_redis, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    calls = []
+    monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={
+        'wrong': WRONG, 'weakPoints': {'functionWords': 3, 'wordEndings': 1},
+        'weakPointsLeftOut': {'functionWords': 3, 'wordEndings': 0, 'numbers': 2}, 'leftOut': 3, 'writtenWrong': 1})
+    assert resp.status_code == 200, resp.json
+    user = calls[0]['user']
+    assert 'Words left out (not heard): 3; words written but wrong: 1' in user
+    assert '3 (3 left out, 0 written wrong)' in user and '1 (0 left out, 1 written wrong)' in user
+    # A weak point not in the tally is ignored
+    assert 'numbers' not in user
+    assert 'do not walk through sentences' in calls[0]['system']
+
+
+def test_summary_works_without_the_left_out_counts(env, resource_redis, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    calls = []
+    monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
+                       json={'wrong': WRONG, 'weakPoints': {'wordEndings': 2}, 'leftOut': 'x'})
+    assert resp.status_code == 200, resp.json
+    assert 'Words left out' not in calls[0]['user'] and '- word endings such as -s, -ed, -ing: 2' in calls[0]['user']
+
+
 def test_trial_gets_three_summaries_per_30_days_and_ai_users_a_hundred(env, resource_redis, monkeypatch):
     client, headers = env
     _add_video(resource_redis, CH, VID, level=3)

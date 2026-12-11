@@ -85,7 +85,8 @@ class DictationSummary(Resource):
                           404: 'Video not found', 503: 'Unavailable'})
     def post(self, channel_id, video_id):
         """An AI-written summary of the user's attempt, in their explanation language. Counts one use.
-        Body: {wrong: [{correct, typed}], weakPoints: {key: count}}"""
+        Body: {wrong: [{correct, typed}], weakPoints: {key: count}, and optionally leftOut and writtenWrong
+        (word counts) and weakPointsLeftOut: {key: how many of its words were left out}}"""
         body = request.get_json(silent=True) or {}
         wrong, weak_points = body.get('wrong', []), body.get('weakPoints', {})
         if not isinstance(wrong, list) or not isinstance(weak_points, dict):
@@ -93,10 +94,16 @@ class DictationSummary(Resource):
         wrong = [{'correct': str(w.get('correct', ''))[:500], 'typed': str(w.get('typed', ''))[:500]}
                  for w in wrong if isinstance(w, dict)]
         weak_points = {str(k): v for k, v in weak_points.items() if isinstance(v, int) and v > 0}
+        counts = {name: body.get(field) for name, field in (('left_out', 'leftOut'), ('written_wrong', 'writtenWrong'))}
+        mistakes = {name: v for name, v in counts.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+        left_out_by = body.get('weakPointsLeftOut')
+        if isinstance(left_out_by, dict):
+            mistakes['weak_points_left_out'] = {str(k): v for k, v in left_out_by.items()
+                                                if str(k) in weak_points and isinstance(v, int) and v >= 0}
         try:
             email = get_jwt_identity()
             return service.summarize_dictation(email, channel_id, video_id, wrong, weak_points,
-                                               _explanation_language(email)), 200
+                                               _explanation_language(email), mistakes), 200
         except service.SummaryQuotaError as e:
             return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
         except ContentError as e:
