@@ -33,13 +33,15 @@ REFRESH_AHEAD_S = 1200
 RETRY_S = 15
 # A token handed out must stay valid this long: the browser opens its websocket right away
 MIN_REMAINING_S = 60
-# Each attempt may take long, as it runs in the background (DNS gives four addresses, tried in turn)
-REQUEST_TIMEOUT = (10, 10)
+# Each attempt may take long, as it runs in the background: a connection that gets through often
+# takes 20 s or more, and DNS gives four addresses, tried in turn
+REQUEST_TIMEOUT = (25, 25)
 # A request finding no token waits this long for the renewal it started
 WAIT_S = 12
 REDIS_KEY = 'voice_token'
 LOCK_KEY = 'voice_token:renewing'
-LOCK_S = 60
+# Longer than one attempt can take (four addresses at 25 s, then the read)
+LOCK_S = 150
 QUOTA_KIND = 'shadowing'
 
 
@@ -139,8 +141,8 @@ _renewal_lock = threading.Lock()
 
 
 def start_renewal():
-    """Keep the shared token renewed from this process, from its first voice request on (the page asks
-    for the voice quota when it opens, before any answer)."""
+    """Keep the shared token renewed from this process (started when the app loads, and again by any
+    voice request in case it wasn't)."""
     with _renewal_lock:
         if _renewal['started']:
             return

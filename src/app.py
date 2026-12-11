@@ -53,6 +53,11 @@ api.add_namespace(payment_ns, path='/dictation-studio/payment')
 api.add_namespace(payment_zpay_ns, path='/dictation-studio/payment/zpay')
 api.add_namespace(ai_ns, path='/dictation-studio/ai')
 
+# Each gunicorn worker loads the app after forking, so every worker keeps the voice token renewed
+if os.environ.get('DASHSCOPE_API_KEY') and 'pytest' not in sys.modules:
+    from shadowing import tokens
+    tokens.start_renewal()
+
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=4001, threaded=True)
