@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import VISIBILITY_ALL
 from content import repository as content_repository
+from content import tags
 from content.difficulty import transcript_hash
 from insights import generator, repository
 
@@ -55,6 +56,7 @@ def _generate_one(job, output_language):
     result = generator.generate(title, transcript, language, output_language)
     repository.save_insight(channel_id, video_id, current_hash, language, result['model'],
                             result['overview'], result['sentences'], result['usage'], output_language)
+    tags.tag_if_untagged(channel_id, video_id, title, result['overview'])
     missing = sum(1 for s in result['sentences'] if s is None)
     return {'video': f"{channel_id}/{video_id}", 'sentences': len(transcript), 'missing': missing, **result['usage']}
 

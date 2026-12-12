@@ -17,6 +17,7 @@ from functools import lru_cache
 
 from config import VISIBILITY_PUBLIC
 from content import repository as content_repository
+from content import tags
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 from insights import generator, repository, summary
@@ -67,6 +68,7 @@ def _generate(channel_id, video_id, out, started_at, title, transcript, language
         repository.finish_generation(channel_id, video_id, out, started_at, result['model'], result['overview'],
                                      result['sentences'], result['usage'])
         logger.info(f"Generated {out} insights for {channel_id}/{video_id}: {result['usage']}")
+        tags.tag_if_untagged(channel_id, video_id, title, result['overview'])
     except Exception as e:
         logger.error(f"Generating {out} insights for {channel_id}/{video_id} failed: {type(e).__name__}: {e}")
         repository.fail_generation(channel_id, video_id, out, started_at)

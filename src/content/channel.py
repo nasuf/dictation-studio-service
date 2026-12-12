@@ -174,7 +174,8 @@ def _user_progress(email):
 class LibraryVideos(Resource):
     @jwt_required(optional=True)
     @ns.doc(params={'language': 'Channel language, or all', 'sort': 'recent | channel | difficulty | progress',
-                    'offset': 'Start of the page', 'limit': 'Page size (at most 60)'})
+                    'offset': 'Start of the page', 'limit': 'Page size (at most 60)',
+                    'tags': 'Comma-separated topic tags: only videos with any of them'})
     def get(self):
         """A page of the public videos of every public channel, for the all-videos view. Open to signed-out visitors."""
         email = get_jwt_identity()
@@ -186,6 +187,7 @@ class LibraryVideos(Resource):
                 sort=request.args.get('sort', 'recent'),
                 offset=request.args.get('offset', 0, type=int),
                 limit=request.args.get('limit', 24, type=int),
+                tag_filter=[t for t in request.args.get('tags', '').split(',') if t],
             ), 200
         except ContentError as e:
             return {"error": e.message}, e.status
@@ -231,10 +233,11 @@ class YouTubeVideoUpdate(Resource):
         'title': fields.String(required=False, description='Updated video title'),
         'visibility': fields.String(required=False, description='Updated video visibility'),
         'link': fields.String(required=False, description='Updated video link'),
+        'tags': fields.List(fields.String, required=False, description='Topic tags (content/tags.py)'),
     }))
     @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 404: 'Not Found', 500: 'Server Error'})
     def put(self, channel_id, video_id):
-        """Update a specific video's attributes in a channel (title, visibility, and link, keep all other fields unchanged)"""
+        """Update a specific video's attributes in a channel (title, visibility, link and tags, keep all other fields unchanged)"""
         try:
             video_service.update_video(channel_id, video_id, request.json)
         except ContentError as e:

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
-from content import difficulty, repository
+from content import difficulty, repository, tags
 from content.errors import ContentError
 from content.transcript_utils import get_video_id, parse_srt_file
 from core.batch import run_video_batch
@@ -325,6 +325,7 @@ def _decode_video(video_data):
     if 'updated_at' in video_data:
         video_data['updated_at'] = int(video_data['updated_at'])
     video_data['is_refined'] = video_data.get('is_refined', 'false').lower() == 'true'
+    video_data['tags'] = tags.stored(video_data)
     # The admin video table shows how many places are left to check; the marks come from their own route
     if 'review_marks' in video_data:
         video_data['review_count'] = len(json.loads(video_data.pop('review_marks')))
@@ -357,14 +358,17 @@ LIBRARY_SORTS = ('recent', 'channel', 'difficulty', 'progress')
 LIBRARY_PAGE_MAX = 60
 
 
-def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0, limit=24, opened=None):
+def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0, limit=24, opened=None,
+                        tag_filter=()):
     """One page of the public videos of every public channel, without transcripts.
 
     `progress` is the user's {"<channel_id>:<video_id>": completion}, with an entry for every started
     video (opened on the quota counts, at 0%). `opened`: the keys of the videos a Free user has opened on
     the quota, the others being locked to them; None when every video is open. Sorts: recent (newest
     first), channel (by channel name, newest first within it), difficulty (easiest first, ungraded
-    last), progress (furthest along first; at 0% the ones already opened on the quota first, newest first). Returns {videos, total, next_offset}.
+    last), progress (furthest along first; at 0% the ones already opened on the quota first, newest first).
+    `tag_filter`: topic tags; when given, only videos with at least one of them. Returns {videos, total,
+    next_offset, tags}, tags being {tag: number of videos} in the language before the tag filter.
     """
     if sort not in LIBRARY_SORTS:
         raise ContentError(f"Invalid sort. Use one of: {', '.join(LIBRARY_SORTS)}", 400)
@@ -389,6 +393,14 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
             video['locked'] = opened is not None and key not in opened
             videos.append(video)
 
+    tag_counts = {}
+    for video in videos:
+        for tag in video['tags']:
+            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+    wanted = set(tag_filter or ())
+    if wanted:
+        videos = [v for v in videos if wanted.intersection(v['tags'])]
+
     def added(video):
         return video.get('updated_at') or video.get('created_at') or 0
 
@@ -403,7 +415,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
 
     page = videos[offset:offset + limit]
     next_offset = offset + len(page) if offset + len(page) < len(videos) else None
-    return {"videos": page, "total": len(videos), "next_offset": next_offset}
+    return {"videos": page, "total": len(videos), "next_offset": next_offset, "tags": tag_counts}
 
 
 RECOMMENDATIONS_PER_GROUP = 4
@@ -473,7 +485,7 @@ def delete_video(channel_id, video_id):
 
 
 def update_video(channel_id, video_id, data):
-    """Update title, visibility and link if given; every other field is kept."""
+    """Update title, visibility, link and topic tags if given; every other field is kept."""
     video_info = repository.get_video(channel_id, video_id)
     if not video_info:
         logger.warning(f"Video {video_id} not found in channel {channel_id}")
@@ -485,6 +497,10 @@ def update_video(channel_id, video_id, data):
     for field in ('title', 'visibility', 'link'):
         if data.get(field) is not None:
             video_info[field] = data[field]
+    if data.get('tags') is not None:
+        if not isinstance(data['tags'], list) or len(tags.clean(data['tags'], len(tags.TAGS))) != len(data['tags']):
+            raise ContentError(f"Unknown tags. Use: {', '.join(tags.TAGS)}", 400)
+        video_info['tags'] = json.dumps(tags.clean(data['tags'], len(tags.TAGS)))
     video_info['updated_at'] = _now_ms()
 
     repository.save_video(channel_id, video_id, video_info)

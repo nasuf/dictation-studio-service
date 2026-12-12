@@ -64,6 +64,16 @@ def pg(_billing_schema):
         yield conn
 
 
+@pytest.fixture(autouse=True)
+def _no_real_tagging(monkeypatch):
+    """Generating an overview also tags the video: never with the real model in tests."""
+    from content import tags
+
+    def no_model(*args, **kwargs):
+        raise AssertionError("tests must not call the tagging model")
+    monkeypatch.setattr(tags, '_chat', no_model)
+
+
 @pytest.fixture
 def redis():
     """The user DB (0). Flushes every DB before and after the test."""
