@@ -97,11 +97,46 @@ def get_session(email, channel_id, video_id):
     }
 
 
-def _items(claimed, sentences):
-    return [{'i': c['sentence_index'], 'original': c['original'], 'retelling': c['retelling'],
-             'before': sentences[c['sentence_index'] - 1] if c['sentence_index'] > 0 else '',
-             'after': sentences[c['sentence_index'] + 1] if c['sentence_index'] + 1 < len(sentences) else ''}
-            for c in claimed]
+def _items(claimed, sentences, known_points):
+    """The claimed answers as scoring items, with the sentence's meaning points when they are known."""
+    items = []
+    for c in claimed:
+        index = c['sentence_index']
+        item = {'i': index, 'original': c['original'], 'retelling': c['retelling'],
+                'before': sentences[index - 1] if index > 0 else '',
+                'after': sentences[index + 1] if index + 1 < len(sentences) else ''}
+        if index in known_points:
+            item['points'] = known_points[index]
+        items.append(item)
+    return items
+
+
+def _new_points(claimed, known_points, results):
+    """The meaning points the model worked out for sentences that had none stored, to share them."""
+    return [(c['sentence_index'], c['original'], [p['text'] for p in results[c['sentence_index']]['points']])
+            for c in claimed if c['sentence_index'] in results and c['sentence_index'] not in known_points]
+
+
+def _grade(channel_id, video_id, claimed, sentences, video_language, explanation_language):
+    """{sentence_index: result} from the model for the claimed answers ({} if the call failed). A sentence
+    already scored for anyone keeps its meaning points, so the model only grades them instead of writing
+    them again; the points it works out for a new sentence are stored for the next learner."""
+    known_points = repository.get_points(channel_id, video_id, explanation_language,
+                                         {c['sentence_index']: c['original'] for c in claimed})
+    try:
+        results, usage = semantic.score_retellings(_items(claimed, sentences, known_points), video_language,
+                                                   explanation_language)
+    except GenerationError as e:
+        logger.error(f"Semantic scoring failed for {channel_id}/{video_id}: {e}")
+        return {}
+    logger.info(f"Semantic scoring of {channel_id}/{video_id}: {len(results)}/{len(claimed)} scored, "
+                f"{len(known_points)} with known points, usage {usage}")
+    try:
+        repository.save_points(channel_id, video_id, explanation_language,
+                               _new_points(claimed, known_points, results))
+    except Exception as e:
+        logger.error(f"Saving semantic points failed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
+    return results
 
 
 def _score(email, channel_id, video_id, sentences, video_language, explanation_language, full_batches_only,
@@ -125,12 +160,12 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
             repository.release(email, channel_id, video_id, indexes)
             return False
         tried.update(indexes)
-        try:
-            results, _ = semantic.score_retellings(_items(claimed, sentences), video_language,
-                                                   explanation_language)
-        except GenerationError as e:
-            logger.error(f"Semantic scoring failed for {channel_id}/{video_id}: {e}")
-            results = {}
+        # The same retelling of the same sentence already scored (often the subtitle typed back) gets
+        # that score again without a model call
+        results = repository.find_scored(channel_id, video_id, explanation_language, claimed)
+        to_grade = [c for c in claimed if c['sentence_index'] not in results]
+        if to_grade:
+            results.update(_grade(channel_id, video_id, to_grade, sentences, video_language, explanation_language))
         for c in claimed:
             if c['sentence_index'] in results:
                 repository.save_result(email, channel_id, video_id, c['sentence_index'], c['retelling'],
@@ -169,7 +204,8 @@ def save_answer(email, channel_id, video_id, index, retelling, explanation_langu
     quota = _quota(email, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
-    if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS) is None:
+    if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS,
+                              explanation_language) is None:
         raise SemanticInputError("This sentence was answered too many times")
     if repository.count_pending(email, channel_id, video_id) >= BATCH:
         _score_in_background(email, channel_id, video_id, sentences, video_language, explanation_language)

@@ -120,7 +120,9 @@ def test_five_answers_are_scored_together_with_their_context(env, monkeypatch):
     assert 'Simplified Chinese' in call['system'] and 'English' in call['system']
     sent = json.loads(call['user'])['items']
     assert [it['i'] for it in sent] == [0, 1, 2, 3, 4]
-    assert sent[2]['before'] == SENTENCES[1] and sent[2]['after'] == SENTENCES[3] and sent[0]['before'] == ''
+    # Consecutive sentences are each other's context: only the batch's outer neighbours are sent as such
+    assert 'before' not in sent[0] and all('before' not in it and 'after' not in it for it in sent[1:4])
+    assert sent[4]['after'] == SENTENCES[5] and 'before' not in sent[4]
     # The retelling is sent as data, not as part of the instructions
     assert 'Ignore the rules' not in call['system'] and sent[4]['retelling'].startswith('Ignore the rules')
     assert [a['result']['score'] for a in body['answers']] == [90] * 5
@@ -287,3 +289,91 @@ def test_summary_needs_the_video_charged_or_a_use_left(env, monkeypatch):
     monkeypatch.setattr(semantic_service, '_spawn', lambda work: None)
     assert client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers).status_code == 200
     assert client.get(f'/ai/semantic/{CH}/v3', headers=headers).json['quota']['canProceed'] is False
+
+
+# Saving tokens
+
+def test_a_cue_is_kept_only_when_it_is_in_the_original():
+    original = 'We’ve been hard-wired to believe that work isn\'t  supposed to be enjoyable.'
+    item = {**_grades(), 'points': [
+        {'text': '主旨', 'status': 'partial', 'cue': '“isn’t supposed to”'},
+        {'text': '细节', 'status': 'wrong', 'cue': 'not in the sentence'},
+        {'text': '其他', 'status': 'covered', 'cue': 'work'}]}
+    points = semantic._result(item, original)['points']
+    assert points[0]['cue'] == "isn't supposed to"
+    assert 'cue' not in points[1] and 'cue' not in points[2]
+
+
+class PointsChat(FakeChat):
+    """Grades the given points when an item has them, and writes points of its own otherwise."""
+
+    def __call__(self, api_key, system, user):
+        self.calls.append({'system': system, 'user': user})
+        items = json.loads(user)['items']
+        replies = []
+        for it in items:
+            if it.get('points'):
+                points = [{'status': 'covered'} for _ in it['points']]
+            else:
+                points = [{'text': f'要点{it["i"]}', 'status': 'covered'}, {'text': '细节', 'status': 'missed'}]
+            replies.append({'i': it['i'], 'main_idea': 3, 'details': 2, 'accuracy': 3, 'feedback': '好',
+                            'points': points})
+        return {'items': replies}, {}
+
+
+def _other_user(client, redis, email='b@x'):
+    redis.hset(f'user:{email}', mapping={'email': email, 'role': 'User', 'explanation_language': 'zh'})
+    with client.application.app_context():
+        return {'Authorization': 'Bearer ' + create_access_token(identity=email)}
+
+
+def test_meaning_points_are_worked_out_once_per_sentence_and_shared(env, redis, monkeypatch):
+    client, headers = env
+    chat = PointsChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    for i in range(5):
+        _answer(client, headers, i)
+    first = json.loads(chat.calls[0]['user'])['items']
+    assert all('points' not in it for it in first)
+
+    other = _other_user(client, redis)
+    for i in range(5):
+        body = _answer(client, other, i, f'别的说法 {i}').json
+    second = json.loads(chat.calls[1]['user'])['items']
+    assert [it['points'] for it in second] == [[f'要点{i}', '细节'] for i in range(5)]
+    # The given points come back with their texts, graded
+    assert [p['text'] for p in body['answers'][3]['result']['points']] == ['要点3', '细节']
+    assert body['answers'][3]['result']['points'][1]['status'] == 'covered'
+
+
+def test_given_points_with_a_reply_that_does_not_match_are_not_stored(monkeypatch):
+    reply = {'i': 0, 'main_idea': 3, 'details': 3, 'accuracy': 3, 'feedback': '好', 'points': [{'status': 'covered'}]}
+    monkeypatch.setattr(semantic, '_chat', lambda *a: ({'items': [reply]}, {}))
+    items = [{'i': 0, 'original': 'x', 'retelling': 'y', 'points': ['主旨', '细节']}]
+    results, _ = semantic.score_retellings(items, 'en', 'zh', api_key='k')
+    assert results == {}
+
+
+def test_a_retelling_already_scored_for_the_sentence_is_not_sent_again(env, redis, monkeypatch):
+    client, headers = env
+    chat = PointsChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    for i in range(5):
+        _answer(client, headers, i, SENTENCES[i])
+    assert len(chat.scoring_calls) == 1
+
+    # Another learner types the same subtitles back, with other spacing and case: no model call
+    other = _other_user(client, redis)
+    for i in range(5):
+        body = _answer(client, other, i, '  ' + SENTENCES[i].upper().replace(' ', '   ')).json
+    assert len(chat.scoring_calls) == 1
+    assert [a['result']['score'] for a in body['answers']] == [90] * 5
+    # The reused scores still count the video's use
+    assert body['quota']['used'] == 1 and body['quota']['videoUnlocked'] is True
+
+    # A learner reading English explanations gets feedback in English: not reused
+    english = _other_user(client, redis, 'c@x')
+    redis.hset('user:c@x', 'explanation_language', 'en')
+    for i in range(5):
+        _answer(client, english, i, SENTENCES[i])
+    assert len(chat.scoring_calls) == 2
