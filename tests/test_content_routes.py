@@ -299,6 +299,10 @@ def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redi
     redis.hset(f'user:{USER}', 'quota', json.dumps({'cycle_init_time': 0, 'videos': [], 'history': [f'{CH}:{VID}']}))
     locked = {v['video_id']: v['locked'] for v in client.get('/service/videos', headers=user).json['videos']}
     assert locked == {VID: False, 'vid00000003': True}
+    # Among the videos not started, the ones opened on the quota come first, though older
+    redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'userInput': {}, 'overallCompletion': 0}}))
+    opened = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json['videos']
+    assert [v['video_id'] for v in opened] == [VID, 'vid00000003']
     assert not any(v['locked'] for v in client.get('/service/videos', headers=admin).json['videos'])
     assert not any(v['locked'] for v in client.get('/service/videos').json['videos'])
 

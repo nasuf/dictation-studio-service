@@ -364,7 +364,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
     video (opened on the quota counts, at 0%). `opened`: the keys of the videos a Free user has opened on
     the quota, the others being locked to them; None when every video is open. Sorts: recent (newest
     first), channel (by channel name, newest first within it), difficulty (easiest first, ungraded
-    last), progress (furthest along first, the ones at 0% newest first). Returns {videos, total, next_offset}.
+    last), progress (furthest along first; at 0% the ones already opened on the quota first, newest first). Returns {videos, total, next_offset}.
     """
     if sort not in LIBRARY_SORTS:
         raise ContentError(f"Invalid sort. Use one of: {', '.join(LIBRARY_SORTS)}", 400)
@@ -399,7 +399,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
     elif sort == 'difficulty':
         videos.sort(key=lambda v: (v['difficulty'] or {}).get('level') or 99)
     elif sort == 'progress':
-        videos.sort(key=lambda v: -v['progress'])
+        videos.sort(key=lambda v: (-v['progress'], v['locked']))
 
     page = videos[offset:offset + limit]
     next_offset = offset + len(page) if offset + len(page) < len(videos) else None
