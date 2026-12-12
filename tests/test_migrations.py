@@ -107,3 +107,27 @@ def test_iso_time_history_is_backfilled_once(redis, pg):
             migrate._run_python(migrate.MIGRATIONS_DIR / '003_backfill_iso_time_plan_history.py', pg)
     assert sorted(h['time'] for h in plan_history('a@x')) == [1750165551375, 1765929165921]
     assert plan_history('noplan@x') == []
+
+
+def test_semantic_answers_scored_before_009_are_made_reusable_once(redis, pg):
+    redis.hset('user:a@x', mapping={'email': 'a@x', 'explanation_language': 'zh'})
+    pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values ('a@x', 'ch', 'v')")
+    result = {'score': 40, 'main_idea': 2, 'details': 0, 'accuracy': 1, 'feedback': '意思反了',
+              'points': [{'text': '主旨', 'status': 'partial'}, {'text': '否定', 'status': 'wrong'}]}
+    for index, scored in ((0, True), (1, False)):
+        pg.execute("""insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling,
+                                                       result, scored_at)
+                      values ('a@x', 'ch', 'v', %s, 'Work isn''t fun.', 'Work is fun.', %s, now())""",
+                   (index, json.dumps(result) if scored else None))
+    # A sentence with points stored already keeps them
+    pg.execute("""insert into ai.semantic_points (channel_id, video_id, sentence_index, explanation_language, original, points)
+                  values ('ch', 'v', 5, 'zh', 'Other.', '["旧的"]')""")
+    path = migrate.MIGRATIONS_DIR / '010_backfill_semantic_reuse.py'
+    for _ in range(2):
+        with pg.transaction():
+            migrate._run_python(path, pg)
+    languages = pg.execute("select explanation_language from ai.semantic_answers order by sentence_index").fetchall()
+    assert [r['explanation_language'] for r in languages] == ['zh', 'zh']
+    points = pg.execute("select sentence_index, original, points from ai.semantic_points order by sentence_index").fetchall()
+    assert [(p['sentence_index'], p['points']) for p in points] == [(0, ['主旨', '否定']), (5, ['旧的'])]
+    assert points[0]['original'] == "Work isn't fun."
