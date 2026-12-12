@@ -11,6 +11,7 @@ from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
 from content import video_service
 from content.errors import ContentError
 from content.namespace import ns
+from payments import plans
 from users import repository as user_repository
 from core.auth_helpers import admin_required, is_admin
 
@@ -180,6 +181,7 @@ class LibraryVideos(Resource):
         try:
             return video_service.list_library_videos(
                 _user_progress(email) if email else {},
+                opened=plans.opened_videos(email) if email else None,
                 language=request.args.get('language', LANGUAGE_ALL),
                 sort=request.args.get('sort', 'recent'),
                 offset=request.args.get('offset', 0, type=int),

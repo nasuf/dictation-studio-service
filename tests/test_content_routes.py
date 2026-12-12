@@ -263,7 +263,7 @@ def test_youtube_transcript_download(env):
 
 
 def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redis):
-    client, _, user, _ = env
+    client, admin, user, _ = env
     resource_redis.hset(f'channel:ch2', mapping={'id': 'ch2', 'name': 'Alpha', 'image_url': 'a', 'visibility': 'public',
                                                  'language': 'en', 'videos': json.dumps(['vid00000003'])})
     resource_redis.hset('video:ch2:vid00000003', mapping={'video_id': 'vid00000003', 'title': 'V3', 'link': 'https://y/3',
@@ -283,16 +283,24 @@ def test_library_videos_pages_sorts_and_joins_progress(env, redis, resource_redi
     assert [v['channel_name'] for v in by_channel['videos']] == ['Alpha', 'One']
     by_progress = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json
     assert by_progress['videos'][0]['video_id'] == VID
-    # Opened on the quota at 0% comes before untouched, though it is older
+    # Opened on the quota at 0% is not started yet: it sorts with the untouched ones, newest first
     redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'userInput': {}, 'overallCompletion': 0}}))
     opened = client.get('/service/videos', headers=user, query_string={'sort': 'progress'}).json['videos']
-    assert [(v['video_id'], v['started']) for v in opened] == [(VID, True), ('vid00000003', False)]
+    assert [(v['video_id'], v['started']) for v in opened] == [('vid00000003', False), (VID, True)]
     redis.hset(f'user:{USER}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {'overallCompletion': 40}}))
 
     page = client.get('/service/videos', headers=user, query_string={'limit': 1}).json
     assert len(page['videos']) == 1 and page['next_offset'] == 1
     rest = client.get('/service/videos', headers=user, query_string={'limit': 1, 'offset': 1}).json
     assert [v['video_id'] for v in rest['videos']] == [VID] and rest['next_offset'] is None
+
+    # A Free user's videos not opened on the quota are locked; nothing is locked to an admin or signed out
+    assert all(v['locked'] for v in recent['videos'])
+    redis.hset(f'user:{USER}', 'quota', json.dumps({'cycle_init_time': 0, 'videos': [], 'history': [f'{CH}:{VID}']}))
+    locked = {v['video_id']: v['locked'] for v in client.get('/service/videos', headers=user).json['videos']}
+    assert locked == {VID: False, 'vid00000003': True}
+    assert not any(v['locked'] for v in client.get('/service/videos', headers=admin).json['videos'])
+    assert not any(v['locked'] for v in client.get('/service/videos').json['videos'])
 
     assert client.get('/service/videos', headers=user, query_string={'language': 'zh'}).json['total'] == 0
     assert client.get('/service/videos', headers=user, query_string={'sort': 'nope'}).status_code == 400

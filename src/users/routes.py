@@ -6,7 +6,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 import json
 import logging
 from core.auth_helpers import require_admin_role, admin_required
-from payments.plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video
+from payments.plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video, opened_videos
 from users import progress_service, repository, settings_service
 from users.errors import UserError
 from users.namespace import user_ns
@@ -104,8 +104,12 @@ class ChannelDictationProgress(Resource):
             channel_id = request.args.get('channelId')
             if not channel_id:
                 return {"error": "channelId is required"}, 400
-            progress, started = progress_service.get_channel_completion(get_jwt_identity(), channel_id)
-            return {"channelId": channel_id, "progress": progress, "started": started}, 200
+            email = get_jwt_identity()
+            progress, started = progress_service.get_channel_completion(email, channel_id)
+            # The videos a Free user hasn't opened on the quota
+            opened = opened_videos(email)
+            locked = [] if opened is None else [v for v in progress if f"{channel_id}:{v}" not in opened]
+            return {"channelId": channel_id, "progress": progress, "started": started, "locked": locked}, 200
         except UserError as e:
             return _error(e)
         except Exception as e:

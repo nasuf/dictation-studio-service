@@ -195,6 +195,19 @@ def has_unlimited_dictation(plan):
     return isinstance(expire_time, (int, float)) and expire_time > _now_ms()
 
 
+def opened_videos(user_id):
+    """The "<channel_id>:<video_id>" keys a Free user has opened on the quota (they stay open), or None
+    when every video is open to them: a paid plan, or an admin."""
+    user_data = repository.get_user_data(user_id) or {}
+    if has_unlimited_dictation(repository.get_plan(user_id)) or user_data.get('role', '').strip('"').lower() == 'admin':
+        return None
+    try:
+        quota = json.loads(user_data.get('quota') or '{}')
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        quota = {}
+    return set(quota.get('history', []))
+
+
 def init_quota(user_email):
     if not repository.user_exists(user_email):
         return {"error": "User not found"}, 404

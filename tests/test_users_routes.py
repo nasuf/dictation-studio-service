@@ -91,7 +91,12 @@ def test_channel_progress_endpoints(env, redis, resource_redis):
     client.post('/user/progress', headers=user, json=_progress(overallCompletion=70))
 
     by_query = client.get('/user/progress/channel', headers=user, query_string={'channelId': CH}).json
-    assert by_query == {'channelId': CH, 'progress': {VID: 70, 'vid00000002': 0}, 'started': [VID]}
+    # A Free user who hasn't opened either video on the quota (saving progress doesn't open it)
+    assert by_query == {'channelId': CH, 'progress': {VID: 70, 'vid00000002': 0}, 'started': [VID],
+                        'locked': [VID, 'vid00000002']}
+    client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': VID})
+    by_query = client.get('/user/progress/channel', headers=user, query_string={'channelId': CH}).json
+    assert by_query['locked'] == ['vid00000002']
     assert client.get('/user/progress/channel', headers=user, query_string={'channelId': 'nope'}).status_code == 404
 
     by_path = client.get(f'/user/progress/{CH}', headers=user).json
