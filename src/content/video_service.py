@@ -60,6 +60,18 @@ def save_channels(channels):
     return len(channels)
 
 
+# Channel avatars are stored at s800; a card shows one at up to ~300px, so it asks for the 2400px one.
+# Resizing works only when the browser asks (the same address without a browser's User-Agent gets s800
+# back), which it does for a page, so the address is rewritten here.
+CHANNEL_AVATAR = '=s800-'
+CHANNEL_AVATAR_BIG = '=s2400-'
+
+
+def avatar_url(url):
+    """The channel avatar at 2400px (1500KB JPEG at most), or the stored address unchanged."""
+    return url.replace(CHANNEL_AVATAR, CHANNEL_AVATAR_BIG, 1) if CHANNEL_AVATAR in url else url
+
+
 def list_channels(visibility=VISIBILITY_ALL, language=LANGUAGE_ALL):
     all_channels = []
     for _, channel_data in repository.iter_channels():
@@ -72,7 +84,9 @@ def list_channels(visibility=VISIBILITY_ALL, language=LANGUAGE_ALL):
                 channel_data['videos'] = json.loads(channel_data['videos'])
             except Exception:
                 channel_data['videos'] = []
-        all_channels.append(channel_data)
+        all_channels.append({**channel_data, 'image_url': avatar_url(channel_data.get('image_url') or ''),
+                             'image_url_small': channel_data.get('image_url') or ''})
+    # (image_url: for the large pictures; image_url_small: the stored s800, for the small ones)
 
     logger.info(f"Retrieved {len(all_channels)} channels from Redis")
     return all_channels
@@ -386,7 +400,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
             video.pop('review_count', None)
             video['channel_id'] = channel_id
             video['channel_name'] = channel.get('name', channel_id)
-            video['channel_image_url'] = channel.get('image_url', '')
+            video['channel_image_url'] = avatar_url(channel.get('image_url') or '')
             key = f"{channel_id}:{video['video_id']}"
             video['progress'] = progress.get(key, 0)
             video['started'] = key in progress
@@ -592,7 +606,7 @@ def pick_random_video():
         'video_title': selected_video_info['video_data'].get('title', 'Unknown Title'),
         'video_link': selected_video_info['video_data'].get('link', ''),
         'channel_name': selected_channel['channel_data'].get('name', 'Unknown Channel'),
-        'channel_image_url': selected_channel['channel_data'].get('image_url', ''),
+        'channel_image_url': avatar_url(selected_channel['channel_data'].get('image_url') or ''),
         'language': selected_channel['channel_data'].get('language', 'en'),
         'difficulty': grade,
     }
