@@ -246,12 +246,26 @@ def test_review_marks_save_list_and_clear_on_refined(env, resource_redis):
     for v in client.get(f'/service/video-list/{CH}', headers=user).json['videos']:
         assert 'review_count' not in v and 'review_marks' not in v
 
-    # Marking it refined means it was checked
+    # Checked on a row: its mark goes to review_log, with who and when
+    client.put(url, headers=admin, json={'marks': saved[1:]})
+    log = json.loads(_video(resource_redis)['review_log'])
+    assert [(m['start'], m['resolution'], m['by']) for m in log] == [(0.0, 'checked', ADMIN)] and log[0]['at'] > 0
+
+    # Marking it refined means it was checked: the marks left are logged too
     client.post(f'/service/{CH}/{VID}/mark-refined', headers=admin, json={'is_refined': True})
     assert 'review_marks' not in _video(resource_redis)
+    log = json.loads(_video(resource_redis)['review_log'])
+    assert [(m['start'], m['resolution']) for m in log] == [(0.0, 'checked'), (2.0, 'refined')]
     client.put(url, headers=admin, json={'marks': saved})
     client.put(url, headers=admin, json={'marks': []})
     assert 'review_marks' not in _video(resource_redis)
+    assert len(json.loads(_video(resource_redis)['review_log'])) == 4
+
+    # Neither the log nor what auto-refine wrote reaches any page
+    resource_redis.hset(f'video:{CH}:{VID}', 'auto_transcript', json.dumps(T1))
+    for headers in (admin, user):
+        for v in client.get(f'/service/video-list/{CH}', headers=headers).json['videos']:
+            assert 'review_log' not in v and 'auto_transcript' not in v
 
 
 def test_youtube_transcript_download(env):

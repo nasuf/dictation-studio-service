@@ -343,6 +343,9 @@ def _decode_video(video_data):
     # The admin video table shows how many places are left to check; the marks come from their own route
     if 'review_marks' in video_data:
         video_data['review_count'] = len(json.loads(video_data.pop('review_marks')))
+    # For evaluating auto-refine offline (transcript_service._log_review), not for any page
+    video_data.pop('auto_transcript', None)
+    video_data.pop('review_log', None)
     if 'refined_at' in video_data:
         video_data['refined_at'] = int(video_data['refined_at'])
     return video_data

@@ -258,7 +258,8 @@ class VideoReviewMarks(Resource):
     def put(self, channel_id, video_id):
         """Replace the video's review marks"""
         try:
-            marks = transcript_service.save_review_marks(channel_id, video_id, (request.json or {}).get('marks'))
+            marks = transcript_service.save_review_marks(channel_id, video_id, (request.json or {}).get('marks'),
+                                                      by=get_jwt_identity())
             return {"marks": marks}, 200
         except ContentError as e:
             return {"error": e.message}, e.status
@@ -371,7 +372,7 @@ class MarkVideoRefined(Resource):
         """Mark or unmark a video transcript as refined"""
         try:
             is_refined = request.json.get('is_refined', False)
-            status_text = transcript_service.mark_refined(channel_id, video_id, is_refined)
+            status_text = transcript_service.mark_refined(channel_id, video_id, is_refined, by=get_jwt_identity())
             return {
                 "message": f"Video {video_id} marked as {status_text} successfully",
                 "channel_id": channel_id,

@@ -374,8 +374,10 @@ def batch_apply_filters(channel_id, video_ids, filters):
 
 # Refined flag
 
-def mark_refined(channel_id, video_id, is_refined):
-    if not repository.get_video(channel_id, video_id):
+def mark_refined(channel_id, video_id, is_refined, by=None):
+    """by: the admin marking it, to log the review marks it clears (scripts pass none)."""
+    video_data = repository.get_video(channel_id, video_id)
+    if not video_data:
         logger.warning(f"Video {video_id} not found in channel {channel_id}")
         raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
 
@@ -383,6 +385,9 @@ def mark_refined(channel_id, video_id, is_refined):
     if is_refined:
         repository.set_video_field(channel_id, video_id, 'refined_at', _now_ms())
         # Refined means reviewed: the places left to check are done
+        if by:
+            _log_review(channel_id, video_id, video_data, json.loads(video_data.get('review_marks') or '[]'),
+                        'refined', by)
         repository.delete_video_field(channel_id, video_id, 'review_marks')
     else:
         repository.delete_video_field(channel_id, video_id, 'refined_at')
@@ -418,9 +423,23 @@ def get_review_marks(channel_id, video_id):
     return json.loads(video_data.get('review_marks') or '[]')
 
 
-def save_review_marks(channel_id, video_id, marks):
-    """Replace the video's marks (an empty list removes them). Returns the marks saved."""
-    if not repository.get_video(channel_id, video_id):
+def _log_review(channel_id, video_id, video_data, marks, resolution, by):
+    """Append the marks an admin cleared to the video's review_log, which nothing clears: with
+    auto_transcript (what auto-refine wrote) and the transcript, it shows what the review changed at
+    each mark. resolution: 'checked' (that row) or 'refined' (the whole video)."""
+    if not marks:
+        return
+    log = json.loads(video_data.get('review_log') or '[]')
+    at = _now_ms()
+    log += [{**m, 'resolution': resolution, 'at': at, 'by': by} for m in marks]
+    repository.set_video_field(channel_id, video_id, 'review_log', json.dumps(log, ensure_ascii=False))
+
+
+def save_review_marks(channel_id, video_id, marks, by=None):
+    """Replace the video's marks (an empty list removes them). Returns the marks saved.
+    by: the admin saving them; the marks they removed go to review_log."""
+    video_data = repository.get_video(channel_id, video_id)
+    if not video_data:
         raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
     if not isinstance(marks, list):
         raise ContentError("marks must be a list", 400)
@@ -435,6 +454,11 @@ def save_review_marks(channel_id, video_id, marks):
             raise ContentError(f"Invalid mark at {start}", 400)
         clean.append({'start': start, 'end': end, 'kinds': kinds, 'detail': str(m.get('detail') or '')[:500]})
     clean.sort(key=lambda m: m['start'])
+    if by:
+        kept = {json.dumps(m, sort_keys=True) for m in clean}
+        _log_review(channel_id, video_id, video_data,
+                    [m for m in json.loads(video_data.get('review_marks') or '[]')
+                     if json.dumps(m, sort_keys=True) not in kept], 'checked', by)
     if clean:
         repository.set_video_field(channel_id, video_id, 'review_marks', json.dumps(clean, ensure_ascii=False))
     else:
