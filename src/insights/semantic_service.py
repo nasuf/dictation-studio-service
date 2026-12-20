@@ -12,6 +12,8 @@ import threading
 
 from content import repository as content_repository
 from content.errors import ContentError
+from content.transcript_versions import for_learner
+from content.difficulty import transcript_hash
 from insights import semantic, semantic_repository as repository
 from insights.generator import GenerationError
 from payments import entitlements
@@ -41,18 +43,31 @@ def _spawn(work):
     threading.Thread(target=work, daemon=True, name='semantic-scoring').start()
 
 
-def _video(channel_id, video_id):
-    """(video, transcript sentences, video language)."""
+def _video(email, channel_id, video_id, *, expected=None, saving=False):
+    """(video, transcript sentences, video language, existing session)."""
     video = content_repository.get_video(channel_id, video_id)
     if not video:
         raise ContentError("Video not found", 404)
+    session = repository.get_session(email, channel_id, video_id)
+    video = for_learner(email, channel_id, video_id, video, expected=expected,
+                        legacy_save=saving and expected is None, semantic_session=session or {})
     try:
         transcript = json.loads(video.get('transcript') or '[]')
     except json.JSONDecodeError:
         transcript = []
     sentences = [str(item.get('transcript') or '').strip() if isinstance(item, dict) else '' for item in transcript]
     language = (content_repository.get_channel(channel_id) or {}).get('language') or 'en'
-    return video, sentences, language
+    return video, sentences, language, session
+
+
+def _checked_answers(email, channel_id, video_id, sentences):
+    """Do not display or rescore a prior answer against an unrelated subtitle."""
+    answers = repository.get_answers(email, channel_id, video_id)
+    for answer in answers:
+        index = answer['sentence_index']
+        if not 0 <= index < len(sentences) or sentences[index] != answer['original']:
+            raise ContentError("Saved retelling belongs to a different transcript edition", 409)
+    return answers
 
 
 def _level(video):
@@ -76,9 +91,8 @@ def _summary_needed(total):
 
 def get_session(email, channel_id, video_id):
     """{answers: [{index, retelling, attempts, result, scoring}], summary, quota, total, summaryFrom}."""
-    _, sentences, _ = _video(channel_id, video_id)
-    session = repository.get_session(email, channel_id, video_id)
-    answers = repository.get_answers(email, channel_id, video_id) if session else []
+    video, sentences, _, session = _video(email, channel_id, video_id)
+    answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
     summary = None
     if session and session['summary_status']:
         status = session['summary_status']
@@ -86,6 +100,7 @@ def get_session(email, channel_id, video_id):
             status = 'failed'
         summary = {'status': status, 'content': session['summary'], 'scored': session['summary_scored']}
     return {
+        'transcriptVersion': transcript_hash(video.get('transcript') or '[]'),
         'answers': [{'index': a['sentence_index'], 'retelling': a['retelling'], 'attempts': a['attempts'],
                      'result': a['result'], 'scoring': bool(a['scoring']) and a['result'] is None} for a in answers],
         'summary': summary,
@@ -192,20 +207,21 @@ def _score_in_background(email, channel_id, video_id, sentences, video_language,
     _spawn(work)
 
 
-def save_answer(email, channel_id, video_id, index, retelling, explanation_language):
+def save_answer(email, channel_id, video_id, index, retelling, explanation_language, expected=None):
     """Store one retelling; once BATCH are waiting they are scored in the background. Returns the session."""
-    _, sentences, video_language = _video(channel_id, video_id)
+    video, sentences, video_language, session = _video(email, channel_id, video_id, expected=expected, saving=True)
     retelling = (retelling or '').strip()[:MAX_RETELLING]
     if not retelling:
         raise SemanticInputError("The retelling is empty")
     if not 0 <= index < len(sentences) or not sentences[index]:
         raise SemanticInputError("No such sentence")
-    session = repository.get_session(email, channel_id, video_id)
+    if session and session['transcript_hash'] is None:
+        _checked_answers(email, channel_id, video_id, sentences)
     quota = _quota(email, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS,
-                              explanation_language) is None:
+                              explanation_language, transcript_hash=transcript_hash(video['transcript'])) is None:
         raise SemanticInputError("This sentence was answered too many times")
     if repository.count_pending(email, channel_id, video_id) >= BATCH:
         _score_in_background(email, channel_id, video_id, sentences, video_language, explanation_language)
@@ -215,9 +231,8 @@ def save_answer(email, channel_id, video_id, index, retelling, explanation_langu
 def request_summary(email, channel_id, video_id, explanation_language):
     """Score what is left and write the overall summary in the background, once at least half the
     sentences were retold. A summary already written from the same scored sentences is kept."""
-    video, sentences, video_language = _video(channel_id, video_id)
-    session = repository.get_session(email, channel_id, video_id)
-    answers = repository.get_answers(email, channel_id, video_id) if session else []
+    video, sentences, video_language, session = _video(email, channel_id, video_id)
+    answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
     if len(answers) < _summary_needed(len(sentences)):
         raise SemanticInputError("Retell at least half the sentences first")
     quota = _quota(email, session)

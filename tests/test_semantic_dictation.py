@@ -2,6 +2,7 @@
 and the per-video quota."""
 import json
 import time
+from unittest import mock
 
 import pytest
 from flask import Flask
@@ -9,9 +10,13 @@ from flask_jwt_extended import JWTManager, create_access_token
 from flask_restx import Api
 
 from conftest import set_plan
-from insights import semantic, semantic_service
+from content import transcript_service, transcript_versions
+from content.difficulty import transcript_hash
+from content.errors import ContentError
+from insights import semantic, semantic_repository, semantic_service
 from insights.generator import GenerationError
 from insights.routes import ai_ns
+from jobs import migrate
 from payments import entitlements
 
 CH = 'ch1'
@@ -74,6 +79,90 @@ class FakeChat:
 def _answer(client, headers, index, retelling='它说了一些事', video='v1'):
     return client.post(f'/ai/semantic/{CH}/{video}/answers', headers=headers,
                        json={'index': index, 'retelling': retelling})
+
+
+def _edition(resource_redis):
+    old = resource_redis.hget(f'video:{CH}:v1', 'transcript')
+    new = json.dumps(json.loads(old)[1:])
+    current = transcript_versions.publish(CH, 'v1', new, previous=old, source='test')
+    return transcript_hash(old), current
+
+
+def test_semantic_version_migration_preserves_old_answers(pg):
+    with pg.transaction(force_rollback=True):
+        pg.execute("alter table ai.semantic_sessions drop column transcript_hash")
+        pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values ('u', 'ch', 'v')")
+        pg.execute("""insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling)
+                      values ('u', 'ch', 'v', 1, 'Original.', 'Retold.')""")
+        before = pg.execute("select * from ai.semantic_answers").fetchall()
+        pg.execute((migrate.MIGRATIONS_DIR / '012_semantic_session_transcript.sql').read_text())
+        assert pg.execute("select * from ai.semantic_answers").fetchall() == before
+        assert pg.execute("select transcript_hash from ai.semantic_sessions").fetchone()['transcript_hash'] is None
+
+
+def test_semantic_only_session_recovers_after_rollback_and_lost_binding(env, resource_redis, pg, monkeypatch):
+    client, headers = env
+    url = f'/ai/semantic/{CH}/v1'
+    first, middle = _edition(resource_redis)
+    lookup = mock.Mock(wraps=semantic_repository.get_session)
+    monkeypatch.setattr(semantic_repository, 'get_session', lookup)
+    assert client.get(url, headers=headers).json['transcriptVersion'] == middle
+    lookup.assert_called_once_with(EMAIL, CH, 'v1')
+    assert _answer(client, headers, 99).status_code == 400
+    assert pg.execute('select * from ai.semantic_sessions').fetchall() == []
+    body = {'index': 0, 'retelling': 'first try', 'transcriptVersion': middle}
+    assert client.post(url + '/answers', headers=headers, json=body).status_code == 200
+    assert pg.execute('select transcript_hash from ai.semantic_sessions').fetchone()['transcript_hash'] == middle
+    before = pg.execute('select * from ai.semantic_answers').fetchall()
+    assert before[0]['original'] == SENTENCES[1]
+
+    transcript_versions.activate(CH, 'v1', first, middle)
+    _, bindings = transcript_versions.keys(CH, 'v1')
+    resource_redis.delete(bindings)
+    assert transcript_versions.learner_hashes(EMAIL, {(CH, 'v1')}) == {(CH, 'v1'): middle}
+    assert not resource_redis.exists(bindings)
+    lookup.reset_mock()
+    for _ in range(3):
+        video = transcript_service.get_transcript(CH, 'v1', email=EMAIL, include_version=True)
+        assert video['transcriptVersion'] == middle and video['transcript'][0]['transcript'] == SENTENCES[1]
+    lookup.assert_called_once_with(EMAIL, CH, 'v1')
+    assert resource_redis.hvals(bindings) == [middle]
+    assert client.get(url, headers=headers).json['answers'][0]['retelling'] == 'first try'
+    stale = {**body, 'transcriptVersion': first, 'retelling': 'wrong edition'}
+    assert client.post(url + '/answers', headers=headers, json=stale).status_code == 409
+    assert pg.execute('select * from ai.semantic_answers').fetchall() == before
+
+
+def test_legacy_semantic_retelling_retains_original_even_after_more_answers(env, resource_redis, pg):
+    client, headers = env
+    pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values (%s, %s, 'v1')", (EMAIL, CH))
+    pg.execute("""insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling)
+                  values (%s, %s, 'v1', 0, %s, 'old')""", (EMAIL, CH, SENTENCES[0]))
+    before = pg.execute("select * from ai.semantic_answers where sentence_index = 0").fetchone()
+    first, _ = _edition(resource_redis)
+    assert client.get(f'/ai/semantic/{CH}/v1', headers=headers).json['transcriptVersion'] == first
+    assert _answer(client, headers, 1).status_code == 200
+    assert pg.execute("select * from ai.semantic_answers where sentence_index = 0").fetchone() == before
+    assert pg.execute("select transcript_hash from ai.semantic_sessions").fetchone()['transcript_hash'] is None
+
+
+def test_semantic_session_rejects_conflicting_storage_and_cannot_replace_original(env, resource_redis, pg):
+    client, headers = env
+    first, middle = _edition(resource_redis)
+    url = f'/ai/semantic/{CH}/v1'
+    assert client.get(url, headers=headers).json['transcriptVersion'] == middle
+    assert _answer(client, headers, 0).status_code == 200
+    before = pg.execute('select * from ai.semantic_answers').fetchall()
+    for version, original in [(first, SENTENCES[1]), (middle, SENTENCES[0])]:
+        with pytest.raises(ContentError) as error:
+            semantic_repository.save_answer(EMAIL, CH, 'v1', 0, original, 'wrong', 3, 'zh', transcript_hash=version)
+        assert error.value.status == 409
+    # A restore that mixed tables must not expose or edit the wrong answer.
+    pg.execute("update ai.semantic_sessions set transcript_hash = %s", (first,))
+    assert client.get(url, headers=headers).status_code == 409
+    assert _answer(client, headers, 0, 'wrong').status_code == 409
+    assert client.post(url + '/summary', headers=headers).status_code == 409
+    assert pg.execute('select * from ai.semantic_answers').fetchall() == before
 
 
 # Scoring

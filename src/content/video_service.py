@@ -171,8 +171,7 @@ def _save_video(channel_id, video_id, video_info):
     """Save the video hash and add it to the channel list, retrying transient Redis errors."""
     for attempt in range(REDIS_SAVE_MAX_RETRIES):
         try:
-            repository.save_video(channel_id, video_id, video_info)
-            repository.add_video_to_channel_list(channel_id, video_id)
+            repository.save_video(channel_id, video_id, video_info, create=True)
             return None
         except Exception as redis_error:
             if attempt == REDIS_SAVE_MAX_RETRIES - 1:
@@ -511,6 +510,7 @@ def update_video(channel_id, video_id, data):
         logger.warning("No update data provided")
         raise ContentError("No update data provided", 400)
 
+    video_info = {}  # Patch only requested attributes. Never replay a stale transcript.
     for field in ('title', 'visibility', 'link'):
         if data.get(field) is not None:
             video_info[field] = data[field]
@@ -533,12 +533,12 @@ def update_video_visibility(channel_id, video_id, visibility):
         if not video_info:
             return False, f"Video {video_id} not found in channel {channel_id}", 404
 
-        video_info['visibility'] = visibility
-        video_info['updated_at'] = _now_ms()
-        repository.save_video(channel_id, video_id, video_info)
+        repository.save_video(channel_id, video_id, {'visibility': visibility, 'updated_at': _now_ms()})
         logger.info(f"Successfully updated visibility for video {video_id} in channel {channel_id} to {visibility}")
         return True, f"Video {video_id} visibility updated successfully", 200
 
+    except ContentError as e:
+        return False, e.message, e.status
     except Exception as e:
         logger.error(f"Error updating visibility for video {video_id}: {str(e)}")
         return False, f"Error updating visibility for video {video_id}", 500

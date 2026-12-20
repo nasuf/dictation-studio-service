@@ -168,7 +168,7 @@ class SemanticAnswer(Resource):
         try:
             email = get_jwt_identity()
             return semantic_service.save_answer(email, channel_id, video_id, index, retelling,
-                                                _explanation_language(email)), 200
+                                                _explanation_language(email), body.get('transcriptVersion')), 200
         except Exception as e:
             return _semantic_error(e)
 

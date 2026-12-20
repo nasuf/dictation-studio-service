@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 dictation_progress_model = user_ns.model('DictationProgress', {
     'channelId': fields.String(required=True, description='Channel ID'),
     'videoId': fields.String(required=True, description='Video ID'),
+    'transcriptVersion': fields.String(required=False, description='Edition loaded by this exercise'),
     'userInput': fields.Raw(required=True, description='User input for dictation'),
     'currentTime': fields.Integer(required=True, description='Current timestamp'),
     'overallCompletion': fields.Integer(required=True, description='Overall completion percentage'),
@@ -373,6 +374,8 @@ class RegisterDictation(Resource):
 
             progress_service.init_video_progress(user_email, channel_id, video_id)
             return {"status": "success", "message": "Video registered and progress initialized"}, 200
+        except UserError as e:
+            return _error(e)
         except Exception as e:
             logger.error(f"Error registering dictation video: {str(e)}")
             return {"error": "An error occurred"}, 500

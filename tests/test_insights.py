@@ -9,11 +9,14 @@ from flask_jwt_extended import JWTManager, create_access_token
 from flask_restx import Api
 
 from conftest import set_plan
+from content import transcript_service, transcript_versions
 from content.difficulty import transcript_hash
-from insights import generator, repository, service
+from insights import generator, repository, semantic_repository, service
 from insights.routes import ai_ns
-from jobs import generate_insights
+from jobs import generate_insights, migrate
 from payments import entitlements
+from users import progress_service
+from users.errors import UserError
 
 CH, VID = 'ch1', 'vid1'
 EMAIL = 'a@x'
@@ -262,21 +265,170 @@ def test_a_stale_generation_cannot_overwrite_its_successor(env):
         conn.execute("update ai.video_insights set updated_at = now() - interval '11 minutes'")
     new = repository.claim_generation(CH, VID, 'zh', current, 'en')
     assert new is not None and new != old
-    repository.finish_generation(CH, VID, 'zh', old, 'm', _overview(summary='old'), _sentences(), {})
-    assert repository.get_insight(CH, VID, 'zh')['status'] == 'generating'
-    repository.finish_generation(CH, VID, 'zh', new, 'm', _overview(summary='new'), _sentences(), {})
-    assert repository.get_insight(CH, VID, 'zh')['overview']['summary'] == 'new'
+    assert not repository.finish_generation(old, 'm', _overview(summary='old'), _sentences(), {})
+    assert repository.get_insight(CH, VID, 'zh', current)['status'] == 'generating'
+    assert repository.finish_generation(new, 'm', _overview(summary='new'), _sentences(), {})
+    assert repository.get_insight(CH, VID, 'zh', current)['overview']['summary'] == 'new'
 
 
-def test_edited_transcript_is_generated_again(env, generated, resource_redis):
-    client, user, _ = env
+def _publish(transcript):
+    return transcript_versions.publish(CH, VID, json.dumps(transcript), previous=json.dumps(TRANSCRIPT), source='test')
+
+
+def test_version_migration_preserves_existing_insights_and_allows_another_edition(pg):
+    with pg.transaction(force_rollback=True):
+        pg.execute("alter table ai.video_insights drop constraint video_insights_pkey")
+        pg.execute("alter table ai.video_insights add primary key (channel_id, video_id, output_language)")
+        insert = """insert into ai.video_insights
+                      (channel_id, video_id, output_language, transcript_hash, language, model,
+                       overview, sentences, usage, started_at)
+                    values ('ch1', 'vid1', 'zh', %s, 'en', 'm', '{"summary":"保留"}', '[null]', '{}', now())"""
+        pg.execute(insert, ('old',))
+        before = pg.execute("select * from ai.video_insights").fetchall()
+        pg.execute((migrate.MIGRATIONS_DIR / '011_versioned_video_insights.sql').read_text())
+        assert pg.execute("select * from ai.video_insights").fetchall() == before
+        pg.execute(insert, ('new',))
+        assert pg.execute("select count(*) as n from ai.video_insights").fetchone()['n'] == 2
+
+
+def test_semantic_history_resolves_same_transcript_and_insights_even_after_restore(env, generated, pg):
+    client, user, admin = env
+    pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values (%s, %s, %s)", (EMAIL, CH, VID))
     _store()
-    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['status'] == 'ready'
+    _store(transcript=TRANSCRIPT[:11], sentences=_sentences(11))
+    old = transcript_hash(json.dumps(TRANSCRIPT))
+    new = _publish(TRANSCRIPT[:11])
+    url = f'/ai/insights/{CH}/{VID}'
+
+    def check(email, headers, version, length):
+        analysis = client.get(url, headers=headers).json
+        video = transcript_service.get_transcript(CH, VID, email=email, include_version=True)
+        assert analysis['transcriptVersion'] == video['transcriptVersion'] == version
+        assert len(analysis['sentences']) == len(video['transcript']) == length
+
+    check(EMAIL, user, old, 12)
+    check(ADMIN, admin, new, 11)
+    transcript_versions.activate(CH, VID, old, new)
+    check(EMAIL, user, old, 12)
+    check(ADMIN, admin, new, 11)
     assert generated == []
-    resource_redis.hset(f'video:{CH}:{VID}', 'transcript', json.dumps(TRANSCRIPT[:11]))
-    body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
-    assert body['status'] == 'ready' and len(body['sentences']) == 11
-    assert generated == [('V', 11, 'en', 'zh')]
+
+
+@pytest.mark.parametrize('publish_again', [False, True])
+def test_new_registration_recovers_its_saved_edition_after_binding_loss(env, generated, pg, redis, resource_redis,
+                                                                     publish_again):
+    client, user, _ = env
+    history, bindings = transcript_versions.keys(CH, VID)
+    middle = _publish(TRANSCRIPT[:11])
+    progress_service.init_video_progress(EMAIL, CH, VID)
+    progress = progress_service.get_video_progress(EMAIL, CH, VID)
+    assert progress['transcriptVersion'] == middle
+    progress_service.save_progress(EMAIL, {**progress, 'userInput': {'1': 'saved'}, 'duration': 1})
+    pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values (%s, %s, %s)", (EMAIL, CH, VID))
+    _store(transcript=TRANSCRIPT[:11], sentences=_sentences(11))
+    if publish_again:
+        transcript_versions.publish(CH, VID, json.dumps(TRANSCRIPT[:10]), previous=json.dumps(TRANSCRIPT[:11]),
+                                    source='test')
+    resource_redis.delete(bindings)
+    before = redis.hgetall(f'user:{EMAIL}')
+    assert resource_redis.hget(history, 'first') != middle
+    assert transcript_versions.learner_hashes(EMAIL, {(CH, VID)}) == {(CH, VID): middle}
+    assert not resource_redis.exists(bindings)
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['transcriptVersion'] == middle
+    assert client.get(f'/ai/semantic/{CH}/{VID}', headers=user).json['transcriptVersion'] == middle
+    assert resource_redis.hvals(bindings) == [middle] and generated == []
+    assert redis.hgetall(f'user:{EMAIL}') == before
+    existing = progress_service.get_video_progress(EMAIL, CH, VID)
+    assert existing['userInput'] == {'1': 'saved'}
+    progress_service.save_progress(EMAIL, {**existing, 'duration': 1})
+
+
+@pytest.mark.parametrize('error', ['conflict', 'missing', 'corrupt'])
+def test_inconsistent_saved_edition_blocks_reads_and_writes_without_rebinding(env, generated, redis, resource_redis,
+                                                                          error):
+    client, user, _ = env
+    history, bindings = transcript_versions.keys(CH, VID)
+    transcript_service.get_transcript(CH, VID, email=EMAIL)  # Bound to the first edition.
+    middle = _publish(TRANSCRIPT[:11])
+    transcript_versions.publish(CH, VID, json.dumps(TRANSCRIPT[:10]), previous=json.dumps(TRANSCRIPT[:11]),
+                                source='test')
+    record = {'transcriptVersion': middle, 'userInput': {'0': 'saved'}, 'currentTime': 1, 'overallCompletion': 10}
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:{VID}': record}))
+    if error != 'conflict':
+        resource_redis.delete(bindings)
+        if error == 'missing':
+            resource_redis.hdel(history, middle)
+        else:
+            resource_redis.hset(history, middle, json.dumps(TRANSCRIPT))
+    before = redis.hgetall(f'user:{EMAIL}'), resource_redis.hgetall(bindings)
+    assert transcript_versions.learner_hashes(EMAIL, {(CH, VID)}) == {}
+    assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).status_code == 409
+    assert client.get(f'/ai/semantic/{CH}/{VID}', headers=user).status_code == 409
+    with pytest.raises(UserError) as exc:
+        progress_service.save_progress(EMAIL, {**record, 'channelId': CH, 'videoId': VID, 'duration': 10,
+                                               'userInput': {'0': 'wrong'}})
+    assert exc.value.status == 409
+    assert (redis.hgetall(f'user:{EMAIL}'), resource_redis.hgetall(bindings)) == before
+    assert generated == []
+
+
+@pytest.mark.parametrize('updated', [TRANSCRIPT[:11], [{**TRANSCRIPT[0], 'transcript': 'Edited.'}, *TRANSCRIPT[1:]]])
+def test_edited_transcript_generates_once_and_keeps_previous_learners_insights(env, generated, redis, updated):
+    client, user, admin = env
+    old = transcript_hash(json.dumps(TRANSCRIPT))
+    _store(overview=_overview(summary='原有解析'))
+    before = repository.get_insight(CH, VID, 'zh', old)
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {}}))
+    new = _publish(updated)
+    url = f'/ai/insights/{CH}/{VID}'
+    legacy = client.post(url + '/unlock-overview', headers=user).json
+    assert legacy['transcriptVersion'] == old and legacy['overview']['summary'] == '原有解析'
+    assert len(legacy['sentences']) == len(TRANSCRIPT) and generated == []
+    current = client.get(url, headers=admin).json
+    assert current['transcriptVersion'] == new and current['overview']['summary'] == '概要'
+    assert current['status'] == 'ready' and len(current['sentences']) == len(updated)
+    assert client.get(url, headers=user).json == legacy
+    assert client.get(url, headers=admin).json == current
+    assert generated == [('V', len(updated), 'en', 'zh')]
+    assert repository.get_insight(CH, VID, 'zh', old) == before
+
+
+def test_both_editions_can_generate_and_finish_out_of_order(env, generated, redis, monkeypatch):
+    client, user, admin = env
+    pending = []
+    monkeypatch.setattr(service, '_spawn', pending.append)
+    tag = mock.Mock()
+    monkeypatch.setattr(service.tags, 'tag_if_untagged', tag)
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {}}))
+    old = transcript_hash(json.dumps(TRANSCRIPT))
+    new = _publish(TRANSCRIPT[:11])
+    url = f'/ai/insights/{CH}/{VID}'
+    for _ in range(2):
+        assert client.get(url, headers=user).json['transcriptVersion'] == old
+        assert client.get(url, headers=admin).json['transcriptVersion'] == new
+    assert len(pending) == 2
+    pending[1]()
+    assert client.get(url, headers=user).json['status'] == 'generating'
+    assert len(client.get(url, headers=admin).json['sentences']) == 11
+    pending[0]()
+    assert len(client.get(url, headers=user).json['sentences']) == 12
+    assert len(client.get(url, headers=admin).json['sentences']) == 11
+    assert generated == [('V', 11, 'en', 'zh'), ('V', 12, 'en', 'zh')]
+    assert tag.call_count == 1
+
+
+def test_coincident_claim_times_cannot_mix_version_progress_failures_or_results(pg):
+    old = repository.claim_generation(CH, VID, 'zh', 'old', 'en')
+    new = repository.claim_generation(CH, VID, 'zh', 'new', 'en')
+    pg.execute('update ai.video_insights set started_at = %s', (old.started_at,))
+    new = new._replace(started_at=old.started_at)
+    repository.save_progress(old, _overview(), _sentences(2))
+    assert repository.get_insight(CH, VID, 'zh', 'new')['sentences'] == []
+    repository.fail_generation(new)
+    assert repository.get_insight(CH, VID, 'zh', 'old')['status'] == 'generating'
+    assert repository.finish_generation(old, 'm', _overview(), _sentences(), {})
+    assert repository.get_insight(CH, VID, 'zh', 'new')['status'] == 'failed'
+    assert repository.insight_hashes('zh') == {(CH, VID, 'old')}
 
 
 def test_private_videos_generate_for_admins_only(env, generated, resource_redis):
@@ -370,21 +522,25 @@ def test_trial_unlocks_a_limited_number_of_overviews(env, resource_redis):
 
 # Glossary
 
-def _store_words(video_id, words_per_sentence, output_language='zh'):
+def _store_words(resource_redis, video_id, words_per_sentence, output_language='zh'):
     sentences = [{'translation': '句', 'words': words, 'note': ''} for words in words_per_sentence]
-    repository.save_insight(CH, video_id, 'h', 'en', 'm', _overview(), sentences + [None], {}, output_language)
+    raw = json.dumps(TRANSCRIPT[:len(sentences) + 1])
+    resource_redis.hset(f'video:{CH}:{video_id}', 'transcript', raw)
+    repository.save_insight(CH, video_id, transcript_hash(raw), 'en', 'm', _overview(), sentences + [None], {},
+                            output_language)
 
 
 def _word(word, lemma, meaning):
     return {'word': word, 'lemma': lemma, 'pos': 'v.', 'ipa': '/x/', 'meaning': meaning}
 
 
-def test_glossary_explains_notebook_words_from_analyzed_videos(env):
+def test_glossary_explains_notebook_words_from_analyzed_videos(env, resource_redis):
     client, user, _ = env
     set_plan(PAID, EMAIL)
-    _store_words('g1', [[_word('Squandered', 'squander', '浪费')], [_word('squander', 'squander', '挥霍')],
-                        [_word('squandering', 'squander', '浪费')]])
-    _store_words('g2', [[_word('frugal', 'frugal', '节俭的')], 'not a list'])
+    _store_words(resource_redis, 'g1', [[_word('Squandered', 'squander', '浪费')],
+                                        [_word('squander', 'squander', '挥霍')],
+                                        [_word('squandering', 'squander', '浪费')]])
+    _store_words(resource_redis, 'g2', [[_word('frugal', 'frugal', '节俭的')], 'not a list'])
     body = client.post('/ai/glossary', json={'words': ['squander', 'Squandered,', 'squandering', 'frugal', 'unknown']},
                        headers=user).json
     assert body['access'] == {'full': True, 'wordLimit': -1}
@@ -395,9 +551,9 @@ def test_glossary_explains_notebook_words_from_analyzed_videos(env):
     assert 'unknown' not in body['entries'] and body['locked'] == []
 
 
-def test_glossary_trial_explains_the_first_words_only(env):
+def test_glossary_trial_explains_the_first_words_only(env, resource_redis):
     client, user, _ = env
-    _store_words('g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
+    _store_words(resource_redis, 'g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
     body = client.post('/ai/glossary', json={'words': ['zzz', 'alpha', 'beta', 'gamma', 'delta']}, headers=user).json
     assert body['access'] == {'full': False, 'wordLimit': entitlements.TRIAL_GLOSSARY_WORDS}
     assert list(body['entries']) == ['alpha', 'beta', 'gamma'] and body['locked'] == ['delta']
@@ -405,11 +561,11 @@ def test_glossary_trial_explains_the_first_words_only(env):
     assert client.post('/ai/glossary', json={'words': []}, headers=user).json['entries'] == {}
 
 
-def test_glossary_uses_the_explanation_language(env, redis):
+def test_glossary_uses_the_explanation_language(env, redis, resource_redis):
     client, user, _ = env
     set_plan(PAID, EMAIL)
-    _store_words('g1', [[_word('frugal', 'frugal', '节俭的')]])
-    _store_words('g2', [[_word('frugal', 'frugal', 'careful with money')]], 'en')
+    _store_words(resource_redis, 'g1', [[_word('frugal', 'frugal', '节俭的')]])
+    _store_words(resource_redis, 'g2', [[_word('frugal', 'frugal', 'careful with money')]], 'en')
     meaning = lambda: client.post('/ai/glossary', json={'words': ['frugal']}, headers=user).json['entries'][
         'frugal']['meaning']
     _read_in(redis, 'en')
@@ -420,12 +576,55 @@ def test_glossary_uses_the_explanation_language(env, redis):
     assert meaning() == '節儉的'
 
 
+def test_glossary_only_reads_the_learners_version_without_binding_or_generating(env, generated, redis, resource_redis):
+    client, user, admin = env
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:{VID}': {}}))
+    _store(sentences=[{'words': [_word('bank', 'bank', '河岸')]}])
+    _publish(TRANSCRIPT[:11])
+
+    def lookup(headers):
+        return client.post('/ai/glossary', json={'words': ['bank']}, headers=headers).json['entries']
+
+    assert lookup(user)['bank']['meaning'] == '河岸'
+    assert lookup(admin) == {}
+    _store(sentences=[{'words': [_word('bank', 'bank', '银行')]}], transcript=TRANSCRIPT[:11])
+    assert lookup(user)['bank']['meaning'] == '河岸'
+    assert lookup(admin)['bank']['meaning'] == '银行'
+    history, bindings = transcript_versions.keys(CH, VID)
+    resource_redis.hdel(history, transcript_hash(json.dumps(TRANSCRIPT)))
+    assert lookup(user) == {}
+    assert resource_redis.exists(bindings) == 0 and generated == []
+
+
+def test_glossary_batch_selection_matches_read_only_resolution(env, resource_redis, redis, pg, monkeypatch):
+    raw, edited = json.dumps(TRANSCRIPT), json.dumps(TRANSCRIPT[:11])
+    videos = {(CH, f'g{i}') for i in range(70)}
+    for channel_id, video_id in videos:
+        resource_redis.hset(f'video:{channel_id}:{video_id}', 'transcript', raw)
+        transcript_versions.publish(channel_id, video_id, edited, previous=raw, source='test')
+    redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:g1': {}}))
+    pg.execute("insert into ai.semantic_sessions (email, channel_id, video_id) values (%s, %s, 'g2')", (EMAIL, CH))
+    transcript_versions.for_learner(EMAIL, CH, 'g3', {'transcript': edited})
+    transcript_versions.publish(CH, 'g3', raw, previous=edited, source='restore')
+    expected = {}
+    for key in videos:
+        video = resource_redis.hgetall(f'video:{key[0]}:{key[1]}')
+        expected[key] = transcript_hash(transcript_versions.for_learner(EMAIL, *key, video, bind=False)['transcript'])
+    assert expected[CH, 'g1'] == expected[CH, 'g2'] == transcript_hash(raw)
+    assert expected[CH, 'g3'] == transcript_hash(edited)
+    lookup = mock.Mock(wraps=semantic_repository.session_editions)
+    monkeypatch.setattr(semantic_repository, 'session_editions', lookup)
+    assert transcript_versions.learner_hashes(EMAIL, videos | {(CH, 'missing')}) == expected
+    lookup.assert_called_once_with(EMAIL)
+    assert sum(resource_redis.hlen(transcript_versions.keys(*key)[1]) for key in videos) == 1
+
+
 # Batch job
 
 def test_job_skips_generated_videos_and_regenerates_after_an_edit(env, resource_redis, monkeypatch):
     generated = []
 
-    def fake_generate(title, transcript, language, output_language='zh'):
+    def fake_generate(title, transcript, language, output_language='zh', on_progress=None):
         generated.append((title, len(transcript), language, output_language))
         return {'overview': _overview(), 'sentences': _sentences(len(transcript)), 'usage': {}, 'model': 'm'}
 
@@ -443,6 +642,8 @@ def test_job_skips_generated_videos_and_regenerates_after_an_edit(env, resource_
     resource_redis.hset(f'video:{CH}:{VID}', 'transcript', json.dumps(TRANSCRIPT[:11]))
     assert generate_insights.main([]) == 0
     assert generated[-1] == ('V', 11, 'en', 'zh')
+    expected = {(CH, VID, transcript_hash(json.dumps(t))) for t in (TRANSCRIPT, TRANSCRIPT[:11])}
+    assert repository.insight_hashes() == expected
 
     assert generate_insights.main(['--visibility', 'all']) == 0
     assert generated[-1] == ('H', len(TRANSCRIPT), 'en', 'zh')
@@ -455,7 +656,18 @@ def test_job_dry_run_writes_nothing(env, monkeypatch):
     monkeypatch.setattr(generate_insights.generator, 'generate',
                         mock.Mock(side_effect=AssertionError("must not generate")))
     assert generate_insights.main(['--dry-run']) == 0
-    assert repository.get_insight(CH, VID) is None
+    assert repository.get_insight(CH, VID, 'zh', transcript_hash(json.dumps(TRANSCRIPT))) is None
+
+
+def test_queued_job_skips_changed_video_and_claimed_generation(env, generated):
+    pending = generate_insights._pending(None, 'public', 10, 'zh')
+    assert len(pending) == 1
+    current = _publish(TRANSCRIPT[:11])
+    assert generate_insights._generate_one(pending[0], 'zh') is None
+    assert repository.claim_generation(CH, VID, 'zh', current, 'en')
+    assert generate_insights.main([]) == 0
+    assert generated == []
+    assert repository.get_insight(CH, VID, 'zh', current)['status'] == 'generating'
 
 
 def test_english_prompts_ask_for_english_explanations(monkeypatch):

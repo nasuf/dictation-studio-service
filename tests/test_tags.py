@@ -9,6 +9,7 @@ from flask_restx import Api
 
 import content.channel  # noqa: F401  registers routes on ns
 from content import tags
+from content.difficulty import transcript_hash
 from content.namespace import ns
 from insights import generator, repository as insights_repository
 from jobs import tag_videos
@@ -73,8 +74,9 @@ def test_a_reply_without_any_known_tag_is_an_error(model):
 
 def test_the_job_tags_untagged_videos_from_the_overview_or_else_the_transcript(env, resource_redis, model):
     calls, replies = model
-    insights_repository.save_insight(CH, 'v3', 'h', 'en', 'm', {'summary': 'Why owls are silent.', 'topics': ['owls']},
-                                     [], {})
+    insights_repository.save_insight(CH, 'v3', transcript_hash(json.dumps(TRANSCRIPT)), 'en', 'm',
+                                     {'summary': 'Why owls are silent.', 'topics': ['owls']}, [], {})
+    insights_repository.save_insight(CH, 'v3', 'old', 'en', 'm', {'summary': 'Superseded overview.'}, [], {})
     replies.append(['nature_animals', 'bogus', 'science_tech'])
 
     assert tag_videos.main([]) == 0

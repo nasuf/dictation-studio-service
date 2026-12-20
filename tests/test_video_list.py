@@ -151,3 +151,16 @@ def test_batch_visibility_update_changes_every_video(service_client, resource_re
     assert (body['success_count'], body['error_count'], body['total_videos']) == (3, 0, 3)
     assert [r['video_id'] for r in body['results']] == [_vid(0), _vid(1), _vid(2)]
     assert all(resource_redis.hget(f'video:{CHANNEL_ID}:{_vid(i)}', 'visibility') == 'public' for i in range(3))
+
+
+def test_public_upload_and_bulk_publication_promote_private_channel(service_client, resource_redis):
+    client, headers = service_client
+    ck = f'channel:{CHANNEL_ID}'
+    resource_redis.hset(ck, 'visibility', 'private')
+    result = _upload(client, headers, [_video(0, visibility='public')], [f'{_vid(0)}.srt'])
+    assert result.status_code == 200
+    assert resource_redis.hget(ck, 'visibility') == 'public'
+    resource_redis.hset(ck, 'visibility', 'private')
+    r = client.put(f'/service/{CHANNEL_ID}/batch-visibility-update', headers=headers, json={'visibility': 'public'})
+    assert r.status_code == 200 and r.json['success_count'] == 1
+    assert r.json['channel_visibility'] == 'public'

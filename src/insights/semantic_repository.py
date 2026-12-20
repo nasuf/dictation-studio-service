@@ -1,4 +1,4 @@
-"""Postgres access for semantic dictation (ai.semantic_sessions and ai.semantic_answers, migration 008).
+"""Postgres access for semantic dictation (ai.semantic_sessions and ai.semantic_answers, migrations 008 and 012).
 
 Scoring claims the unscored answers first (scoring_since), so two runs never score the same answer; its
 results only land while the answer still holds the retelling it scored. The overall summary is claimed
@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from psycopg.types.json import Jsonb
 
+from content.errors import ContentError
 from core import db
 
 # A claim older than this was interrupted (deploy, crash, timeout) and the answer may be claimed again
@@ -22,10 +23,18 @@ def _key(email, channel_id, video_id, **extra):
 
 def get_session(email, channel_id, video_id):
     with db.connection() as conn:
-        return conn.execute(f"""select charged, summary_status, summary_started_at, summary, summary_scored,
+        return conn.execute(f"""select transcript_hash, charged, summary_status, summary_started_at, summary, summary_scored,
                                        summary_at, summary_started_at < now() - %(stale)s as summary_stale
                                 from ai.semantic_sessions where {_KEY}""",
                             _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()
+
+
+def session_editions(email: str) -> dict[tuple[str, str], str | None]:
+    """Read all of one learner's session versions in one indexed query for the glossary."""
+    with db.connection() as conn:
+        rows = conn.execute("select channel_id, video_id, transcript_hash from ai.semantic_sessions where email = %s",
+                            (email,)).fetchall()
+    return {(r['channel_id'], r['video_id']): r['transcript_hash'] for r in rows}
 
 
 def get_answers(email, channel_id, video_id):
@@ -37,34 +46,43 @@ def get_answers(email, channel_id, video_id):
                             _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchall()
 
 
-def save_answer(email, channel_id, video_id, index, original, retelling, max_attempts, language=None):
+def save_answer(email, channel_id, video_id, index, original, retelling, max_attempts, language=None, *,
+                transcript_hash: str):
     """Store (or replace) the retelling of one sentence; a replaced one is scored again.
     Returns the attempt number, or None when a scored sentence was answered max_attempts times already.
     Replacing an answer not yet scored (or claimed for scoring) costs no attempt, and an unchanged
     retelling keeps its score and attempt count."""
     params = _key(email, channel_id, video_id, index=index, original=original, retelling=retelling,
-                  max=max_attempts, language=language)
+                  max=max_attempts, language=language, version=transcript_hash)
     with db.connection() as conn, conn.transaction():
-        conn.execute("""insert into ai.semantic_sessions (email, channel_id, video_id)
-                        values (%(email)s, %(channel)s, %(video)s) on conflict do nothing""", params)
-        row = conn.execute("""
+        conn.execute("""insert into ai.semantic_sessions (email, channel_id, video_id, transcript_hash)
+                        values (%(email)s, %(channel)s, %(video)s, %(version)s) on conflict do nothing""", params)
+        # Recheck the winner in the transaction in case a simultaneous first
+        # answer created the session for a different transcript version.
+        row = conn.execute(f"""
             insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling,
                                              explanation_language)
-            values (%(email)s, %(channel)s, %(video)s, %(index)s, %(original)s, %(retelling)s, %(language)s)
+            select email, channel_id, video_id, %(index)s, %(original)s, %(retelling)s, %(language)s
+              from ai.semantic_sessions where {_KEY} and (transcript_hash is null or transcript_hash = %(version)s)
             on conflict (email, channel_id, video_id, sentence_index) do update set
-                original = excluded.original, retelling = excluded.retelling,
+                retelling = excluded.retelling,
                 explanation_language = excluded.explanation_language,
                 attempts = ai.semantic_answers.attempts
                            + (ai.semantic_answers.result is not null or ai.semantic_answers.scoring_since is not null)::int,
                 result = null, scoring_since = null, answered_at = now(), scored_at = null
             where ai.semantic_answers.retelling is distinct from excluded.retelling
+              and ai.semantic_answers.original = excluded.original
               and (ai.semantic_answers.attempts < %(max)s
                    or (ai.semantic_answers.result is null and ai.semantic_answers.scoring_since is null))
             returning attempts""", params).fetchone()
         if row:
             return row['attempts']
         current = conn.execute(f"""select attempts, retelling from ai.semantic_answers
-                                   where {_KEY} and sentence_index = %(index)s""", params).fetchone()
+                                   join ai.semantic_sessions using (email, channel_id, video_id)
+                                   where {_KEY} and sentence_index = %(index)s and original = %(original)s
+                                     and (transcript_hash is null or transcript_hash = %(version)s)""", params).fetchone()
+        if not current:
+            raise ContentError("Saved retelling belongs to a different transcript edition", 409)
         return current['attempts'] if current['retelling'] == retelling else None
 
 

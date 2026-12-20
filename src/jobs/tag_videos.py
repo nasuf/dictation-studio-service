@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from content import repository as content_repository
 from content import tags
+from content.difficulty import transcript_hash
 from insights import repository as insights_repository
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -24,9 +25,9 @@ logger = logging.getLogger('tag_videos')
 IN_PARALLEL = 4
 
 
-def _overview(channel_id, video_id):
-    """The video's AI overview, the Chinese one first (the batch job writes it for every video), or None."""
-    rows = insights_repository.get_insights(channel_id, video_id)
+def _overview(channel_id, video_id, current_hash):
+    """The current transcript's AI overview, preferring Chinese, or None."""
+    rows = insights_repository.get_insights(channel_id, video_id, current_hash)
     for language in ('zh', 'en'):
         row = rows.get(language)
         if row and row['status'] == 'ready' and row['overview']:
@@ -35,7 +36,7 @@ def _overview(channel_id, video_id):
 
 
 def _pending(retag):
-    """[(channel_id, video_id, title, transcript)] still to tag."""
+    """[(channel_id, video_id, title, transcript_json)] still to tag."""
     pending = []
     for channel_id, video in content_repository.iter_all_videos():
         video_id = video.get('video_id')
@@ -43,14 +44,14 @@ def _pending(retag):
             continue
         if not retag and tags.stored(video):
             continue
-        pending.append((channel_id, video_id, video.get('title') or video_id, json.loads(video['transcript'])))
+        pending.append((channel_id, video_id, video.get('title') or video_id, video['transcript']))
     return sorted(pending)
 
 
 def _tag_one(job):
-    channel_id, video_id, title, transcript = job
-    overview = _overview(channel_id, video_id)
-    picked, usage = tags.pick(title, overview, None if overview else transcript)
+    channel_id, video_id, title, transcript_json = job
+    overview = _overview(channel_id, video_id, transcript_hash(transcript_json))
+    picked, usage = tags.pick(title, overview, None if overview else json.loads(transcript_json))
     tags.save(channel_id, video_id, picked)
     return picked, usage, overview is not None
 

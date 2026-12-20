@@ -16,9 +16,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import VISIBILITY_ALL
 from content import repository as content_repository
-from content import tags
 from content.difficulty import transcript_hash
-from insights import generator, repository
+from insights import generator, repository, service
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 logger = logging.getLogger('generate_insights')
@@ -45,7 +44,7 @@ def _pending(channel_filter, visibility, min_sentences, output_language):
             if len(transcript) < min_sentences:
                 continue
             current = transcript_hash(video['transcript'])
-            if done.get((channel_id, video_id)) == current:
+            if (channel_id, video_id, current) in done:
                 continue
             pending.append((channel_id, video_id, video.get('title') or video_id, transcript, language, current))
     return pending
@@ -53,10 +52,14 @@ def _pending(channel_filter, visibility, min_sentences, output_language):
 
 def _generate_one(job, output_language):
     channel_id, video_id, title, transcript, language, current_hash = job
-    result = generator.generate(title, transcript, language, output_language)
-    repository.save_insight(channel_id, video_id, current_hash, language, result['model'],
-                            result['overview'], result['sentences'], result['usage'], output_language)
-    tags.tag_if_untagged(channel_id, video_id, title, result['overview'])
+    # The queue may have waited through an edit or an on-demand request.
+    current = content_repository.get_video_field(channel_id, video_id, 'transcript')
+    if not current or transcript_hash(current) != current_hash:
+        return None
+    claim = repository.claim_generation(channel_id, video_id, output_language, current_hash, language)
+    if claim is None:
+        return None
+    result = service.generate_claimed(claim, title, transcript, language)
     missing = sum(1 for s in result['sentences'] if s is None)
     return {'video': f"{channel_id}/{video_id}", 'sentences': len(transcript), 'missing': missing, **result['usage']}
 
@@ -81,7 +84,7 @@ def main(argv=None):
         return 0
 
     pending = pending[:args.limit] if args.limit else pending
-    done = failed = 0
+    done = failed = skipped = 0
     totals = {}
     with ThreadPoolExecutor(max_workers=VIDEOS_IN_PARALLEL) as pool:
         futures = {pool.submit(_generate_one, job, args.output_language): job for job in pending}
@@ -89,14 +92,17 @@ def main(argv=None):
             channel_id, video_id = futures[future][0], futures[future][1]
             try:
                 stats = future.result()
+                if stats is None:
+                    skipped += 1
+                    continue
                 done += 1
                 for key in ('prompt_tokens', 'completion_tokens'):
                     totals[key] = totals.get(key, 0) + stats.get(key, 0)
-                logger.info(f"[{done + failed}/{len(pending)}] {stats}")
+                logger.info(f"[{done + failed + skipped}/{len(pending)}] {stats}")
             except Exception as e:
                 failed += 1
-                logger.error(f"[{done + failed}/{len(pending)}] {channel_id}/{video_id} failed: {e}")
-    logger.info(f"Generated {done}, failed {failed}, tokens {totals}")
+                logger.error(f"[{done + failed + skipped}/{len(pending)}] {channel_id}/{video_id} failed: {e}")
+    logger.info(f"Generated {done}, skipped {skipped}, failed {failed}, tokens {totals}")
     return 1 if failed and not done else 0
 
 

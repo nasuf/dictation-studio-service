@@ -6,8 +6,9 @@ import os
 import re
 from datetime import datetime, timezone
 
-from content import repository
+from content import repository, transcript_versions
 from content.errors import ContentError
+from content.difficulty import transcript_hash
 from content.transcript_utils import parse_srt_file
 from core.batch import run_video_batch
 
@@ -18,18 +19,21 @@ def _now_ms():
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
-def get_transcript(channel_id, video_id):
+def get_transcript(channel_id, video_id, *, email=None, include_version=False):
     """Returns {channel_id, video_id, title, transcript}."""
     video_data = repository.get_video(channel_id, video_id)
     if not video_data:
         logger.warning(f"Video {video_id} not found in channel {channel_id}")
         raise ContentError("Video not found", 404)
 
+    if email:
+        video_data = transcript_versions.for_learner(email, channel_id, video_id, video_data)
     logger.info(f"Retrieved transcript for video {video_id} in channel {channel_id}")
     return {
         "channel_id": channel_id,
         "video_id": video_id,
         "title": video_data['title'],
+        **({"transcriptVersion": transcript_hash(video_data["transcript"])} if include_version else {}),
         "transcript": json.loads(video_data['transcript'])
     }
 
@@ -46,7 +50,8 @@ def update_transcript_item(channel_id, video_id, index, transcript_item):
         raise ContentError("Invalid transcript index", 400)
 
     transcript[index] = transcript_item
-    repository.set_video_field(channel_id, video_id, 'transcript', json.dumps(transcript))
+    transcript_versions.publish(channel_id, video_id, json.dumps(transcript),
+                                previous=video_data['transcript'], source='item')
     logger.info(f"Updated transcript item {index} for video {video_id} in channel {channel_id}")
 
 
@@ -63,11 +68,12 @@ def restore_video_transcript(channel_id, video_id):
         restored = False
         if 'original_transcript' in video_data:
             try:
-                original_transcript = json.loads(video_data['original_transcript'])
-                repository.set_video_field(channel_id, video_id, 'transcript', json.dumps(original_transcript))
-                repository.delete_video_field(channel_id, video_id, 'original_transcript')
+                transcript_versions.publish(channel_id, video_id, video_data['original_transcript'],
+                                            previous=video_data['transcript'], source='original', restore=True)
                 restored = True
                 logger.info(f"Successfully restored transcript from original_transcript for video {video_id}")
+            except ContentError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to restore from original_transcript: {str(e)}")
 
@@ -82,8 +88,8 @@ def restore_video_transcript(channel_id, video_id):
             if transcript is None:
                 return False, f"Unable to parse SRT file for video: {video_id}", 500
 
-            repository.set_video_field(channel_id, video_id, 'transcript', json.dumps(transcript))
-            repository.delete_video_field(channel_id, video_id, 'original_transcript')
+            transcript_versions.publish(channel_id, video_id, json.dumps(transcript),
+                                        previous=video_data['transcript'], source='srt', restore=True)
             logger.info(f"Successfully restored transcript from SRT file for video {video_id}")
 
         return True, f"Transcript restored successfully for video {video_id}", 200
@@ -93,18 +99,12 @@ def restore_video_transcript(channel_id, video_id):
         return False, f"Error restoring transcript for video {video_id}", 500
 
 
-def restored_transcript(channel_id, video_id):
+def restored_transcript(channel_id, video_id, include_version=False):
     """The transcript to return after a successful restore."""
-    video_data = repository.get_video(channel_id, video_id)
-    return {
-        "channel_id": channel_id,
-        "video_id": video_id,
-        "title": video_data['title'],
-        "transcript": json.loads(repository.get_video_field(channel_id, video_id, 'transcript'))
-    }
+    return get_transcript(channel_id, video_id, include_version=include_version)
 
 
-def update_video_transcript(channel_id, video_id, new_transcript):
+def update_video_transcript(channel_id, video_id, new_transcript, expected=None):
     """Replace the transcript, keeping the first version in original_transcript.
     Returns (success, message, status_code)"""
     try:
@@ -115,16 +115,15 @@ def update_video_transcript(channel_id, video_id, new_transcript):
         if not video_data:
             return False, f"Video {video_id} not found in channel {channel_id}", 404
 
-        if 'original_transcript' not in video_data:
-            original_transcript = json.loads(video_data['transcript'])
-            repository.set_video_field(channel_id, video_id, 'original_transcript', json.dumps(original_transcript))
-
-        repository.set_video_field(channel_id, video_id, 'updated_at', _now_ms())
-        repository.set_video_field(channel_id, video_id, 'transcript', json.dumps(new_transcript))
-
+        if expected is not None and transcript_hash(video_data['transcript']) != expected:
+            raise ContentError("Transcript changed. Reload before editing.", 409)
+        transcript_versions.publish(channel_id, video_id, json.dumps(new_transcript),
+                                    previous=video_data['transcript'], source='admin', keep_original=True)
         logger.info(f"Updated transcript for video {video_id} in channel {channel_id}")
         return True, f"Transcript updated successfully for video {video_id}", 200
 
+    except ContentError as e:
+        return False, e.message, e.status
     except Exception as e:
         logger.error(f"Error updating transcript for video {video_id}: {str(e)}")
         return False, f"Error updating transcript for video {video_id}", 500
@@ -320,12 +319,9 @@ def process_single_video_filter_application(channel_id, video_id, filters):
                 "status_code": 404
             }
 
-        if 'original_transcript' not in video_data:
-            repository.set_video_field(channel_id, video_id, 'original_transcript', json.dumps(current_transcript))
-
         filtered_transcript, filter_stats = apply_filters_to_transcript(current_transcript, filters)
-        repository.set_video_field(channel_id, video_id, 'transcript', json.dumps(filtered_transcript))
-        repository.set_video_field(channel_id, video_id, 'updated_at', _now_ms())
+        version = transcript_versions.publish(channel_id, video_id, json.dumps(filtered_transcript),
+                                              previous=video_data['transcript'], source='filter', keep_original=True)
 
         total_changes = sum(filter_stats.values())
         filter_details = [f"'{filter_text}': {count} times" for filter_text, count in filter_stats.items() if count > 0]
@@ -343,6 +339,7 @@ def process_single_video_filter_application(channel_id, video_id, filters):
             "total_changes": total_changes,
             "filter_stats": filter_stats,
             "filters_applied": len(filters),
+            "transcriptVersion": version,
             "transcript": filtered_transcript
         }
 

@@ -4,6 +4,9 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 
+from content.errors import ContentError
+from content.transcript_versions import for_learner
+from content.difficulty import transcript_hash
 from users import repository
 from users.errors import UserError
 
@@ -26,43 +29,54 @@ def _today_start_ms():
     return str(int(today_start_utc.timestamp() * 1000))
 
 
+def _edition(email, channel_id, video_id, *, saving=False, expected=None):
+    video = repository.get_video(channel_id, video_id)
+    if not video:
+        raise UserError("Video not found", 404)
+    try:
+        selected = for_learner(email, channel_id, video_id, video, expected=expected,
+                               legacy_save=saving and expected is None)
+    except ContentError as exc:
+        raise UserError(exc.message, exc.status) from exc
+    if not selected.get('transcript'):
+        return {}
+    return {'transcriptVersion': transcript_hash(selected['transcript'])}
+
+
 def save_progress(user_email, progress_data):
-    """Store progress for one video and add the practice duration to every counter."""
+    """Check the edition before saving the attempt and counters together."""
     channel_id = progress_data['channelId']
     video_id = progress_data['videoId']
-    if not repository.video_exists(channel_id, video_id):
-        raise UserError("Video not found", 404)
-    user_data = _require_user(user_email)
+    version = _edition(user_email, channel_id, video_id, saving=True, expected=progress_data.get('transcriptVersion'))
+    user = repository._user_key(user_email)
+    key = f"{channel_id}:{video_id}"
+    result = {}
 
-    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-    dictation_progress[f"{channel_id}:{video_id}"] = {
-        'userInput': progress_data['userInput'],
-        'currentTime': progress_data['currentTime'],
-        'overallCompletion': progress_data['overallCompletion']
-    }
-    repository.set_json_field(user_email, 'dictation_progress', dictation_progress)
+    def txn(pipe):
+        if not pipe.exists(user):
+            raise UserError("User not found", 404)
+        raw, times = pipe.hmget(user, ['dictation_progress', 'duration_data'])
+        records = json.loads(raw or '{}')
+        record = records.get(key, {})
+        if record.get('transcriptVersion') and record['transcriptVersion'] != version.get('transcriptVersion'):
+            raise UserError("Different transcript edition. Reopen the exercise.", 409)
+        records[key] = {**record, **version, **{field: progress_data[field] for field in
+                                             ('userInput', 'currentTime', 'overallCompletion')}}
+        duration = json.loads(times or EMPTY_DURATION_DATA)
+        delta = progress_data['duration']
+        duration['duration'] += delta
+        channel = duration['channels'].setdefault(channel_id, {"duration": 0, "videos": {}})
+        channel['duration'] += delta
+        channel['videos'][video_id] = channel['videos'].get(video_id, 0) + delta
+        today = _today_start_ms()
+        duration['date'][today] = duration['date'].get(today, 0) + delta
+        result.update(videoDuration=channel['videos'][video_id], channelTotalDuration=channel['duration'],
+                      totalDuration=duration['duration'], dailyDuration=duration['date'][today])
+        pipe.multi()
+        pipe.hset(user, mapping={'dictation_progress': json.dumps(records), 'duration_data': json.dumps(duration)})
 
-    duration_data = json.loads(user_data.get('duration_data', EMPTY_DURATION_DATA))
-    duration_increment = progress_data['duration']
-
-    duration_data['duration'] += duration_increment
-
-    channel = duration_data['channels'].setdefault(channel_id, {"duration": 0, "videos": {}})
-    channel['duration'] += duration_increment
-    channel['videos'][video_id] = channel['videos'].get(video_id, 0) + duration_increment
-
-    today = _today_start_ms()
-    duration_data['date'][today] = duration_data['date'].get(today, 0) + duration_increment
-
-    repository.set_json_field(user_email, 'duration_data', duration_data)
-
-    logger.info(f"Updated progress and duration for user: {user_email}, channel: {channel_id}, video: {video_id}")
-    return {
-        "videoDuration": channel['videos'][video_id],
-        "channelTotalDuration": channel['duration'],
-        "totalDuration": duration_data['duration'],
-        "dailyDuration": duration_data['date'][today]
-    }
+    repository.redis_user_client.transaction(txn, user)
+    return result
 
 
 def get_video_progress(user_email, channel_id, video_id):
@@ -78,6 +92,7 @@ def get_video_progress(user_email, channel_id, video_id):
     return {
         "channelId": channel_id,
         "videoId": video_id,
+        **({'transcriptVersion': progress['transcriptVersion']} if 'transcriptVersion' in progress else {}),
         "userInput": progress['userInput'],
         "currentTime": progress['currentTime'],
         "overallCompletion": progress['overallCompletion']
@@ -156,22 +171,21 @@ def get_durations(user_email):
 
 def init_video_progress(user_email, channel_id, video_id):
     """Create empty progress for a newly registered video, keeping any existing progress."""
-    user_data = repository.get_user_data(user_email)
-    if not user_data:
-        return
+    edition = _edition(user_email, channel_id, video_id)
+    user = repository._user_key(user_email)
+    key = f"{channel_id}:{video_id}"
 
-    dictation_progress = json.loads(user_data.get('dictation_progress', '{}'))
-    progress_key = f"{channel_id}:{video_id}"
-    if progress_key in dictation_progress:
-        return
+    def txn(pipe):
+        if not pipe.exists(user):
+            return
+        records = json.loads(pipe.hget(user, 'dictation_progress') or '{}')
+        if key in records:
+            return
+        records[key] = {**edition, 'userInput': {}, 'currentTime': int(time.time() * 1000), 'overallCompletion': 0}
+        pipe.multi()
+        pipe.hset(user, 'dictation_progress', json.dumps(records))
 
-    dictation_progress[progress_key] = {
-        'userInput': {},  # Empty user input
-        'currentTime': int(time.time() * 1000),  # Current Unix epoch milliseconds
-        'overallCompletion': 0  # 0% completion
-    }
-    repository.set_json_field(user_email, 'dictation_progress', dictation_progress)
-    logger.info(f"Initialized empty dictation progress for user: {user_email}, channel: {channel_id}, video: {video_id}")
+    repository.redis_user_client.transaction(txn, user)
 
 
 def get_usage_stats(days):

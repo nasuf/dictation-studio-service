@@ -1,7 +1,7 @@
 """AI video insights for a user: what they may see depends on their AI access (payments/entitlements.py).
 
 Insights are generated on demand: the first user to open a video in an explanation language starts the
-generation in the background, and everyone after them shares the stored result. The rows fill in batch by
+generation in the background, and others on that transcript version share the result. The rows fill in batch by
 batch, so the client polls while the status is 'generating'. Explanations are in Chinese or English;
 Traditional Chinese is converted from the Chinese ones (OpenCC), with no extra generation.
 Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
@@ -20,6 +20,7 @@ from content import repository as content_repository
 from content import tags
 from content.difficulty import transcript_hash
 from content.errors import ContentError
+from content.transcript_versions import for_learner, learner_hashes
 from insights import generator, repository, summary
 from payments import entitlements
 
@@ -59,19 +60,33 @@ def _spawn(work):
     threading.Thread(target=work, daemon=True, name='insight-generation').start()
 
 
-def _generate(channel_id, video_id, out, started_at, title, transcript, language):
+def generate_claimed(claim: repository.Generation, title, transcript, language):
+    """Run one claimed version, whether requested by a learner or the explicit batch job."""
     try:
         result = generator.generate(
-            title, transcript, language, out,
-            on_progress=lambda overview, sentences: repository.save_progress(
-                channel_id, video_id, out, started_at, overview, sentences))
-        repository.finish_generation(channel_id, video_id, out, started_at, result['model'], result['overview'],
-                                     result['sentences'], result['usage'])
-        logger.info(f"Generated {out} insights for {channel_id}/{video_id}: {result['usage']}")
-        tags.tag_if_untagged(channel_id, video_id, title, result['overview'])
+            title, transcript, language, claim.output_language,
+            on_progress=lambda overview, sentences: repository.save_progress(claim, overview, sentences))
+        saved = repository.finish_generation(claim, result['model'], result['overview'], result['sentences'],
+                                             result['usage'])
+    except Exception:
+        repository.fail_generation(claim)
+        raise
+    # Tags belong to the whole video. An old version or a superseded worker must not set them.
+    if saved:
+        current = content_repository.get_video_field(claim.channel_id, claim.video_id, 'transcript')
+        if current and transcript_hash(current) == claim.transcript_hash:
+            tags.tag_if_untagged(claim.channel_id, claim.video_id, title, result['overview'])
+    return result
+
+
+def _generate(claim, title, transcript, language):
+    try:
+        result = generate_claimed(claim, title, transcript, language)
+        logger.info(f"Generated {claim.output_language} insights for {claim.channel_id}/{claim.video_id}: "
+                    f"{result['usage']}")
     except Exception as e:
-        logger.error(f"Generating {out} insights for {channel_id}/{video_id} failed: {type(e).__name__}: {e}")
-        repository.fail_generation(channel_id, video_id, out, started_at)
+        logger.error(f"Generating {claim.output_language} insights for {claim.channel_id}/{claim.video_id} failed: "
+                     f"{type(e).__name__}: {e}")
 
 
 def _may_generate(email, video):
@@ -95,31 +110,31 @@ def _settled(insight):
 
 
 def _current_insight(email, channel_id, video_id, out):
-    """The insight row for the video's current transcript, starting its generation if there is none.
+    """The insight row for the learner's transcript version, starting its generation if there is none.
     None when the video can't have insights (unsupported language, no transcript, cap reached)."""
     video = content_repository.get_video(channel_id, video_id)
     if not video:
         raise ContentError("Video not found", 404)
+    video = for_learner(email, channel_id, video_id, video)
     transcript_json = video.get('transcript')
     language = (content_repository.get_channel(channel_id) or {}).get('language')
     if not transcript_json or language not in generator.SUPPORTED_LANGUAGES:
         return None
     current = transcript_hash(transcript_json)
-    insight = repository.get_insight(channel_id, video_id, out)
-    if insight and insight['transcript_hash'] == current and _settled(insight):
+    insight = repository.get_insight(channel_id, video_id, out, current)
+    if insight and _settled(insight):
         return insight
     if not _may_generate(email, video):
-        return insight if insight and insight['transcript_hash'] == current else None
+        return insight
     transcript = json.loads(transcript_json)
     if not transcript:
         return None
-    started_at = repository.claim_generation(channel_id, video_id, out, current, language)
-    if started_at is not None:
+    claim = repository.claim_generation(channel_id, video_id, out, current, language)
+    if claim is not None:
         title = video.get('title') or video_id
-        _spawn(lambda: _generate(channel_id, video_id, out, started_at, title, transcript, language))
+        _spawn(lambda: _generate(claim, title, transcript, language))
     # Read back: our claim, or whichever generation got there first
-    insight = repository.get_insight(channel_id, video_id, out)
-    return insight if insight and insight['transcript_hash'] == current else None
+    return repository.get_insight(channel_id, video_id, out, current)
 
 
 def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_overview=False):
@@ -145,6 +160,7 @@ def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_ove
         'access': {'full': full_access, 'overview': overview_access, 'sentenceLimit': sentence_limit},
         'overview': overview,
         'sentences': sentences,
+        'transcriptVersion': insight['transcript_hash'],
         'language': insight['language'],
         'outputLanguage': out,
         'generatedAt': int(insight['created_at'].timestamp() * 1000),
@@ -173,10 +189,12 @@ def get_glossary(email, words, ui_language='zh'):
     words are explained; the rest are 'locked'."""
     out = output_language(ui_language)
     requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
-    rows = repository.find_words(sorted({n for _, n in requested})) if requested else []
-    rows = [r for r in rows if r['output_language'] == out]
+    rows = repository.find_words(sorted({n for _, n in requested}), out) if requested else []
+    versions = learner_hashes(email, {(r['channel_id'], r['video_id']) for r in rows})
     by_key = {}
     for row in rows:
+        if versions.get((row['channel_id'], row['video_id'])) != row['transcript_hash']:
+            continue
         by_key.setdefault(row['word'], []).append(row)
         if row['lemma'] and row['lemma'] != row['word']:
             by_key.setdefault(row['lemma'], []).append(row)

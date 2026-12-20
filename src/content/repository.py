@@ -4,6 +4,7 @@ import json
 
 from config import CHANNEL_PREFIX, TRANSCRIPT_FILTERS_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from core.redis_manager import RedisManager
+from content.errors import ContentError
 
 redis_manager = RedisManager()
 redis_resource_client = redis_manager.get_resource_client()
@@ -81,8 +82,30 @@ def get_video_field(channel_id, video_id, field):
     return redis_resource_client.hget(_video_key(channel_id, video_id), field)
 
 
-def save_video(channel_id, video_id, mapping):
-    redis_resource_client.hset(_video_key(channel_id, video_id), mapping=mapping)
+def save_video(channel_id, video_id, mapping, *, create=False):
+    """A public video and its channel become visible in the same Redis transaction."""
+    vk, ck = _video_key(channel_id, video_id), _channel_key(channel_id)
+    publish = mapping.get('visibility') == 'public'
+
+    def txn(pipe):
+        exists = pipe.exists(vk)
+        if create and exists:
+            raise ContentError("Video already exists", 409)
+        if not create and not exists:
+            raise ContentError("Video not found", 404)
+        if (publish or create) and not pipe.exists(ck):
+            raise ContentError("Channel not found", 404)
+        make_public = publish and pipe.hget(ck, 'visibility') != 'public'
+        if create:
+            videos = json.loads(pipe.hget(ck, 'videos') or '[]')
+        pipe.multi()
+        pipe.hset(vk, mapping=mapping)
+        if make_public:
+            pipe.hset(ck, 'visibility', 'public')
+        if create and video_id not in videos:
+            pipe.hset(ck, 'videos', json.dumps([*videos, video_id]))
+
+    redis_resource_client.transaction(txn, vk, ck)
 
 
 def set_video_field(channel_id, video_id, field, value):
@@ -94,7 +117,8 @@ def delete_video_field(channel_id, video_id, field):
 
 
 def delete_video(channel_id, video_id):
-    redis_resource_client.delete(_video_key(channel_id, video_id))
+    from content.transcript_versions import keys
+    redis_resource_client.delete(_video_key(channel_id, video_id), *keys(channel_id, video_id))
 
 
 def iter_channel_videos(channel_id):

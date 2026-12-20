@@ -1,13 +1,15 @@
 """HTTP layer for transcripts: fetch, edit, restore, summary, filters, refined flag.
 The logic lives in transcript_service.py."""
+import json
 import logging
 
 from flask import request, jsonify
 from flask_restx import Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from content import transcript_service
+from content import repository, transcript_service, transcript_versions
 from content.errors import ContentError
+from content.difficulty import transcript_hash
 from content.namespace import ns
 from core.auth_helpers import admin_required, is_admin
 from payments.plans import check_dictation_quota
@@ -80,15 +82,23 @@ class VideoTranscript(Resource):
         Free users get it only for videos opened on their dictation quota (POST /user/register_dictation)."""
         try:
             email = get_jwt_identity()
-            transcript = transcript_service.get_transcript(channel_id, video_id)
-            if not is_admin(email):
+            admin = is_admin(email)
+            editing = request.args.get('editing') == '1'
+            if editing and not admin:
+                raise ContentError("Administrator access required", 403)
+            if not admin:
+                if not repository.video_exists(channel_id, video_id):
+                    raise ContentError("Video not found", 404)
                 quota = check_dictation_quota(email, channel_id, video_id)
                 # notifyQuota: a free plan, and this video isn't on the quota yet
                 if quota['notifyQuota']:
                     error = "Video not opened on the dictation quota" if quota['canProceed'] else "Dictation quota used up"
                     # The title only, so the locked page can still name the video
-                    return {"error": error, "quota": quota, "title": transcript.get('title', '')}, 403
-            return transcript, 200
+                    title = repository.get_video_field(channel_id, video_id, 'title')
+                    return {"error": error, "quota": quota, "title": title or ''}, 403
+            return transcript_service.get_transcript(
+                channel_id, video_id, email=None if editing else email,
+                include_version=editing or request.args.get('versioned') == '1'), 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:
@@ -127,9 +137,10 @@ class FullVideoTranscriptUpdate(Resource):
     def put(self, channel_id, video_id):
         """Update the entire transcript for a video, meanwhile copy original transcript to original_transcript"""
         new_transcript = request.json.get('transcript')
-        success, message, status_code = transcript_service.update_video_transcript(channel_id, video_id, new_transcript)
+        success, message, status_code = transcript_service.update_video_transcript(
+            channel_id, video_id, new_transcript, request.json.get("expected"))
         if success:
-            return {"message": message}, status_code
+            return {"message": message, "transcriptVersion": transcript_hash(json.dumps(new_transcript))}, status_code
         return {"error": message}, status_code
 
 @ns.route('/<string:channel_id>/batch-transcript-update')
@@ -194,7 +205,8 @@ class RestoreVideoTranscript(Resource):
         """Restore transcript for a specific video from original_transcript or SRT file"""
         success, message, status_code = transcript_service.restore_video_transcript(channel_id, video_id)
         if success:
-            return transcript_service.restored_transcript(channel_id, video_id), status_code
+            return transcript_service.restored_transcript(
+                channel_id, video_id, include_version=request.args.get('versioned') == '1'), status_code
         return {"error": message}, status_code
 
 @ns.route('/<string:channel_id>/transcript-summary')
@@ -321,6 +333,7 @@ class SingleVideoApplyFilters(Resource):
                     "filters_applied": len(filters),
                     "total_changes": result.get("total_changes", 0),
                     "filter_stats": result.get("filter_stats", {}),
+                    "transcriptVersion": result["transcriptVersion"],
                     "transcript": result.get("transcript", [])
                 }, 200
             logger.error(f"Failed to apply filters to video {video_id} in channel {channel_id}: {result.get('message', 'Unknown error')}")
@@ -398,3 +411,28 @@ class MarkVideoRefined(Resource):
         except Exception as e:
             logger.error(f"Error getting refined status for video {video_id}: {str(e)}")
             return {"error": "Error getting refined status"}, 500
+
+@ns.route('/<string:channel_id>/<string:video_id>/transcript-versions')
+class TranscriptVersions(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self, channel_id, video_id):
+        """List current and immutable historical editions without learner data."""
+        try:
+            return transcript_versions.versions(channel_id, video_id), 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+
+    @jwt_required()
+    @admin_required()
+    def put(self, channel_id, video_id):
+        """Activate an archived edition for new learners only, using compare-and-set."""
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), str) and body[k]
+                                                 for k in ('version', 'expected')):
+            return {"error": "version and expected are required"}, 400
+        try:
+            current = transcript_versions.activate(channel_id, video_id, body['version'], body['expected'])
+            return {"current": current}, 200
+        except ContentError as e:
+            return {"error": e.message}, e.status

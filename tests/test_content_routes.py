@@ -365,3 +365,94 @@ def test_signed_out_visitors_browse_public_videos_only(env):
     client.application.config['PROPAGATE_EXCEPTIONS'] = True
     assert client.get(f'/service/video-transcript/{CH}/{VID}').status_code == 401
     assert client.get('/service/random-video').status_code == 401
+
+
+def test_publishing_one_video_reveals_channel_without_touching_siblings(env, resource_redis):
+    client, admin, user, _ = env
+    resource_redis.hset(f'channel:{CH}', 'visibility', 'private')
+    resource_redis.hset(f'video:{CH}:{VID}', 'visibility', 'private')
+    other = _video(resource_redis, VID2)
+    path = f'/service/video-list/{CH}/{VID}'
+    assert client.put(path, headers=user, json={'visibility': 'public'}).status_code == 403
+    assert client.put(path, headers=admin, json={'title': 'Rename'}).status_code == 200
+    assert resource_redis.hget(f'channel:{CH}', 'visibility') == 'private'
+    response = client.put(path, headers=admin, json={'visibility': 'public'})
+    assert response.status_code == 200
+    assert response.json['channel_visibility'] == response.json['visibility'] == 'public'
+    assert [v['video_id'] for v in client.get('/service/videos').json['videos']] == [VID]
+    assert _video(resource_redis, VID2) == other
+    assert client.put(path, headers=admin, json={'visibility': 'private'}).status_code == 200
+    assert resource_redis.hget(f'channel:{CH}', 'visibility') == 'public'
+    assert _video(resource_redis, VID2) == other
+
+
+def test_orphan_cannot_partially_publish(env, resource_redis):
+    client, admin, _, _ = env
+    resource_redis.delete(f'channel:{CH}')
+    before = _video(resource_redis, VID2)
+    r = client.put(f'/service/video-list/{CH}/{VID2}', headers=admin, json={'visibility': 'public'})
+    assert r.status_code == 404 and before == _video(resource_redis, VID2)
+    assert not resource_redis.exists(f'channel:{CH}')
+
+
+def test_editions_survive_admin_edits_and_rollbacks(env, resource_redis, redis):
+    from content.difficulty import transcript_hash
+    from payments.plans import register_dictation_video
+    from users import progress_service
+    from users.errors import UserError
+
+    client, admin, user, _ = env
+    first = transcript_hash(_video(resource_redis)['transcript'])
+    assert register_dictation_video(USER, CH, VID)
+    records = {f'{CH}:{VID}': {'userInput': {'2': 'Bye'}, 'overallCompletion': 33, 'currentTime': 12345},
+               'other:other': {'userInput': {'0': 'hello'}, 'overallCompletion': 100, 'currentTime': 123}}
+    redis.hset(f'user:{USER}', 'dictation_progress', json.dumps(records))
+    old_user = redis.hgetall(f'user:{USER}')
+    uri = f'/service/{CH}/{VID}'
+    learn = f'/service/video-transcript/{CH}/{VID}'
+    versions = uri + '/transcript-versions'
+    put = uri + '/full-transcript'
+    merged = [{'start': 0.0, 'end': 3.0, 'transcript': 'A different sentence.'}]
+    result = client.put(put, headers=admin, json={'transcript': merged, 'expected': first})
+    second = result.json['transcriptVersion']
+    assert second != first
+    assert client.get(versions, headers=user).status_code == 403
+    assert client.get(learn + '?editing=1', headers=user).status_code == 403
+    assert client.get(learn + '?versioned=1', headers=user).json['transcriptVersion'] == first
+    assert client.get(learn, headers=user).json['transcript'] == T1
+    assert client.get(learn + '?editing=1', headers=admin).json['transcript'] == merged
+    progress_service.init_video_progress(ADMIN, CH, VID)
+    assert client.get(learn, headers=admin).json['transcript'] == merged
+    assert client.put(put, headers=admin, json={'transcript': T1, 'expected': first}).status_code == 409
+    assert len(client.get(versions, headers=admin).json['editions']) == 2
+    assert client.put(versions, headers=admin, json={'version': first, 'expected': second}).status_code == 200
+    assert client.put(versions, headers=admin, json={'version': first, 'expected': second}).status_code == 409
+    assert client.get(learn, headers=admin).json['transcript'] == merged
+    assert client.get(learn + '?editing=1', headers=admin).json['transcript'] == T1
+    assert client.get(learn, headers=user).json['transcript'] == T1
+    attempt = dict(channelId=CH, videoId=VID, userInput={'2': 'Bye'}, overallCompletion=40,
+                   duration=32, currentTime=12346, transcriptVersion=second)
+    with pytest.raises(UserError) as exc:
+        progress_service.save_progress(USER, attempt)
+    assert exc.value.status == 409
+    assert redis.hgetall(f'user:{USER}') == old_user
+    progress_service.save_progress(USER, {**attempt, 'transcriptVersion': first})
+    progress = json.loads(redis.hget(f'user:{USER}', 'dictation_progress'))
+    assert progress['other:other'] == records['other:other']
+    assert progress[f'{CH}:{VID}']['transcriptVersion'] == first
+
+
+def test_reading_a_version_and_saving_after_concurrent_publication(env, resource_redis):
+    from content import transcript_versions as vt
+    from content.errors import ContentError
+    client, admin, _, _ = env
+    initial = _video(resource_redis)
+    updated = json.dumps(T1[:2])
+    vt.publish(CH, VID, updated, previous=initial['transcript'], source='refine', expected_record=initial)
+    with pytest.raises(ContentError):
+        vt.publish(CH, VID, json.dumps(T1[:1]), previous=initial['transcript'], source='refine')
+    assert _video(resource_redis)['transcript'] == updated
+    # An authorized in-flight read of the previous video may safely finish after publication.
+    assert vt.for_learner(ADMIN, CH, VID, initial)['transcript'] == initial['transcript']
+    assert client.get(f'/service/video-transcript/{CH}/{VID}', headers=admin).json['transcript'] == T1
+    assert _video(resource_redis)['transcript'] == updated

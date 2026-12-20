@@ -8,7 +8,7 @@ from flask_restx import Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
-from content import video_service
+from content import repository, video_service
 from content.errors import ContentError
 from content.namespace import ns
 from payments import plans
@@ -242,7 +242,9 @@ class YouTubeVideoUpdate(Resource):
             video_service.update_video(channel_id, video_id, request.json)
         except ContentError as e:
             return {"error": e.message}, e.status
-        return {"message": f"Video {video_id} updated successfully"}, 200
+        return {"message": f"Video {video_id} updated successfully",
+                "visibility": repository.get_video_field(channel_id, video_id, 'visibility'),
+                "channel_visibility": repository.get_channel(channel_id).get('visibility')}, 200
 
 # Model for batch visibility update
 batch_visibility_update_model = ns.model('BatchVisibilityUpdate', {
@@ -264,6 +266,7 @@ class BatchVideoVisibilityUpdate(Resource):
                 "message": f"Batch visibility update completed: {success_count} successful, {error_count} failed",
                 "channel_id": channel_id,
                 "new_visibility": new_visibility,
+                "channel_visibility": repository.get_channel(channel_id).get('visibility'),
                 "total_videos": len(video_ids),
                 "success_count": success_count,
                 "error_count": error_count,
