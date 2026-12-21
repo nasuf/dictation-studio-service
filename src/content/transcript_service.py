@@ -6,7 +6,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from content import repository, transcript_versions
+from content import refinement, repository, transcript_versions
 from content.errors import ContentError
 from content.difficulty import transcript_hash
 from content.transcript_utils import parse_srt_file
@@ -209,8 +209,7 @@ def transcript_summary(channel_id):
             'transcript_count': transcript_count,
             'has_original': 'original_transcript' in video_data,
             'last_updated': last_updated,
-            'is_refined': video_data.get('is_refined', 'false').lower() == 'true',
-            'refined_at': int(video_data['refined_at']) if 'refined_at' in video_data else None
+            **refinement.status(video_data),
         })
 
     transcript_summaries.sort(key=lambda x: x.get('video_id', ''))
@@ -371,39 +370,55 @@ def batch_apply_filters(channel_id, video_ids, filters):
 
 # Refined flag
 
-def mark_refined(channel_id, video_id, is_refined, by=None):
-    """by: the admin marking it, to log the review marks it clears (scripts pass none)."""
+def mark_refined(channel_id: str, video_id: str, is_refined: bool, by: str | None = None, *,
+                 expected: str | None = None, refine_method: str | None = None,
+                 refine_version: str | None = None) -> dict:
+    """Update acceptance and resolve marks atomically for the edition the admin saw."""
+    if type(is_refined) is not bool:
+        raise ContentError("is_refined must be a boolean", 400)
+    if expected is not None and (not isinstance(expected, str) or not expected):
+        raise ContentError("Invalid expected transcript version", 400)
+    explicit = refine_method is not None or refine_version is not None
+    if explicit and not is_refined:
+        raise ContentError("Unmarking cannot change refinement provenance", 400)
+    supplied = refinement.origin(refine_method, refine_version) if explicit else None
+    key = repository._video_key(channel_id, video_id)
+
+    def txn(pipe):
+        video = pipe.hgetall(key)
+        if not video:
+            raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
+        if expected is not None and transcript_hash(video.get('transcript', '')) != expected:
+            raise ContentError("Transcript changed. Reload before reviewing.", 409)
+
+        now = _now_ms()
+        fields = {'is_refined': str(is_refined).lower(), 'updated_at': now}
+        if is_refined:
+            fields['refined_at'] = now
+            if supplied:
+                fields.update(supplied)
+            elif by:
+                fields.update(refinement.manual_origin(video))
+            else:
+                # Legacy offline scripts do not identify an engine version.
+                fields.update(refinement.origin('auto', None))
+            if by and video.get('review_marks'):
+                marks = json.loads(video['review_marks'])
+                if marks:
+                    fields['review_log'] = _review_log(video, marks, 'refined', by, now)
+        pipe.multi()
+        pipe.hset(key, mapping=fields)
+        pipe.hdel(key, 'review_marks' if is_refined else 'refined_at')
+        return refinement.status({**video, **fields})
+
+    return repository.redis_resource_client.transaction(txn, key, value_from_callable=True)
+
+
+def get_refined_status(channel_id: str, video_id: str) -> dict:
     video_data = repository.get_video(channel_id, video_id)
     if not video_data:
-        logger.warning(f"Video {video_id} not found in channel {channel_id}")
         raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
-
-    repository.set_video_field(channel_id, video_id, 'is_refined', str(is_refined).lower())
-    if is_refined:
-        repository.set_video_field(channel_id, video_id, 'refined_at', _now_ms())
-        # Refined means reviewed: the places left to check are done
-        if by:
-            _log_review(channel_id, video_id, video_data, json.loads(video_data.get('review_marks') or '[]'),
-                        'refined', by)
-        repository.delete_video_field(channel_id, video_id, 'review_marks')
-    else:
-        repository.delete_video_field(channel_id, video_id, 'refined_at')
-    repository.set_video_field(channel_id, video_id, 'updated_at', _now_ms())
-
-    status_text = "refined" if is_refined else "unrefined"
-    logger.info(f"Successfully marked video {video_id} in channel {channel_id} as {status_text}")
-    return status_text
-
-
-def get_refined_status(channel_id, video_id):
-    """Returns (is_refined, refined_at or None)."""
-    video_data = repository.get_video(channel_id, video_id)
-    if not video_data:
-        logger.warning(f"Video {video_id} not found in channel {channel_id}")
-        raise ContentError(f"Video {video_id} not found in channel {channel_id}", 404)
-
-    refined_at = video_data.get('refined_at')
-    return video_data.get('is_refined', 'false').lower() == 'true', int(refined_at) if refined_at else None
+    return refinement.status(video_data)
 
 
 # Review marks: the places auto-refine wasn't sure of, for an admin to check by hand.
@@ -426,10 +441,14 @@ def _log_review(channel_id, video_id, video_data, marks, resolution, by):
     each mark. resolution: 'checked' (that row) or 'refined' (the whole video)."""
     if not marks:
         return
+    repository.set_video_field(channel_id, video_id, 'review_log',
+                               _review_log(video_data, marks, resolution, by, _now_ms()))
+
+
+def _review_log(video_data, marks, resolution, by, at):
     log = json.loads(video_data.get('review_log') or '[]')
-    at = _now_ms()
     log += [{**m, 'resolution': resolution, 'at': at, 'by': by} for m in marks]
-    repository.set_video_field(channel_id, video_id, 'review_log', json.dumps(log, ensure_ascii=False))
+    return json.dumps(log, ensure_ascii=False)
 
 
 def save_review_marks(channel_id, video_id, marks, by=None):

@@ -7,7 +7,7 @@ from flask import request, jsonify
 from flask_restx import Resource, fields
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from content import repository, transcript_service, transcript_versions
+from content import refinement, repository, transcript_service, transcript_versions
 from content.errors import ContentError
 from content.difficulty import transcript_hash
 from content.namespace import ns
@@ -241,7 +241,10 @@ single_video_apply_filters_model = ns.model('SingleVideoApplyFilters', {
 
 # Model for marking video as refined
 mark_video_refined_model = ns.model('MarkVideoRefined', {
-    'is_refined': fields.Boolean(required=True, description='Whether the video transcript is marked as refined')
+    'is_refined': fields.Boolean(required=True, description='Whether the video transcript is marked as refined'),
+    'refine_version': fields.String(description='Refinement engine version, e.g. v6.2'),
+    'refine_method': fields.String(enum=list(refinement.METHODS)),
+    'expected': fields.String(description='Active transcript edition ID to check before applying'),
 })
 
 review_marks_model = ns.model('ReviewMarks', {
@@ -380,18 +383,24 @@ class MarkVideoRefined(Resource):
     @jwt_required()
     @admin_required()
     @ns.expect(mark_video_refined_model)
-    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access', 404: 'Not Found', 500: 'Server Error'})
+    @ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized Access',
+                       404: 'Not Found', 409: 'Transcript changed', 500: 'Server Error'})
     def post(self, channel_id, video_id):
         """Mark or unmark a video transcript as refined"""
         try:
-            is_refined = request.json.get('is_refined', False)
-            status_text = transcript_service.mark_refined(channel_id, video_id, is_refined, by=get_jwt_identity())
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return {"error": "A JSON object is required"}, 400
+            status = transcript_service.mark_refined(
+                channel_id, video_id, body.get('is_refined'), by=get_jwt_identity(),
+                expected=body.get('expected'), refine_version=body.get('refine_version'),
+                refine_method=body.get('refine_method'))
+            status_text = 'refined' if status['is_refined'] else 'unrefined'
             return {
                 "message": f"Video {video_id} marked as {status_text} successfully",
                 "channel_id": channel_id,
                 "video_id": video_id,
-                "is_refined": is_refined,
-                "refined_at": transcript_service._now_ms()
+                **status,
             }, 200
         except ContentError as e:
             return {"error": e.message}, e.status
@@ -404,8 +413,8 @@ class MarkVideoRefined(Resource):
     def get(self, channel_id, video_id):
         """Get the refined status of a video"""
         try:
-            is_refined, refined_at = transcript_service.get_refined_status(channel_id, video_id)
-            return {"channel_id": channel_id, "video_id": video_id, "is_refined": is_refined, "refined_at": refined_at}, 200
+            status = transcript_service.get_refined_status(channel_id, video_id)
+            return {"channel_id": channel_id, "video_id": video_id, **status}, 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:

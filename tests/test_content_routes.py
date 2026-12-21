@@ -87,7 +87,10 @@ def test_video_lists(env):
     everything = client.get('/service/video-list', headers=admin).json
     assert [c['channel_id'] for c in everything] == [CH]
     assert sorted(v['video_id'] for v in everything[0]['videos']) == [VID, VID2]
-    assert set(everything[0]['videos'][0]) == {'link', 'video_id', 'title', 'transcript', 'created_at'}
+    assert set(everything[0]['videos'][0]) == {
+        'link', 'video_id', 'title', 'transcript', 'created_at',
+        'is_refined', 'refined_at', 'refine_version', 'refine_method',
+    }
 
 
 def test_video_update_keeps_transcript(env, resource_redis):
@@ -179,9 +182,9 @@ def test_transcript_summary(env, resource_redis):
     assert resp['total_videos'] == 2
     assert resp['summaries'] == [
         {'video_id': VID, 'title': 'V1', 'transcript_count': 3, 'has_original': True, 'last_updated': 7,
-         'is_refined': True, 'refined_at': 5},
+         'is_refined': True, 'refined_at': 5, 'refine_method': None, 'refine_version': None},
         {'video_id': VID2, 'title': 'V2', 'transcript_count': 1, 'has_original': False, 'last_updated': None,
-         'is_refined': False, 'refined_at': None},
+         'is_refined': False, 'refined_at': None, 'refine_method': None, 'refine_version': None},
     ]
     assert client.get(f'/service/{CH}/transcript-summary', headers=user).status_code == 403
 
@@ -456,3 +459,83 @@ def test_reading_a_version_and_saving_after_concurrent_publication(env, resource
     assert vt.for_learner(ADMIN, CH, VID, initial)['transcript'] == initial['transcript']
     assert client.get(f'/service/video-transcript/{CH}/{VID}', headers=admin).json['transcript'] == T1
     assert _video(resource_redis)['transcript'] == updated
+
+
+def test_refinement_provenance_across_endpoints_and_revisions(env, resource_redis):
+    from content.difficulty import transcript_hash
+
+    client, admin, user, _ = env
+    url = f'/service/{CH}/{VID}/mark-refined'
+    first = transcript_hash(_video(resource_redis)['transcript'])
+    fields = {'is_refined': True, 'refine_version': 'v6.2', 'refine_method': 'auto'}
+    assert client.post(url, headers=user, json=fields).status_code == 403
+    response = client.post(url, headers=admin, json={**fields, 'expected': first}).json
+    fields['refined_at'] = response['refined_at']
+    assert fields['refined_at'] > 0
+    for record in (
+        response, client.get(url, headers=user).json,
+        client.get(f'/service/{CH}/transcript-summary', headers=admin).json['summaries'][0],
+        next(v for v in client.get(f'/service/video-list/{CH}', headers=admin).json['videos']
+             if v['video_id'] == VID),
+        next(v for v in client.get('/service/video-list', headers=admin).json[0]['videos']
+             if v['video_id'] == VID),
+    ):
+        assert {k: record[k] for k in fields} == fields
+
+    # A title change cannot relabel the transcript, even with an injected flag.
+    assert client.put(f'/service/video-list/{CH}/{VID}', headers=admin, json={
+        'title': 'Renamed', 'refine_version': 'v99', 'refine_method': 'manual', 'is_refined': False
+    }).status_code == 200
+    assert client.get(url, headers=user).json['refine_version'] == 'v6.2'
+    put = f'/service/{CH}/{VID}/full-transcript'
+    assert client.put(put, headers=admin, json={'transcript': T1}).status_code == 200
+    assert client.get(url, headers=user).json['refined_at'] == fields['refined_at']
+    second = client.put(put, headers=admin, json={'transcript': T1[:2]}).json['transcriptVersion']
+    status = client.get(url, headers=user).json
+    assert not status['is_refined'] and status['refined_at'] is None
+    assert status['refine_method'] == 'hybrid' and status['refine_version'] == 'v6.2'
+    before = _video(resource_redis)
+    assert client.post(url, headers=admin, json={'is_refined': True, 'expected': first}).status_code == 409
+    assert _video(resource_redis) == before
+    accepted = client.post(url, headers=admin, json={'is_refined': True, 'expected': second}).json
+    assert accepted['refine_method'] == 'hybrid' and accepted['refine_version'] == 'v6.2'
+    cleared = client.post(url, headers=admin, json={'is_refined': False}).json
+    assert cleared['refined_at'] is None and cleared['refine_method'] == 'hybrid'
+    assert client.put(f'/service/{CH}/{VID}/transcript-versions', headers=admin,
+                      json={'version': first, 'expected': second}).status_code == 200
+    restored = client.get(url, headers=user).json
+    assert restored['refine_method'] is None and restored['refine_version'] is None
+    assert not restored['is_refined'] and restored['refined_at'] is None
+
+
+@pytest.mark.parametrize('body', [
+    {}, [], {'is_refined': 'false'}, {'is_refined': 1}, {'is_refined': None},
+    {'is_refined': True, 'refine_version': 'v6.2', 'refine_method': 'manual'},
+    {'is_refined': True, 'refine_version': '6.x', 'refine_method': 'auto'},
+    {'is_refined': True, 'refine_method': 'other'}, {'is_refined': True, 'refine_method': []},
+    {'is_refined': False, 'refine_method': 'manual'}, {'is_refined': True, 'expected': 0},
+])
+def test_bad_refinement_request_is_read_only(env, resource_redis, body):
+    client, admin, _, _ = env
+    before = _video(resource_redis)
+    assert client.post(f'/service/{CH}/{VID}/mark-refined', headers=admin, json=body).status_code == 400
+    assert _video(resource_redis) == before
+
+
+def test_manual_acceptance_and_auto_publication(env, resource_redis):
+    from content import transcript_versions
+
+    client, admin, _, _ = env
+    url = f'/service/{CH}/{VID}/mark-refined'
+    accepted = client.post(url, headers=admin, json={'is_refined': True}).json
+    assert accepted['refine_method'] == 'manual' and accepted['refine_version'] is None
+    first = _video(resource_redis)
+    transcript_versions.publish(CH, VID, json.dumps(T1, indent=2), previous=first['transcript'], source='admin')
+    assert _video(resource_redis)['refined_at'] == first['refined_at']
+    transcript_versions.publish(CH, VID, json.dumps(T1[:2]), previous=_video(resource_redis)['transcript'],
+                                source='Auto Refine v6.2')
+    status = client.get(url, headers=admin).json
+    assert status['refine_method'] == 'auto' and status['refine_version'] == 'v6.2'
+    assert status['refined_at'] is None and not status['is_refined']
+    status = client.post(url, headers=admin, json={'is_refined': True}).json
+    assert status['refine_method'] == 'hybrid' and status['refine_version'] == 'v6.2'

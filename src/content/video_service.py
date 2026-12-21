@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from config import LANGUAGE_ALL, VISIBILITY_ALL, VISIBILITY_PUBLIC
-from content import difficulty, repository, tags
+from content import difficulty, refinement, repository, tags
 from content.errors import ContentError
 from content.transcript_utils import get_video_id, parse_srt_file
 from core.batch import run_video_batch
@@ -228,6 +228,8 @@ def save_uploaded_video(video_data, file_mapping, uploads_dir):
             "visibility": visibility,
             "transcript": json.dumps(transcript),
             "transcript_source": transcript_source,
+            "is_refined": "false",
+            **refinement.origin(None, None),
             "created_at": _now_ms()
         }
         error = _save_video(channel_id, video_id, video_info)
@@ -240,6 +242,8 @@ def save_uploaded_video(video_data, file_mapping, uploads_dir):
             "success": True,
             "message": f"Video {video_id} saved successfully for channel {channel_id}",
             "transcript_source": transcript_source,
+            "is_refined": "false",
+            **refinement.origin(None, None),
             "transcript_count": len(transcript)
         }
     except Exception as e:
@@ -319,7 +323,8 @@ def list_all_videos():
             'video_id': video_data['video_id'],
             'title': video_data['title'],
             'transcript': json.loads(video_data['transcript']),
-            'created_at': video_data['created_at']
+            'created_at': video_data['created_at'],
+            **refinement.status(video_data),
         })
 
     result = [{"channel_id": channel_id, "videos": videos} for channel_id, videos in video_lists.items()]
@@ -337,7 +342,7 @@ def _decode_video(video_data):
         video_data['created_at'] = int(video_data['created_at'])
     if 'updated_at' in video_data:
         video_data['updated_at'] = int(video_data['updated_at'])
-    video_data['is_refined'] = video_data.get('is_refined', 'false').lower() == 'true'
+    video_data.update(refinement.status(video_data))
     video_data['tags'] = tags.stored(video_data)
     # The admin video table shows how many places are left to check; the marks come from their own route
     if 'review_marks' in video_data:
@@ -345,8 +350,6 @@ def _decode_video(video_data):
     # For evaluating auto-refine offline (transcript_service._log_review), not for any page
     video_data.pop('auto_transcript', None)
     video_data.pop('review_log', None)
-    if 'refined_at' in video_data:
-        video_data['refined_at'] = int(video_data['refined_at'])
     return video_data
 
 

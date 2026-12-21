@@ -60,6 +60,8 @@ def test_batch_upload_saves_every_video_and_channel_list(service_client, resourc
     # Concurrent workers must not overwrite each other's additions to the channel list
     assert sorted(_channel_videos(resource_redis)) == sorted(_vid(i) for i in range(n))
     saved = resource_redis.hgetall(f'video:{CHANNEL_ID}:{_vid(0)}')
+    assert saved['is_refined'] == 'false' and 'refined_at' not in saved
+    assert saved['refine_method'] == saved['refine_version'] == ''
     assert saved['title'] == 'T0' and saved['visibility'] == 'hidden' and saved['link'].endswith(_vid(0))
     assert json.loads(saved['transcript']) == [
         {'start': 1.0, 'end': 2.5, 'transcript': 'Hello world'},

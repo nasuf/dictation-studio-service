@@ -10,7 +10,7 @@ import time
 from itertools import batched
 
 from config import TRANSCRIPT_BINDINGS_PREFIX, TRANSCRIPT_HISTORY_PREFIX
-from content import repository
+from content import refinement, repository
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 
@@ -106,6 +106,7 @@ def publish(channel_id: str, video_id: str, raw: str, *, previous: str, source: 
     rows = json.loads(raw)
     if not isinstance(rows, list) or not rows:
         raise ContentError("Transcript data is required", 400)
+    changed = raw != previous and rows != json.loads(previous)
     resource = repository.redis_resource_client
     vk = repository._video_key(channel_id, video_id)
     history, _ = keys(channel_id, video_id)
@@ -129,6 +130,8 @@ def publish(channel_id: str, video_id: str, raw: str, *, previous: str, source: 
             raise ContentError("Untracked current transcript", 409)
         now = max(int(record.get('updated_at') or 0) + 1, int(time.time() * 1000))
         fields = {'transcript': raw, 'updated_at': str(now)}
+        if changed:
+            fields.update(refinement.changed_origin(record, source, machine), is_refined='false')
         if keep_original and 'original_transcript' not in record:
             fields['original_transcript'] = previous
         if machine:
@@ -140,6 +143,8 @@ def publish(channel_id: str, video_id: str, raw: str, *, previous: str, source: 
         pipe.hsetnx(history, 'meta:' + old, json.dumps({'source': 'legacy', 'time': record.get('updated_at')}))
         pipe.hsetnx(history, 'meta:' + new, json.dumps({'source': source, 'time': str(now)}))
         pipe.hset(vk, mapping=fields)
+        if changed:
+            pipe.hdel(vk, 'refined_at')
         if restore:
             pipe.hdel(vk, 'original_transcript')
 
