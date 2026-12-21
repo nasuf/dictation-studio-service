@@ -169,14 +169,6 @@ def entitlement_granted_by_order(order_id):
                             (order_id,)).fetchone() is not None
 
 
-def has_paid_ai_year(email):
-    """True if the user ever got a yearly AI pack from an order (the first-year price is used up)."""
-    with db.connection() as conn:
-        return conn.execute("""select 1 from billing.entitlement_history
-                               where email = %s and feature = 'ai' and source = 'zpay_order' and days_added >= 365""",
-                            (email,)).fetchone() is not None
-
-
 def get_plan_history(email):
     """The user's plan changes, oldest first, in the shape the Redis list had."""
     with db.connection() as conn:

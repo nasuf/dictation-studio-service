@@ -15,7 +15,7 @@ def _status(redis, order_id):
     return order_field(order_id, 'status')
 
 
-def _create(client, headers, plan='Basic', duration=30):
+def _create(client, headers, plan='Premium', duration=365):
     resp = client.post('/zpay/create-order', headers=headers,
                        json={'plan': plan, 'duration': duration, 'payType': 'alipay'})
     assert resp.status_code == 200, resp.json
@@ -49,24 +49,24 @@ def test_amounts_compared_numerically():
 
 def test_notify_grants_plan_and_persists_order(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
-    assert _notify(client, order_id, '29.00').data == b'success'
-    assert _plan(redis)['name'] == 'Basic'
+    assert _notify(client, order_id, '239.00').data == b'success'
+    assert _plan(redis)['name'] == 'Premium'
     assert _status(redis, order_id) == 'paid'
     assert order_field(order_id, 'paid_at') > 0 and order_field(order_id, 'trade_no') == f'T{order_id}'
 
 
 def test_duplicate_notify_does_not_grant_twice(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
-    _notify(client, order_id, '29.00')
+    _notify(client, order_id, '239.00')
     expire = _plan(redis)['expireTime']
-    assert _notify(client, order_id, '29.00').data == b'success'
+    assert _notify(client, order_id, '239.00').data == b'success'
     assert _plan(redis)['expireTime'] == expire
 
 
 def test_notify_rejects_bad_signature_wrong_pid_and_wrong_amount(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
-    assert _notify(client, order_id, '29.00', key='bad').status_code == 400
-    assert _notify(client, order_id, '29.00', pid='other').status_code == 400
+    assert _notify(client, order_id, '239.00', key='bad').status_code == 400
+    assert _notify(client, order_id, '239.00', pid='other').status_code == 400
     assert _notify(client, order_id, '0.01').status_code == 500
     assert _status(redis, order_id) == 'pending'
     assert _plan(redis) is None
@@ -75,17 +75,17 @@ def test_notify_rejects_bad_signature_wrong_pid_and_wrong_amount(client, auth_he
 def test_plan_update_failure_keeps_order_pending_for_retry(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
     with mock.patch.object(pz, 'update_user_plan', side_effect=RuntimeError('boom')):
-        assert _notify(client, order_id, '29.00').status_code == 500
+        assert _notify(client, order_id, '239.00').status_code == 500
     assert _status(redis, order_id) == 'pending'
     assert not redis.exists(f'zpay_callback_lock:{order_id}')
-    assert _notify(client, order_id, '29.00').data == b'success'
+    assert _notify(client, order_id, '239.00').data == b'success'
     assert _status(redis, order_id) == 'paid'
 
 
 def test_failed_trade_status_never_downgrades_paid_order(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
-    _notify(client, order_id, '29.00')
-    _notify(client, order_id, '29.00', status='TRADE_CLOSED')
+    _notify(client, order_id, '239.00')
+    _notify(client, order_id, '239.00', status='TRADE_CLOSED')
     assert _status(redis, order_id) == 'paid'
 
 
@@ -106,7 +106,7 @@ def test_status_check_grants_once_when_zpay_reports_paid(client, auth_headers, r
 
 def test_status_check_leaves_unpaid_order_pending(client, auth_headers, redis):
     order_id = _create(client, auth_headers)
-    with mock.patch.object(pz.requests, 'get', return_value=_zpay_reply(code=1, status=0, money='29.00')):
+    with mock.patch.object(pz.requests, 'get', return_value=_zpay_reply(code=1, status=0, money='239.00')):
         resp = client.get(f'/zpay/order-status/{order_id}', headers=auth_headers).json
     assert resp['status'] == 'pending'
 
@@ -127,7 +127,7 @@ def test_reconcile_grants_paid_and_expires_stale(client, auth_headers, redis, pg
 
     def fake_get(url, params, timeout):
         return _zpay_reply(code=1, status=1 if params['out_trade_no'] == paid_id else 0,
-                           trade_no='R', money='29.00')
+                           trade_no='R', money='239.00')
 
     with mock.patch.object(pz.requests, 'get', side_effect=fake_get):
         assert pz.reconcile_pending_zpay_orders() == {'checked': 2, 'granted': 1}
@@ -150,13 +150,13 @@ def test_history_lists_user_orders(client, auth_headers, redis):
     history = client.get('/zpay/history', headers=auth_headers).json
     assert history['count'] == 2
     assert history['orders'][0]['createdAt'] >= history['orders'][1]['createdAt']
-    assert history['orders'][0]['amount'] == '29.00' and history['orders'][0]['duration'] == 30
+    assert history['orders'][0]['amount'] == '239.00' and history['orders'][0]['duration'] == 365
 
 
 def test_create_order_returns_503_when_unconfigured(client, auth_headers):
     with mock.patch.object(pz, 'ZPAY_KEY', None):
         resp = client.post('/zpay/create-order', headers=auth_headers,
-                           json={'plan': 'Basic', 'duration': 30, 'payType': 'alipay'})
+                           json={'plan': 'Premium', 'duration': 365, 'payType': 'alipay'})
     assert resp.status_code == 503
 
 
@@ -169,30 +169,29 @@ def _products(client, headers):
 
 def test_non_lifetime_users_can_buy_memberships_only(client, auth_headers, redis):
     products = _products(client, auth_headers)
-    assert {k: p['price'] for k, p in products.items()} == {
-        ('Basic', 30): '29.00', ('Basic', 90): '69.00', ('Premium', 365): '239.00', ('Premium', 36500): '369.00'}
-    assert products[('Premium', 36500)]['lifetime'] and products[('Premium', 36500)]['endsAt'] == pz.LIFETIME_PROMO_ENDS_MS
-    for plan, duration in (('AI', 30), ('Pro', 90), ('Basic', 365), ('Basic', 36500)):
+    assert {k: p['price'] for k, p in products.items()} == {('Premium', 365): '239.00', ('Premium', 36500): '369.00'}
+    lifetime = products[('Premium', 36500)]
+    assert lifetime['lifetime'] and lifetime['endsAt'] == pz.LIFETIME_PROMO_ENDS_MS and lifetime['priceAfter'] == '499.00'
+    assert 'endsAt' not in products[('Premium', 365)]
+    for plan, duration in (('AI', 365), ('Basic', 30), ('Basic', 90), ('Pro', 90), ('Basic', 365), ('Basic', 36500)):
         resp = client.post('/zpay/create-order', headers=auth_headers,
                            json={'plan': plan, 'duration': duration, 'payType': 'alipay'})
         assert resp.status_code == 400, (plan, duration)
 
 
-def test_quarterly_plan_grants_90_days(client, auth_headers, redis):
-    order_id = _create(client, auth_headers, 'Basic', 90)
-    assert order_field(order_id, 'amount') == '69.00'
-    assert _notify(client, order_id, '69.00').data == b'success'
-    plan = get_plan()
-    assert plan['name'] == 'Basic'
-    assert abs(plan['expireTime'] - (int(time.time() * 1000) + 90 * DAY_MS)) < 60_000
+def test_offer_ends_at_the_end_of_february_beijing_time():
+    from datetime import datetime, timezone
+    assert datetime.fromtimestamp(pz.LIFETIME_PROMO_ENDS_MS / 1000, timezone.utc) == \
+        datetime(2027, 2, 28, 16, tzinfo=timezone.utc)
 
 
-def test_lifetime_promo_hides_after_it_ends(client, auth_headers, redis):
+def test_lifetime_membership_is_at_the_regular_price_after_the_offer(client, auth_headers, redis):
     with mock.patch.object(pz, 'LIFETIME_PROMO_ENDS_MS', int(time.time() * 1000) - 1):
-        assert ('Premium', 36500) not in _products(client, auth_headers)
-        resp = client.post('/zpay/create-order', headers=auth_headers,
-                           json={'plan': 'Premium', 'duration': 36500, 'payType': 'alipay'})
-        assert resp.status_code == 400
+        products = _products(client, auth_headers)
+        assert products[('Premium', 36500)] == {'plan': 'Premium', 'duration': 36500, 'price': '499.00',
+                                                'kind': 'membership', 'lifetime': True}
+        order_id = _create(client, auth_headers, 'Premium', 36500)
+    assert order_field(order_id, 'amount') == '499.00'
 
 
 def test_lifetime_offer_includes_lifetime_ai(client, auth_headers, redis):
@@ -239,24 +238,27 @@ def test_lifetime_member_buys_lifetime_ai(client, auth_headers, redis):
     assert _products(client, auth_headers) == {}
 
 
-def test_lifetime_ai_hides_after_the_promo(client, auth_headers, redis):
+def test_lifetime_ai_is_at_the_regular_price_after_the_offer(client, auth_headers, redis):
     from conftest import set_plan
     set_plan(LIFETIME)
     with mock.patch.object(pz, 'LIFETIME_PROMO_ENDS_MS', int(time.time() * 1000) - 1):
-        assert set(_products(client, auth_headers)) == {('AI', 30), ('AI', 365)}
+        products = _products(client, auth_headers)
+    assert {k: p['price'] for k, p in products.items()} == {('AI', 365): '79.00', ('AI', 36500): '229.00'}
+    assert 'endsAt' not in products[('AI', 36500)]
 
 
-def test_lifetime_member_buys_the_ai_pack_with_a_first_year_price(client, auth_headers, redis):
+def test_lifetime_member_buys_the_yearly_ai_pack(client, auth_headers, redis):
     from conftest import set_plan
     from payments import entitlements
     redis.hset(f'user:{TEST_EMAIL}', 'email', TEST_EMAIL)
     set_plan(LIFETIME)
     products = _products(client, auth_headers)
-    assert products[('AI', 30)]['price'] == '15.00'
-    assert products[('AI', 365)]['price'] == '79.00' and products[('AI', 365)]['regularPrice'] == '119.00'
-    resp = client.post('/zpay/create-order', headers=auth_headers,
-                       json={'plan': 'Basic', 'duration': 30, 'payType': 'alipay'})
-    assert resp.status_code == 400
+    assert {k: p['price'] for k, p in products.items()} == {('AI', 365): '79.00', ('AI', 36500): '169.00'}
+    assert products[('AI', 36500)]['priceAfter'] == '229.00' and 'regularPrice' not in products[('AI', 365)]
+    for plan, duration in (('AI', 30), ('Premium', 365), ('Basic', 30)):
+        resp = client.post('/zpay/create-order', headers=auth_headers,
+                           json={'plan': plan, 'duration': duration, 'payType': 'alipay'})
+        assert resp.status_code == 400, (plan, duration)
 
     order_id = _create(client, auth_headers, 'AI', 365)
     assert order_field(order_id, 'amount') == '79.00'
@@ -267,16 +269,15 @@ def test_lifetime_member_buys_the_ai_pack_with_a_first_year_price(client, auth_h
     assert abs(entitlements.ai_expire_time(TEST_EMAIL) - (int(time.time() * 1000) + 365 * DAY_MS)) < 60_000
     # The membership itself is untouched
     assert get_plan() == LIFETIME
-
-    products = _products(client, auth_headers)
-    assert products[('AI', 365)]['price'] == '119.00' and 'regularPrice' not in products[('AI', 365)]
+    # The second year costs the same
+    assert _products(client, auth_headers)[('AI', 365)]['price'] == '79.00'
 
 
 def test_ai_pack_order_paid_with_the_wrong_amount_is_not_granted(client, auth_headers, redis):
     from conftest import set_plan
     from payments import entitlements
     set_plan(LIFETIME)
-    order_id = _create(client, auth_headers, 'AI', 30)
+    order_id = _create(client, auth_headers, 'AI', 365)
     assert _notify(client, order_id, '0.01').status_code == 500
     assert _status(redis, order_id) == 'pending'
     assert entitlements.ai_expire_time(TEST_EMAIL) is None

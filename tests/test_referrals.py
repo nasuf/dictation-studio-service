@@ -26,7 +26,7 @@ def _products(client, headers):
     return {(p['plan'], p['duration']): p for p in client.get('/zpay/products', headers=headers).json['products']}
 
 
-def _buy(client, headers, plan='Basic', duration=30):
+def _buy(client, headers, plan='Premium', duration=365):
     resp = client.post('/zpay/create-order', headers=headers, json={'plan': plan, 'duration': duration,
                                                                     'payType': 'alipay'})
     assert resp.status_code == 200, resp.json
@@ -96,29 +96,29 @@ def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, red
     referrals.bind(TEST_EMAIL, code, 'manual')
 
     products = _products(client, auth_headers)
-    assert products[('Basic', 30)] == {**products[('Basic', 30)], 'price': '23.20', 'regularPrice': '29.00',
-                                       'discount': '0.80'}
-    assert products[('Premium', 365)]['price'] == '191.20'
+    assert products[('Premium', 365)] == {**products[('Premium', 365)], 'price': '191.20', 'regularPrice': '239.00',
+                                          'discount': '0.80'}
     # On top of the lifetime offer price
     assert products[('Premium', 36500)]['price'] == '295.20' and products[('Premium', 36500)]['regularPrice'] == '369.00'
+    assert products[('Premium', 36500)]['priceAfter'] == '399.20'
 
     order_id, amount = _buy(client, auth_headers)
-    assert amount == '23.20'
+    assert amount == '191.20'
     _pay(client, order_id, amount)
-    assert get_plan()['name'] == 'Basic'
+    assert get_plan()['name'] == 'Premium'
     inviter_plan = get_plan(INVITER)
     assert inviter_plan['name'] == 'Basic'
     assert abs(inviter_plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
     assert repository.get_plan_history(INVITER)[-1]['source'] == 'referral'
 
     referral = repository.admin_list_referrals(TEST_EMAIL)[0]
-    assert referral['firstOrderId'] == order_id and referral['paidAmount'] == '23.20'
-    assert referral['regularAmount'] == '29.00' and referral['rewardType'] == 'membership'
+    assert referral['firstOrderId'] == order_id and referral['paidAmount'] == '191.20'
+    assert referral['regularAmount'] == '239.00' and referral['rewardType'] == 'membership'
     assert referral['rewardDays'] == 30
     assert _events() == ['bound', 'first_order_paid', 'rewarded']
 
     # The discount was for the first order only
-    assert 'discount' not in _products(client, auth_headers)[('Basic', 30)]
+    assert 'discount' not in _products(client, auth_headers)[('Premium', 365)]
     # A repeated callback changes nothing
     _pay(client, order_id, amount)
     assert get_plan(INVITER)['expireTime'] == inviter_plan['expireTime']
@@ -140,10 +140,10 @@ def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, 
     _lifetime(INVITER)
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'signup')
     products = _products(client, auth_headers)
-    assert products[('Basic', 30)]['price'] == '20.30'
+    assert products[('Premium', 365)]['price'] == '167.30'
     assert products[('Premium', 36500)]['price'] == '258.30'
 
-    order_id, amount = _buy(client, auth_headers, 'Premium', 365)
+    order_id, amount = _buy(client, auth_headers)
     assert amount == '167.30'
     _pay(client, order_id, amount)
     assert abs(entitlements.ai_expire_time(INVITER) - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
@@ -156,7 +156,7 @@ def test_a_lifetime_inviter_with_lifetime_ai_gets_no_reward(client, redis, auth_
     ai_expire = entitlements.ai_expire_time(INVITER)
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
     order_id, amount = _buy(client, auth_headers)
-    assert amount == '20.30'
+    assert amount == '167.30'
     _pay(client, order_id, amount)
     assert entitlements.ai_expire_time(INVITER) == ai_expire
     referral = repository.admin_list_referrals(TEST_EMAIL)[0]
@@ -257,20 +257,20 @@ def test_admin_billing_views(app, client, redis, auth_headers):
     _pay(client, order_id, amount)
 
     overview = client.get('/payment/admin/overview', headers=admin).json
-    assert overview['paid_orders'] == 1 and overview['revenue'] == '23.20'
+    assert overview['paid_orders'] == 1 and overview['revenue'] == '191.20'
     assert (overview['bindings'], overview['converted'], overview['membership_days']) == (1, 1, 30)
 
     orders = client.get('/payment/admin/orders', headers=admin, query_string={'status': 'paid'}).json
     assert orders['total'] == 1 and orders['orders'][0]['orderId'] == order_id
     assert orders['orders'][0]['username'] == 'Tester'
     assert orders['orders'][0]['referral'] == {'inviter': INVITER, 'code': code, 'discount': '0.80',
-                                               'regularAmount': '29.00'}
+                                               'regularAmount': '239.00'}
     assert 'payment_url' not in orders['orders'][0]
     assert client.get('/payment/admin/orders', headers=admin).json['total'] == 2
     assert client.get('/payment/admin/orders', headers=admin, query_string={'status': 'nope'}).status_code == 400
 
     members = {m['email']: m for m in client.get('/payment/admin/members', headers=admin).json['members']}
-    assert members[TEST_EMAIL]['paidOrders'] == 1 and members[TEST_EMAIL]['paidTotal'] == '23.20'
+    assert members[TEST_EMAIL]['paidOrders'] == 1 and members[TEST_EMAIL]['paidTotal'] == '191.20'
     assert members[INVITER]['lastSource'] == 'referral' and members[INVITER]['inviteCode'] == code
 
     detail = client.get(f'/payment/admin/members/{INVITER}', headers=admin).json
@@ -280,7 +280,7 @@ def test_admin_billing_views(app, client, redis, auth_headers):
 
     inviters = client.get('/payment/admin/inviters', headers=admin).json['inviters']
     assert inviters[0] == {**inviters[0], 'email': INVITER, 'code': code, 'invited': 1, 'paid': 1,
-                           'membershipDays': 30, 'revenue': '23.20'}
+                           'membershipDays': 30, 'revenue': '191.20'}
     referrals_list = client.get('/payment/admin/referrals', headers=admin).json['referrals']
     assert referrals_list[0]['inviteeName'] == 'Tester'
     events = client.get('/payment/admin/referral-events', headers=admin).json['events']

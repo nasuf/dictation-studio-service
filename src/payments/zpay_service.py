@@ -35,27 +35,23 @@ ZPAY_PAYMENT_TYPES = {
     'wxpay': '微信支付'
 }
 
-# Products (CNY), see the pricing plan of 2026-12-03. Memberships include every AI feature;
-# the AI pack is sold only to lifetime members, whose membership doesn't.
-MEMBERSHIP_PRODUCTS = {
-    ('Basic', 30): '29.00',
-    ('Basic', 90): '69.00',
-    ('Premium', 365): '239.00',
-}
-# Limited-time offers, sold until the end of 2026-12-31 Beijing time: a lifetime membership with lifetime
-# AI, and for lifetime members (who have no AI) lifetime AI on its own
+# Products (CNY), see the pricing plan of 2026-12-21: a yearly and a lifetime option each. Memberships
+# include every AI feature; the AI pack is sold only to lifetime members, whose membership doesn't.
+# The lifetime options (a lifetime membership with lifetime AI, and for lifetime members lifetime AI on
+# its own) are at an offer price until the end of 2027-02-28 Beijing time, then at the regular price.
 LIFETIME_DAYS = 36500
 LIFETIME_PLAN = ('Premium', LIFETIME_DAYS)
-LIFETIME_PRICE = '369.00'
-LIFETIME_AI_PRICE = '169.00'
-LIFETIME_PROMO_ENDS_MS = int(datetime(2027, 1, 1, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 AI_PACK = 'AI'
-AI_PACK_PRODUCTS = {
-    30: '15.00',
-    365: '119.00',
+# (plan, duration): (offer price, price after the offer)
+MEMBERSHIP_PRODUCTS = {
+    ('Premium', 365): ('239.00', '239.00'),
+    LIFETIME_PLAN: ('369.00', '499.00'),
 }
-# A lifetime member's first yearly AI pack
-AI_PACK_FIRST_YEAR_PRICE = '79.00'
+AI_PACK_PRODUCTS = {
+    365: ('79.00', '79.00'),
+    LIFETIME_DAYS: ('169.00', '229.00'),
+}
+LIFETIME_PROMO_ENDS_MS = int(datetime(2027, 3, 1, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 
 CALLBACK_REQUIRED_FIELDS = ['pid', 'trade_no', 'out_trade_no', 'type', 'name', 'money', 'trade_status', 'sign', 'sign_type']
 
@@ -102,7 +98,8 @@ def release_order_lock(order_id: str, token: str):
 
 
 def products_for(user_email, offer=None) -> list:
-    """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?, discount?}].
+    """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?, priceAfter?,
+    discount?}]. endsAt and priceAfter are set while a lifetime option is at its offer price.
     Lifetime members are sold the AI pack, and nothing once their AI is lifetime too. With an invite
     code applied and nothing paid yet, every price is discounted (on top of any offer price)."""
     offer = offer if offer is not None else referrals.offer_for(user_email)
@@ -111,6 +108,8 @@ def products_for(user_email, offer=None) -> list:
         for product in products:
             product.setdefault('regularPrice', product['price'])
             product['price'] = referrals.discounted(product['price'], offer['discount'])
+            if 'priceAfter' in product:
+                product['priceAfter'] = referrals.discounted(product['priceAfter'], offer['discount'])
             product['discount'] = str(offer['discount'])
     return products
 
@@ -122,27 +121,20 @@ def _undiscounted_price(user_email, plan_name, duration):
 
 def _base_products(user_email) -> list:
     promo = _now_ms() < LIFETIME_PROMO_ENDS_MS
-    lifetime_offer = {'lifetime': True, 'endsAt': LIFETIME_PROMO_ENDS_MS}
     if entitlements.is_lifetime(repository.get_plan(user_email)):
         if entitlements.has_lifetime_ai(user_email):
             return []
-        first_year = not repository.has_paid_ai_year(user_email)
-        products = []
-        for duration, price in AI_PACK_PRODUCTS.items():
-            product = {'plan': AI_PACK, 'duration': duration, 'price': price, 'kind': 'ai_pack'}
-            if duration == 365 and first_year:
-                product.update(price=AI_PACK_FIRST_YEAR_PRICE, regularPrice=price)
-            products.append(product)
-        if promo:
-            products.append({'plan': AI_PACK, 'duration': LIFETIME_DAYS, 'price': LIFETIME_AI_PRICE,
-                             'kind': 'ai_pack', **lifetime_offer})
-        return products
-    products = [{'plan': plan, 'duration': duration, 'price': price, 'kind': 'membership'}
-                for (plan, duration), price in MEMBERSHIP_PRODUCTS.items()]
-    if promo:
-        plan, duration = LIFETIME_PLAN
-        products.append({'plan': plan, 'duration': duration, 'price': LIFETIME_PRICE, 'kind': 'membership',
-                         **lifetime_offer})
+        items, kind = [((AI_PACK, duration), prices) for duration, prices in AI_PACK_PRODUCTS.items()], 'ai_pack'
+    else:
+        items, kind = list(MEMBERSHIP_PRODUCTS.items()), 'membership'
+    products = []
+    for (plan, duration), (offer_price, price) in items:
+        product = {'plan': plan, 'duration': duration, 'price': price, 'kind': kind}
+        if duration == LIFETIME_DAYS:
+            product['lifetime'] = True
+            if promo and offer_price != price:
+                product.update(price=offer_price, endsAt=LIFETIME_PROMO_ENDS_MS, priceAfter=price)
+        products.append(product)
     return products
 
 
