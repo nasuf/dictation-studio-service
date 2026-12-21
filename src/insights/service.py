@@ -185,8 +185,8 @@ def _pick_entry(word, rows):
 
 def get_glossary(email, words, ui_language='zh'):
     """Meanings for the notebook words that appear among the words analyzed in the user's explanation
-    language, keyed by the word as sent. Without full AI access only the first TRIAL_GLOSSARY_WORDS found
-    words are explained; the rest are 'locked'."""
+    language, keyed by the word as sent. Without full AI access TRIAL_GLOSSARY_WORDS words are explained in
+    all, the first ones found, and stay explained; the rest are 'locked'."""
     out = output_language(ui_language)
     requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
     rows = repository.find_words(sorted({n for _, n in requested}), out) if requested else []
@@ -201,11 +201,14 @@ def get_glossary(email, words, ui_language='zh'):
 
     full_access = entitlements.has_ai(email)
     limit = -1 if full_access else entitlements.TRIAL_GLOSSARY_WORDS
+    if not full_access:
+        found = list(dict.fromkeys(n for _, n in requested if n in by_key))
+        allowed = entitlements.glossary_access(email, found)
     entries, locked = {}, []
     for original, normalized in requested:
         if normalized not in by_key or original in entries or original in locked:
             continue
-        if full_access or len(entries) < limit:
+        if full_access or normalized in allowed:
             entry = _pick_entry(normalized, by_key[normalized])
             entries[original] = to_traditional(entry) if ui_language == TRADITIONAL else entry
         else:

@@ -561,6 +561,18 @@ def test_glossary_trial_explains_the_first_words_only(env, resource_redis):
     assert client.post('/ai/glossary', json={'words': []}, headers=user).json['entries'] == {}
 
 
+def test_glossary_trial_counts_words_across_requests(env, resource_redis):
+    client, user, _ = env
+    _store_words(resource_redis, 'g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
+    glossary = lambda words: client.post('/ai/glossary', json={'words': words}, headers=user).json
+    assert list(glossary(['alpha', 'beta'])['entries']) == ['alpha', 'beta']
+    body = glossary(['delta', 'gamma'])
+    assert list(body['entries']) == ['delta'] and body['locked'] == ['gamma']
+    # An explained word stays explained, whatever else is asked for
+    body = glossary(['gamma', 'Alpha,', 'beta'])
+    assert list(body['entries']) == ['Alpha,', 'beta'] and body['locked'] == ['gamma']
+
+
 def test_glossary_uses_the_explanation_language(env, redis, resource_redis):
     client, user, _ = env
     set_plan(PAID, EMAIL)

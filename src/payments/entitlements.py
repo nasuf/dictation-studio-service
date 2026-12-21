@@ -16,8 +16,8 @@ TRIAL_OVERVIEW_VIDEOS = 3       # videos per 30 days whose overview can be opene
 TRIAL_ANALYZED_SENTENCES = 3    # analyzed sentences at the start of each video
 TRIAL_GLOSSARY_WORDS = 3        # explained words in the missed-words notebook
 
-# Metered kinds: (trial allowance, full access per 30 days). The trial allowance is per day,
-# or per 30 days for the kinds in TRIAL_PER_30_DAYS.
+# Metered kinds: (trial allowance, full access per 30 days). The trial allowance is per day (from midnight
+# Beijing time), or per 30 days for the kinds in TRIAL_PER_30_DAYS.
 AI_LIMITS = {
     'shadowing': (5, 1500),
     'dictation_summary': (3, 100),
@@ -28,6 +28,8 @@ TRIAL_PER_30_DAYS = {'dictation_summary', 'semantic_dictation'}
 
 # Premium further out than this is a lifetime membership (lifetime codes add 36500 days)
 LIFETIME_AFTER_MS = 365 * 50 * 86400000
+
+BEIJING = timezone(timedelta(hours=8))
 
 
 def _now_ms():
@@ -94,6 +96,12 @@ def overview_access(email, channel_id, video_id, unlock=False, full_access=None)
     return {'allowed': allowed, 'used': used, 'limit': TRIAL_OVERVIEW_VIDEOS}
 
 
+def glossary_access(email, words):
+    """The ones among `words` a trial user may see explained: TRIAL_GLOSSARY_WORDS words in all, the first
+    ones asked for, and an explained word stays explained."""
+    return repository.unlock_glossary_words(email, words, TRIAL_GLOSSARY_WORDS) if words else set()
+
+
 def ai_quota(email, kind):
     """{used, limit, canProceed, period} for a metered kind."""
     trial_limit, full_limit = AI_LIMITS[kind]
@@ -103,7 +111,8 @@ def ai_quota(email, kind):
     elif kind in TRIAL_PER_30_DAYS:
         limit, period, since = trial_limit, 'month', now - timedelta(days=30)
     else:
-        limit, period, since = trial_limit, 'day', now.replace(hour=0, minute=0, second=0, microsecond=0)
+        limit, period = trial_limit, 'day'
+        since = now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
     used = repository.count_ai_usage(email, kind, since)
     return {'used': used, 'limit': limit, 'canProceed': used < limit, 'period': period}
 

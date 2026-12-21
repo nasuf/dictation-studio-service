@@ -55,3 +55,12 @@ def test_free_users_get_a_daily_allowance_and_ai_users_a_monthly_one():
     assert entitlements.ai_quota(EMAIL, 'shadowing') == {
         'used': free_limit, 'limit': paid_limit, 'canProceed': True, 'period': 'month'}
     assert repository.count_ai_usage('other@x', 'shadowing', '2000-01-01') == 0
+
+
+def test_the_daily_allowance_restarts_at_midnight_beijing_time(pg):
+    from datetime import datetime, timedelta
+    midnight = datetime.now(entitlements.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+    for created_at in (midnight - timedelta(minutes=1), midnight + timedelta(minutes=1)):
+        pg.execute("insert into billing.ai_usage (email, kind, units, created_at) values (%s, 'shadowing', 1, %s)",
+                   (EMAIL, created_at))
+    assert entitlements.ai_quota(EMAIL, 'shadowing')['used'] == 1

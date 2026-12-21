@@ -260,6 +260,24 @@ def unlock_ai_video(email, channel_id, video_id, since, limit):
         return True, row['used'] + 1
 
 
+def unlock_glossary_words(email, words, limit):
+    """The ones among `words` the user may see explained: those unlocked before, then the others in order
+    while fewer than `limit` words are unlocked in all (these are unlocked now)."""
+    with db.connection() as conn, conn.transaction():
+        conn.execute("select pg_advisory_xact_lock(hashtext('ai_glossary:' || %s))", (email,))
+        unlocked = {r['word'] for r in conn.execute("select word from billing.ai_glossary_unlocks where email = %s",
+                                                     (email,))}
+        allowed = {w for w in words if w in unlocked}
+        for word in words:
+            if len(unlocked) >= limit:
+                break
+            if word not in unlocked:
+                conn.execute("insert into billing.ai_glossary_unlocks (email, word) values (%s, %s)", (email, word))
+                unlocked.add(word)
+                allowed.add(word)
+        return allowed
+
+
 # Redeem codes (Postgres)
 
 def save_verification_code(random_part, code_data):
