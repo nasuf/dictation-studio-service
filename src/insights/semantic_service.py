@@ -5,16 +5,20 @@ The quota is per video ('semantic_dictation'): a video the user hasn't practised
 left to start, and its first successful scoring counts the use. After that the video's scoring and its
 summaries are free. The client polls the session while answers are being scored or the summary written.
 """
+import hashlib
 import json
 import logging
 import math
 import threading
+import time
+from uuid import uuid4
 
 from content import repository as content_repository
 from content.errors import ContentError
 from content.transcript_versions import for_learner
 from content.difficulty import transcript_hash
-from insights import semantic, semantic_repository as repository
+from insights import coach, coach_repository, semantic, semantic_repository as repository
+from users import explanation_language as explanations
 from insights.generator import GenerationError
 from payments import entitlements
 
@@ -89,12 +93,13 @@ def _summary_needed(total):
     return max(1, math.ceil(total * SUMMARY_FROM))
 
 
-def get_session(email, channel_id, video_id):
+def get_session(email, channel_id, video_id, *, joint_view=False):
     """{answers: [{index, retelling, attempts, result, scoring}], summary, quota, total, summaryFrom}."""
     video, sentences, _, session = _video(email, channel_id, video_id)
     answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
     summary = None
-    if session and session['summary_status']:
+    if session and session['summary_status'] and (
+            session['summary_status'] != 'ready' or session['summary_language'] in (None, explanations.for_email(email))):
         status = session['summary_status']
         if status == 'generating' and session['summary_stale']:
             status = 'failed'
@@ -102,7 +107,9 @@ def get_session(email, channel_id, video_id):
     return {
         'transcriptVersion': transcript_hash(video.get('transcript') or '[]'),
         'answers': [{'index': a['sentence_index'], 'retelling': a['retelling'], 'attempts': a['attempts'],
-                     'result': a['result'], 'scoring': bool(a['scoring']) and a['result'] is None} for a in answers],
+                     'result': a['result'], 'pairedScore': a['paired_score'],
+                     'scoring': bool(a['scoring']) and a['result'] is None,
+                     **((a['paired_snapshot'] or {}) if joint_view else {})} for a in answers],
         'summary': summary,
         'quota': _quota(email, session),
         'total': len(sentences),
@@ -169,28 +176,46 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
         if not claimed:
             return True
         indexes = [c['sentence_index'] for c in claimed]
-        # Several videos started at once may share the last use: the first to be scored takes it
         session = repository.get_session(email, channel_id, video_id)
-        if tried.issuperset(indexes) or not _quota(email, session)['canProceed']:
-            repository.release(email, channel_id, video_id, indexes)
+        if tried.issuperset(indexes):
+            repository.complete_batch(email, channel_id, video_id, claimed, {}, None)
             return False
+        token = None
+        if not session['charged']:
+            limit = _quota(email, session)['limit']
+            token = repository.reserve(email, channel_id, video_id, limit)
+            if not token:
+                repository.complete_batch(email, channel_id, video_id, claimed, {}, None)
+                return False
         tried.update(indexes)
-        # The same retelling of the same sentence already scored (often the subtitle typed back) gets
-        # that score again without a model call
-        results = repository.find_scored(channel_id, video_id, explanation_language, claimed)
-        to_grade = [c for c in claimed if c['sentence_index'] not in results]
-        if to_grade:
-            results.update(_grade(channel_id, video_id, to_grade, sentences, video_language, explanation_language))
+        try:
+            results = repository.find_scored(channel_id, video_id, explanation_language, claimed)
+            to_grade = [c for c in claimed if c['sentence_index'] not in results]
+            if to_grade:
+                results.update(_grade(channel_id, video_id, to_grade, sentences, video_language, explanation_language))
+            saved = repository.complete_batch(email, channel_id, video_id, claimed, results, token, explanation_language)
+        except Exception:
+            repository.complete_batch(email, channel_id, video_id, claimed, {}, token)
+            raise
+        observations = []
         for c in claimed:
-            if c['sentence_index'] in results:
-                repository.save_result(email, channel_id, video_id, c['sentence_index'], c['retelling'],
-                                       results[c['sentence_index']])
-        repository.release(email, channel_id, video_id, indexes)
+            index = c['sentence_index']
+            result = results.get(index)
+            if index in saved:
+                observations.append(dict(id='semantic:' + str(uuid4()), idx=index, mode='semantic', units=0,
+                                         score=result['score'], skills=[], errors=[], impact=False,
+                                         dimensions={k: result[k] for k in semantic.DIMENSIONS},
+                                         review=c['attempts'] > 1))
+        if observations:
+            try:
+                video = content_repository.get_video(channel_id, video_id)
+                version = session.get('transcript_hash') or transcript_hash(video.get('transcript') or '[]')
+                coach_repository.record(email, channel_id, video_id, version, video_language, _level(video), observations)
+            except Exception as exc:
+                logger.warning("Could not record semantic measurements: %s", type(exc).__name__)
         claimed = None
-        if not results:
+        if not observations:
             return False
-        if repository.mark_charged(email, channel_id, video_id):
-            entitlements.record_ai_usage(email, QUOTA_KIND)
 
 
 def _score_in_background(email, channel_id, video_id, sentences, video_language, explanation_language):
@@ -239,7 +264,8 @@ def request_summary(email, channel_id, video_id, explanation_language):
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     unscored = any(a['result'] is None for a in answers)
-    if not unscored and session['summary_status'] == 'ready' and session['summary_scored'] == len(answers):
+    if not unscored and session['summary_status'] == 'ready' and (
+            session['summary_scored'] == len(answers) and session['summary_language'] == explanation_language):
         return get_session(email, channel_id, video_id)
     started_at = repository.claim_summary(email, channel_id, video_id)
     if started_at is None:
@@ -247,17 +273,80 @@ def request_summary(email, channel_id, video_id, explanation_language):
 
     def work():
         try:
-            _score(email, channel_id, video_id, sentences, video_language, explanation_language, False)
+            # A simultaneous automatic batch may still own the final five answers. Never
+            # summarize a partial set or send the same answers for a second round of grading.
+            deadline = time.monotonic() + 55
+            while True:
+                current = repository.get_answers(email, channel_id, video_id)
+                if not any(a['scoring'] for a in current):
+                    break
+                if time.monotonic() >= deadline:
+                    raise GenerationError('Waiting for scoring')
+                time.sleep(1.5)
+            if any(a['result'] is None for a in current):
+                _score(email, channel_id, video_id, sentences, video_language, explanation_language, False)
+                current = repository.get_answers(email, channel_id, video_id)
+            if (not current or any(not a['result'] for a in current)
+                    or repository.get_session(email, channel_id, video_id)['summary_started_at'] != started_at):
+                raise GenerationError('Scoring incomplete or answers changed')
             scored = [{'index': a['sentence_index'], 'original': a['original'], 'retelling': a['retelling'],
-                       'result': a['result']}
-                      for a in repository.get_answers(email, channel_id, video_id) if a['result']]
-            if not scored:
-                raise GenerationError("Nothing was scored")
-            summary, _ = semantic.generate_summary(video.get('title') or '', _level(video), scored, len(sentences),
-                                                   video_language, explanation_language)
-            repository.save_summary(email, channel_id, video_id, started_at, summary, len(scored))
+                       'result': a['result']} for a in current]
+            title = video.get('title') or ''
+            inputs = [channel_id, video_id, transcript_hash(video['transcript']), explanation_language,
+                      [(a['index'], a['retelling'], a['result']['score']) for a in scored]]
+            fingerprint = 'semantic:' + hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+            summary = coach_repository.report(email, fingerprint)
+            if not summary:
+                summary, _ = semantic.generate_summary(title, _level(video), scored, len(sentences),
+                                                        video_language, explanation_language)
+            repository.save_summary(email, channel_id, video_id, started_at, summary, len(scored),
+                                    explanation_language, title, fingerprint)
         except Exception as e:
             logger.error(f"Semantic summary failed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
             repository.fail_summary(email, channel_id, video_id, started_at)
     _spawn(work)
     return get_session(email, channel_id, video_id)
+
+
+def seen_indexes(email: str, channel: str, video: str, version: str) -> set[int]:
+    from users import repository as users
+    progress = json.loads(users.get_user_data(email).get('dictation_progress') or '{}')
+    typed = progress.get(f'{channel}:{video}', {}).get('userInput') or {}
+    saved = {int(i) for i in typed if str(i).isdigit()} if isinstance(typed, dict) else set()
+    return saved | repository.word_indexes(email, channel, video, version)
+
+
+def joint(email: str, channel: str, video_id: str, data: dict, language: str) -> dict:
+    """One blind batch, submitted after typing. Uses normal semantic grading and its per-video meter."""
+    if not entitlements.has_ai(email):
+        raise ContentError("Full AI access required", 403)
+    answers, version = data.get('answers'), data.get('transcriptVersion')
+    retry = data.get('retry') is True
+    if not isinstance(version, str) or (not retry and (not isinstance(answers, list) or not 1 <= len(answers) <= BATCH)):
+        raise SemanticInputError("Invalid joint attempt")
+    video, sentences, lang, session = _video(email, channel, video_id, expected=version, saving=True)
+    quota = _quota(email, session)
+    if not quota['canProceed']:
+        raise SemanticQuotaError(quota)
+    seen = seen_indexes(email, channel, video_id, version)
+    if retry:
+        if repository.allow_retry(email, channel, video_id):
+            _score_in_background(email, channel, video_id, sentences, lang, language)
+        return {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}
+    if session:
+        seen.update(a['sentence_index'] for a in _checked_answers(email, channel, video_id, sentences))
+    rows, events = [], []
+    for answer in answers:
+        if not isinstance(answer, dict) or not isinstance(answer.get('retelling'), str):
+            raise SemanticInputError("Invalid joint answer")
+        event = coach.clean_events([answer.get('measurement')], len(sentences))[0]
+        idx = event['idx']
+        retelling = answer['retelling'].strip()
+        if idx in seen or event['review'] or idx != answer.get('index') or not 0 < len(retelling) <= MAX_RETELLING:
+            raise SemanticInputError("Invalid or previously revealed joint answer")
+        seen.add(idx)
+        events.append(event)
+        rows.append(dict(idx=idx, original=sentences[idx], retelling=retelling, score=event['score']))
+    repository.save_joint(email, channel, video_id, version, lang, coach.level_of(video), language, rows, events)
+    _score_in_background(email, channel, video_id, sentences, lang, language)
+    return {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}

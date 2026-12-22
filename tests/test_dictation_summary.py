@@ -97,7 +97,7 @@ def test_summary_is_told_what_was_left_out_and_what_was_written_wrong(env, resou
         'weakPointsLeftOut': {'functionWords': 3, 'wordEndings': 0, 'numbers': 2}, 'leftOut': 3, 'writtenWrong': 1})
     assert resp.status_code == 200, resp.json
     user = calls[0]['user']
-    assert 'Words left out (not heard): 3; words written but wrong: 1' in user
+    assert 'Words left out: 3; other differences: 1' in user
     assert '3 (3 left out, 0 written wrong)' in user and '1 (0 left out, 1 written wrong)' in user
     # A weak point not in the tally is ignored
     assert 'numbers' not in user
@@ -121,8 +121,10 @@ def test_trial_gets_three_summaries_per_30_days_and_ai_users_a_hundred(env, reso
     calls = []
     monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
     trial_limit, full_limit = entitlements.AI_LIMITS['dictation_summary']
-    for _ in range(trial_limit):
-        assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG}).status_code == 200
+    for i in range(trial_limit):
+        different = [{**WRONG[0], 'typed': f'answer {i}'}]
+        assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
+                           json={'wrong': different}).status_code == 200
     resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
     assert resp.status_code == 403
     assert resp.json['quota'] == {'used': trial_limit, 'limit': trial_limit, 'canProceed': False, 'period': 'month'}
@@ -187,3 +189,20 @@ def test_ungraded_videos_get_similar_ones_in_the_same_language(env, resource_red
     assert body['level'] is None
     assert [v['video_id'] for v in body['groups']['similar']] == ['ja_other', 'ja_far']
     assert client.get(f'/service/recommendations/ja1/nope', headers=headers).status_code == 404
+
+
+def test_recommendation_focus_uses_content_with_full_access_only(env, resource_redis, monkeypatch):
+    client, headers = env
+    monkeypatch.setattr(difficulty, 'grade', _fake_grade)
+    _add_video(resource_redis, CH, VID, level=3)
+    _add_video(resource_redis, CH, 'more_recent', level=3, updated_at=8)
+    _add_video(resource_redis, CH, 'contrast', level=3)
+    resource_redis.hset(f'video:{CH}:contrast', 'transcript',
+                        json.dumps([dict(start=1, end=5, transcript="It never rose to level 3")]))
+    url = f'/service/recommendations/{CH}/{VID}?skill=negation'
+    trial = client.get(url, headers=headers).json['groups']['same']
+    assert trial[0]['video_id'] == 'more_recent' and 'focus' not in trial[1]
+    set_plan(PAID, EMAIL)
+    paid = client.get(url, headers=headers).json['groups']['same']
+    assert paid[0]['video_id'] == 'contrast' and paid[0]['focus'] == 'negation'
+    assert 'transcript' not in paid[0] and 'focus' not in paid[1]

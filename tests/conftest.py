@@ -41,7 +41,8 @@ TEST_EMAIL = 'user@example.test'
 BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
                   'billing.entitlements, billing.entitlement_history, billing.ai_usage, billing.ai_video_unlocks, billing.ai_glossary_unlocks, '
                   'billing.invite_codes, billing.referrals, billing.referral_events, ai.video_insights, '
-                  'ai.semantic_sessions, ai.semantic_answers, ai.semantic_points')
+                  'ai.semantic_sessions, ai.semantic_answers, ai.semantic_points, ai.coach_attempts, '
+                  'ai.coach_reports, ai.report_leases, ai.word_contexts')
 
 
 @pytest.fixture(scope='session')

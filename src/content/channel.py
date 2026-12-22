@@ -202,7 +202,12 @@ class VideoRecommendations(Resource):
     def get(self, channel_id, video_id):
         """Videos to dictate next: easier, same and harder than this one (or similar ones when it isn't graded)"""
         try:
-            return video_service.recommend_videos(_user_progress(get_jwt_identity()), channel_id, video_id), 200
+            from payments import entitlements
+            email = get_jwt_identity()
+            focus = request.args.get('skill')
+            if focus and not entitlements.has_ai(email):
+                focus = None
+            return video_service.recommend_videos(_user_progress(email), channel_id, video_id, focus=focus), 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:

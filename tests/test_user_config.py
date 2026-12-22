@@ -74,8 +74,12 @@ def test_explanation_language_is_validated(user_client, redis):
     resp = client.post('/user/config', headers=headers, json={'explanation_language': 'zhTraditional'})
     assert resp.status_code == 200 and resp.json['config']['explanation_language'] == 'zhTraditional'
     assert redis.hget(f'user:{EMAIL}', 'explanation_language') == 'zhTraditional'
-    assert client.post('/user/config', headers=headers, json={'explanation_language': 'ko'}).status_code == 400
+    assert client.post('/user/config', headers=headers, json={'explanation_language': 'xx'}).status_code == 400
     assert redis.hget(f'user:{EMAIL}', 'explanation_language') == 'zhTraditional'
+
+    for language in ('ja', 'ko'):
+        resp = client.post('/user/config', headers=headers, json={'explanation_language': language})
+        assert resp.status_code == 200 and resp.json['config']['explanation_language'] == language
 
 
 def test_changing_the_interface_language_keeps_the_explanation_language(user_client, redis):

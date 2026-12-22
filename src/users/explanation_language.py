@@ -5,7 +5,7 @@ from their interface language."""
 from users import repository
 
 FIELD = 'explanation_language'
-EXPLANATION_LANGUAGES = ('zh', 'zhTraditional', 'en')
+EXPLANATION_LANGUAGES = ('zh', 'zhTraditional', 'en', 'ja', 'ko')
 
 
 def is_valid(value):

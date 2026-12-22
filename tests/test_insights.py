@@ -105,7 +105,7 @@ def test_overview_keeps_only_examples_that_are_real_lines():
         {'word': 'no meaning'}])
     cleaned = generator._clean_overview(overview, [t['transcript'] for t in TRANSCRIPT])
     assert [(v['word'], bool(v['example'])) for v in cleaned['key_vocabulary']] == [
-        ('photosynthesis', True), ('invented', False)]
+        ('photosynthesis', True)]
 
 
 def test_generate_sends_candidates_and_merges_batches(monkeypatch):
@@ -694,7 +694,31 @@ def test_english_prompts_ask_for_english_explanations(monkeypatch):
     monkeypatch.setattr(generator, '_chat', fake_chat)
     generator.generate('V', TRANSCRIPT, 'en', 'en', api_key='k')
     overview_system, overview_user = next(pair for pair in systems if 'key_vocabulary' in pair[0])
-    assert overview_system is generator.EN_OVERVIEW_PROMPT_EN and overview_user.startswith('Title: V')
+    assert overview_system is generator.EN_OVERVIEW_PROMPT_EN
+    assert json.loads(overview_user)['title'] == 'V'
+    assert json.loads(overview_user)['lines'][0] == [0, TRANSCRIPT[0]['transcript']]
     assert all(system is generator.EN_SENTENCE_PROMPT_EN for system, _ in systems if system is not overview_system)
     with pytest.raises(generator.GenerationError):
-        generator.generate('V', TRANSCRIPT, 'en', 'ko', api_key='k')
+        generator.generate('V', TRANSCRIPT, 'en', 'xx', api_key='k')
+
+
+def test_browsing_never_buys_generation_and_unready_unlock_does_not_spend_trial(env, generated, pg, monkeypatch):
+    client, user, _ = env
+    url = f'/ai/insights/{CH}/{VID}'
+    for _ in range(2):
+        pending = client.get(url + '?cachedOnly=1', headers=user).json
+        assert pending['status'] == 'idle' and pending['access']['overview']['used'] == 0
+    assert not generated and pg.execute('select count(*) as n from ai.video_insights').fetchone()['n'] == 0
+    queued = []
+    monkeypatch.setattr(service, '_spawn', queued.append)
+    assert client.get(url, headers=user).json['status'] == 'generating'
+    assert client.get(url + '?cachedOnly=1', headers=user).json['status'] == 'generating'
+    unlock = client.post(url + '/unlock-overview', headers=user)
+    assert unlock.status_code == 202 and unlock.json['access']['overview']['used'] == 0
+    assert len(queued) == 1
+    queued.pop()()
+    cached = client.get(url + '?cachedOnly=1', headers=user).json
+    assert cached['status'] == 'ready' and cached['overview'] is None
+    assert len(generated) == 1
+    assert client.post(url + '/unlock-overview', headers=user).json['access']['overview']['used'] == 1
+    assert len(generated) == 1

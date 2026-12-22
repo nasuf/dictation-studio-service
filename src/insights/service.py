@@ -2,11 +2,12 @@
 
 Insights are generated on demand: the first user to open a video in an explanation language starts the
 generation in the background, and others on that transcript version share the result. The rows fill in batch by
-batch, so the client polls while the status is 'generating'. Explanations are in Chinese or English;
+batch, so the client polls while the status is 'generating'. Explanations are in Chinese, English, Japanese or Korean;
 Traditional Chinese is converted from the Chinese ones (OpenCC), with no extra generation.
 Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
 The glossary reuses the analyzed words to explain the words in a user's missed-words notebook.
 """
+import hashlib
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from content import tags
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner, learner_hashes
-from insights import generator, repository, summary
+from insights import coach, coach_repository, generator, guide, repository, summary, word_contexts
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
@@ -30,12 +31,13 @@ TRADITIONAL = 'zhTraditional'
 # Generations started per hour across the site, so a script walking every video can't run up the bill
 GENERATIONS_PER_HOUR = 60
 # The fields written in the explanation language; the rest (word, lemma, ipa, reading, example) quote the video
-_EXPLANATION_FIELDS = ('summary', 'topics', 'reason', 'listening_tips', 'meaning', 'translation', 'note', 'pos')
+_EXPLANATION_FIELDS = ('summary', 'topics', 'reason', 'listening_tips', 'meaning', 'translation', 'note', 'pos',
+                       'question', 'answer', 'tip', 'contrast')
 
 
 def output_language(ui_language):
-    """The explanation language for an interface language: English for English, Chinese otherwise."""
-    return 'en' if ui_language == 'en' else 'zh'
+    """Database key for the explanation language. Traditional Chinese reuses the Chinese cache."""
+    return ui_language if ui_language in generator.OUTPUT_LANGUAGES else 'zh'
 
 
 @lru_cache(maxsize=1)
@@ -109,13 +111,9 @@ def _settled(insight):
     return True
 
 
-def _current_insight(email, channel_id, video_id, out):
+def _current_insight(email, channel_id, video_id, out, video, cached_only):
     """The insight row for the learner's transcript version, starting its generation if there is none.
     None when the video can't have insights (unsupported language, no transcript, cap reached)."""
-    video = content_repository.get_video(channel_id, video_id)
-    if not video:
-        raise ContentError("Video not found", 404)
-    video = for_learner(email, channel_id, video_id, video)
     transcript_json = video.get('transcript')
     language = (content_repository.get_channel(channel_id) or {}).get('language')
     if not transcript_json or language not in generator.SUPPORTED_LANGUAGES:
@@ -124,8 +122,12 @@ def _current_insight(email, channel_id, video_id, out):
     insight = repository.get_insight(channel_id, video_id, out, current)
     if insight and _settled(insight):
         return insight
+    if cached_only:
+        # Merely browsing the library must not trigger a paid generation or its hourly quota.
+        return {'status': 'idle', 'transcript_hash': current, 'language': language,
+                'sentences': [], 'overview': None}
     if not _may_generate(email, video):
-        return insight
+        return None
     transcript = json.loads(transcript_json)
     if not transcript:
         return None
@@ -137,22 +139,36 @@ def _current_insight(email, channel_id, video_id, out):
     return repository.get_insight(channel_id, video_id, out, current)
 
 
-def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_overview=False):
+def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_overview=False, cached_only=False):
     out = output_language(ui_language)
-    insight = _current_insight(email, channel_id, video_id, out)
+    video = content_repository.get_video(channel_id, video_id)
+    if not video:
+        raise ContentError("Video not found", 404)
+    video = for_learner(email, channel_id, video_id, video, bind=not cached_only)
+    insight = _current_insight(email, channel_id, video_id, out, video, cached_only)
     if not insight:
         return {'status': 'unavailable'}
     if insight['status'] == 'failed':
         return {'status': 'failed'}
 
     full_access = entitlements.has_ai(email)
-    overview_access = entitlements.overview_access(email, channel_id, video_id, unlock=unlock_overview,
+    # A failed or half-written generation must not spend a trial overview.
+    unlock = unlock_overview and insight['status'] == 'ready' and bool(insight['overview'])
+    overview_access = entitlements.overview_access(email, channel_id, video_id, unlock=unlock,
                                                    full_access=full_access)
     sentences = insight['sentences']
     sentence_limit = -1 if full_access else entitlements.TRIAL_ANALYZED_SENTENCES
     if not full_access:
         sentences = sentences[:sentence_limit] + [None] * max(0, len(sentences) - sentence_limit)
     overview = insight['overview'] if overview_access['allowed'] else None
+    if overview or any(sentences):
+        rows = json.loads(video['transcript'])
+        if overview:
+            overview = guide.enrich(overview, rows, video, insight['language'], sentences)
+        # For older editions, punctuation gives conservative sense-group boundaries for free.
+        sentences = [{**item, **guide.sentence_extras(item, rows[i].get('transcript', ''))}
+                     if item and i < len(rows) and not item.get('chunks') else item
+                     for i, item in enumerate(sentences)]
     if ui_language == TRADITIONAL:
         overview, sentences = to_traditional(overview), to_traditional(sentences)
     return {
@@ -163,7 +179,7 @@ def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_ove
         'transcriptVersion': insight['transcript_hash'],
         'language': insight['language'],
         'outputLanguage': out,
-        'generatedAt': int(insight['created_at'].timestamp() * 1000),
+        'generatedAt': int(insight['created_at'].timestamp() * 1000) if insight.get('created_at') else None,
     }
 
 
@@ -183,14 +199,17 @@ def _pick_entry(word, rows):
     return {k: entry[k] for k in ('lemma', 'pos', 'ipa', 'reading', 'meaning') if entry.get(k)}
 
 
-def get_glossary(email, words, ui_language='zh'):
+def get_glossary(email, words, ui_language='zh', include_contexts=False):
     """Meanings for the notebook words that appear among the words analyzed in the user's explanation
     language, keyed by the word as sent. Without full AI access TRIAL_GLOSSARY_WORDS words are explained in
     all, the first ones found, and stay explained; the rest are 'locked'."""
     out = output_language(ui_language)
     requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
     rows = repository.find_words(sorted({n for _, n in requested}), out) if requested else []
-    versions = learner_hashes(email, {(r['channel_id'], r['video_id']) for r in rows})
+    full_access = entitlements.has_ai(email)
+    saved = (repository.saved_word_contexts(email, [w for w, _ in requested], out)
+             if requested and full_access and include_contexts else [])
+    versions = learner_hashes(email, {(r['channel_id'], r['video_id']) for r in rows + saved})
     by_key = {}
     for row in rows:
         if versions.get((row['channel_id'], row['video_id'])) != row['transcript_hash']:
@@ -199,7 +218,6 @@ def get_glossary(email, words, ui_language='zh'):
         if row['lemma'] and row['lemma'] != row['word']:
             by_key.setdefault(row['lemma'], []).append(row)
 
-    full_access = entitlements.has_ai(email)
     limit = -1 if full_access else entitlements.TRIAL_GLOSSARY_WORDS
     if not full_access:
         found = list(dict.fromkeys(n for _, n in requested if n in by_key))
@@ -213,7 +231,20 @@ def get_glossary(email, words, ui_language='zh'):
             entries[original] = to_traditional(entry) if ui_language == TRADITIONAL else entry
         else:
             locked.append(original)
-    return {'access': {'full': full_access, 'wordLimit': limit}, 'entries': entries, 'locked': locked}
+    result = {'access': {'full': full_access, 'wordLimit': limit}, 'entries': entries, 'locked': locked}
+    if full_access and include_contexts:
+        examples = word_contexts.examples(requested, by_key, saved, versions)
+        for word, sources in examples.items():
+            original = next((s for s in sources if s['saved']), None)
+            if original:
+                # A frequent dictionary sense must not silently replace the learner's actual sense.
+                entries.pop(word, None)
+                if original.get('meaning'):
+                    entry = {k: original[k] for k in ('meaning', 'lemma', 'ipa', 'pos', 'reading', 'contrast',
+                                                     'collocation') if original.get(k)}
+                    entries[word] = to_traditional(entry) if ui_language == TRADITIONAL else entry
+        result['contexts'] = to_traditional(examples) if ui_language == TRADITIONAL else examples
+    return result
 
 
 SUMMARY_KIND = 'dictation_summary'
@@ -225,26 +256,106 @@ class SummaryQuotaError(Exception):
         self.quota = quota
 
 
-def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language, mistakes=None):
-    """The AI-written summary of one attempt, counting one use of the dictation-summary quota.
-    Raises SummaryQuotaError when the quota is used up."""
+def _evidence(data, transcript, wrong):
+    """Resolve all modern clients' quoted text against the learner's immutable edition."""
+    answered, accuracy = data.get('answered'), data.get('accuracy')
+    if (type(answered) is not int or not 0 <= answered <= len(transcript)
+            or type(accuracy) is not int or not 0 <= accuracy <= 100 or not isinstance(data.get('skills'), dict)
+            or not isinstance(data.get('correctIndexes', []), list)):
+        raise ContentError("Invalid report statistics", 400)
+    stats = {}
+    for key, value in data['skills'].items():
+        if key not in summary.WEAK_POINTS or not isinstance(value, dict):
+            continue
+        total, errors = value.get('total'), value.get('errors')
+        if type(total) is int and type(errors) is int and 0 <= errors <= total <= answered and total:
+            stats[key] = dict(total=total, errors=errors)
+
+    seen = set()
+
+    def original(index):
+        if type(index) is not int or not 0 <= index < len(transcript) or index in seen:
+            raise ContentError("Invalid report index", 400)
+        seen.add(index)
+        return transcript[index]['transcript'][:500]
+
+    for w in wrong:
+        w['correct'] = original(w.get('index'))
+    correct = [{'index': i, 'text': original(i)} for i in data.get('correctIndexes', [])[:2]]
+    if len(seen) > answered:
+        raise ContentError("Invalid sample size", 400)
+    return dict(answered=answered, accuracy=accuracy, skills=stats, correct=correct)
+
+
+def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language, mistakes=None,
+                        data=None):
+    """A cached report stays readable even if the quota has since run out."""
+    data = data or {}
     video = content_repository.get_video(channel_id, video_id)
     if not video:
         raise ContentError("Video not found", 404)
-    quota = entitlements.ai_quota(email, SUMMARY_KIND)
-    if not quota['canProceed']:
-        raise SummaryQuotaError(quota)
-    try:
-        grade = json.loads(video.get('difficulty') or 'null')
-    except json.JSONDecodeError:
-        grade = None
-    level = ((grade or {}).get('grade') or {}).get('level')
+    video = for_learner(email, channel_id, video_id, video, expected=data.get('transcriptVersion'), bind=False)
+    raw = video.get('transcript') or '[]'
+    evidence = _evidence(data, json.loads(raw), wrong) if 'answered' in data else None
     mistakes = mistakes or {}
-    result = summary.generate_dictation_summary(video.get('title', ''), level, wrong, weak_points, ui_language,
-                                                left_out=mistakes.get('left_out'),
-                                                written_wrong=mistakes.get('written_wrong'),
-                                                weak_points_left_out=mistakes.get('weak_points_left_out'))
-    entitlements.record_ai_usage(email, SUMMARY_KIND)
-    quota = {**quota, 'used': quota['used'] + 1, 'canProceed': quota['used'] + 1 < quota['limit']}
-    return {'summary': result['summary'], 'tips': result['tips'], 'encouragement': result['encouragement'],
-            'quota': quota}
+    if not wrong or (evidence and evidence['answered'] < 2):
+        return {'skipped': True, 'summary': '', 'tips': [], 'encouragement': '',
+                'quota': entitlements.ai_quota(email, SUMMARY_KIND)}
+    signature = [channel_id, video_id, transcript_hash(raw), ui_language, wrong, weak_points, mistakes, evidence,
+                 str(data.get('answerId', ''))[:80]]
+    fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    cached = coach_repository.report(email, fingerprint)
+    if cached or data.get('lookupOnly') is True or (data.get('automatic') is True and not entitlements.has_ai(email)):
+        return {**(cached or {}), 'cached': bool(cached), 'quota': entitlements.ai_quota(email, SUMMARY_KIND)}
+    token = coach_repository.acquire(email, fingerprint)
+    if not token:
+        partial = coach_repository.status(email, fingerprint)
+        if data.get('background') is True and partial:
+            return {**partial, 'quota': entitlements.ai_quota(email, SUMMARY_KIND)}
+        raise ContentError("Report in progress", 409)
+    try:
+        quota = entitlements.ai_quota(email, SUMMARY_KIND)
+        cached = coach_repository.report(email, fingerprint)
+        if cached:
+            return {**cached, 'quota': quota, 'cached': True}
+        if not quota['canProceed']:
+            raise SummaryQuotaError(quota)
+        title = video.get('title', '')[:300]
+
+        def write(lease):
+            result = summary.generate_dictation_summary(title, coach.level_of(video), wrong, weak_points, ui_language,
+                                                        evidence=evidence, **mistakes)
+            content = {key: result[key] for key in ('summary', 'tips', 'encouragement', 'coaching')}
+            if not coach_repository.finish(email, fingerprint, channel_id, video_id, title, ui_language, content, lease):
+                raise ContentError("Report in progress", 409)
+            return content
+
+        if data.get('background') is True:
+            # Model latency cannot block a synchronous web worker or a second view of this report.
+            def work(lease=token):
+                try:
+                    write(lease)
+                except Exception as exc:
+                    logger.warning("Report unavailable: %s", type(exc).__name__)
+                    coach_repository.release(email, lease)
+            _spawn(work)
+            token = None
+            return {'pending': fingerprint, 'quota': quota}
+        content = write(token)
+        token = None
+        return {**content, 'cached': False, 'quota': {**quota, 'used': quota['used'] + 1,
+                                                      'canProceed': quota['used'] + 1 < quota['limit']}}
+    finally:
+        if token:
+            coach_repository.release(email, token)
+
+
+def read_report(email: str, fingerprint: str) -> dict:
+    if not re.fullmatch(r'[0-9a-f]{64}', fingerprint):
+        raise ContentError('Report unavailable', 404)
+    status = coach_repository.status(email, fingerprint)
+    if not status:
+        raise ContentError('Report unavailable', 404)
+    if not status.get('pending'):
+        status['quota'] = entitlements.ai_quota(email, SUMMARY_KIND)
+    return status

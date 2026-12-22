@@ -32,7 +32,8 @@ def env(redis, resource_redis, monkeypatch):
     flask_app = Flask(__name__)
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
-    api = Api(flask_app)
+    from core.error_handlers import register_error_handlers
+    api = register_error_handlers(Api(flask_app))
     api.add_namespace(ai_ns, path='/ai')
     redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User', 'explanation_language': 'zh'})
     resource_redis.hset(f'channel:{CH}', mapping={'id': CH, 'name': 'CH', 'language': 'en', 'visibility': 'public'})

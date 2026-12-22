@@ -127,11 +127,44 @@ def find_words(words, output_language):
     with db.connection() as conn:
         return conn.execute("""
             select v.channel_id, v.video_id, v.transcript_hash,
+                   (s.n - 1)::integer as sentence_index,
                    lower(w->>'word') as word, lower(coalesce(w->>'lemma', '')) as lemma, w as entry
             from ai.video_insights v,
-                 jsonb_array_elements(v.sentences) s,
-                 jsonb_array_elements(case when jsonb_typeof(s->'words') = 'array' then s->'words'
+                 jsonb_array_elements(v.sentences) with ordinality as s(item, n),
+                 jsonb_array_elements(case when jsonb_typeof(s.item->'words') = 'array' then s.item->'words'
                                            else '[]'::jsonb end) w
             where v.status = 'ready' and v.output_language = %s
               and (lower(w->>'word') = any(%s) or lower(w->>'lemma') = any(%s))""",
             (output_language, words, words)).fetchall()
+
+
+def save_word_contexts(email: str, channel_id: str, video_id: str, version: str, items: list[dict]) -> None:
+    with db.connection() as conn:
+        conn.execute("""
+            insert into ai.word_contexts (email, word, channel_id, video_id, transcript_hash, sentence_index, typed)
+            select %s, c.word, %s, %s, %s, c.idx, c.typed
+            from jsonb_to_recordset(%s) c(word text, idx integer, typed text)
+            on conflict (email, word, channel_id, video_id, transcript_hash, sentence_index)
+            do update set typed = excluded.typed, saved_at = now()""",
+                     (email, channel_id, video_id, version, Jsonb(items)))
+
+
+def delete_word_contexts(email: str, words: list[str]) -> None:
+    with db.connection() as conn:
+        conn.execute("delete from ai.word_contexts where email = %s and word = any(%s)", (email, words))
+
+
+def saved_word_contexts(email: str, words: list[str], output_language: str) -> list[dict]:
+    """Only this account's most recent examples. The meaning follows the active explanation language."""
+    with db.connection() as conn:
+        return conn.execute("""
+            with recent as (
+                select *, row_number() over (partition by word order by saved_at desc, sentence_index) as rn
+                from ai.word_contexts where email = %s and word = any(%s)
+            )
+            select r.word, r.channel_id, r.video_id, r.transcript_hash, r.sentence_index, r.typed,
+                   v.overview->'key_vocabulary' as vocabulary
+            from recent r left join ai.video_insights v
+                on (v.channel_id, v.video_id, v.transcript_hash) = (r.channel_id, r.video_id, r.transcript_hash)
+                and v.output_language = %s and v.status = 'ready'
+            where r.rn <= 4 order by r.rn""", (email, words, output_language)).fetchall()

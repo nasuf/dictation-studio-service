@@ -2,6 +2,7 @@
 import json
 import logging
 
+from insights import repository as insights_repository, word_contexts
 from payments import plans
 from users import explanation_language, repository
 from users.errors import UserError
@@ -116,10 +117,10 @@ def detect_word_language(word):
         return "other"
 
 
-def _group_by_language(words, struct=None, dedupe=True):
+def _group_by_language(words, struct=None, dedupe=True, language=None):
     struct = {} if struct is None else struct
     for word in words:
-        lang_words = struct.setdefault(detect_word_language(word), [])
+        lang_words = struct.setdefault(language or detect_word_language(word), [])
         if not dedupe or word not in lang_words:
             lang_words.append(word)
     return struct
@@ -130,7 +131,9 @@ def _flatten(struct):
     return [word for lang_words in struct.values() for word in lang_words]
 
 
-def add_missed_words(user_email, words):
+def add_missed_words(user_email, words, context=None):
+    if not all(isinstance(w, str) and w.strip() for w in words):
+        raise UserError("Invalid words", 400)
     user_data = _require_user(user_email)
     try:
         missed_words_struct = json.loads(user_data.get('missed_words', '[]'))
@@ -141,7 +144,8 @@ def add_missed_words(user_email, words):
     except json.JSONDecodeError:
         missed_words_struct = {}
 
-    _group_by_language(words, missed_words_struct)
+    language = word_contexts.save(user_email, words, context) if context is not None else None
+    _group_by_language(words, missed_words_struct, language=language)
     repository.set_json_field(user_email, 'missed_words', missed_words_struct)
 
     logger.info(f"Updated missed words for user: {user_email}")
@@ -169,6 +173,9 @@ def get_missed_words(user_email):
 def delete_missed_words(user_email, words):
     """Returns (flat list, structured dict) after removing the words."""
     user_data = _require_user(user_email)
+    if not all(isinstance(w, str) for w in words):
+        raise UserError("Invalid words", 400)
+    insights_repository.delete_word_contexts(user_email, words)
     words_to_delete = set(words)
     try:
         missed_words_struct = json.loads(user_data.get('missed_words', '[]'))

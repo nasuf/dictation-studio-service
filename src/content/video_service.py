@@ -440,7 +440,7 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
 RECOMMENDATIONS_PER_GROUP = 4
 
 
-def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_PER_GROUP):
+def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_PER_GROUP, *, focus=None):
     """Public videos to dictate next, in the language of the given video's channel, without transcripts.
 
     For a graded video: {level, groups: {easier, same, harder}} by difficulty level (one level down,
@@ -450,6 +450,8 @@ def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_P
     channel = repository.get_channel(channel_id)
     if not channel or not repository.video_exists(channel_id, video_id):
         raise ContentError("Video not found", 404)
+    from insights.coach import SKILLS, matches
+    focus = focus if focus in SKILLS else None
     language = channel.get('language') or LANGUAGE_ALL
 
     level = None
@@ -467,7 +469,15 @@ def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_P
             done = progress.get(f"{other_id}:{video['video_id']}", 0)
             if done >= 100:
                 continue
+            feature = {}
+            if focus:
+                # Rank by share, with a small sample discount for very short videos.
+                sample = (video.get('transcript') or [])[:80]
+                hits = sum(matches(row, focus) for row in sample if isinstance(row, dict))
+                if hits:
+                    feature = {'focus': focus, '_priority': hits / (len(sample) + 8)}
             candidates.append({
+                **feature,
                 'video_id': video['video_id'], 'title': video.get('title', ''), 'link': video.get('link', ''),
                 'channel_id': other_id, 'channel_name': other.get('name', other_id),
                 'channel_image_url': other.get('image_url', ''), 'difficulty': video.get('difficulty'),
@@ -477,7 +487,10 @@ def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_P
 
     candidates.sort(key=lambda v: v['_added'], reverse=True)
     candidates.sort(key=lambda v: (v['progress'] > 0, v['channel_id'] != channel_id))
+    if focus:
+        candidates.sort(key=lambda v: v.get('_priority', 0), reverse=True)
     for video in candidates:
+        video.pop('_priority', None)
         del video['_added']
 
     if level is None:

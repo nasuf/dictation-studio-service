@@ -234,7 +234,8 @@ class MissedWords(Resource):
             words_data = request.json
             if 'words' not in words_data or not isinstance(words_data['words'], list):
                 return {"error": "Invalid input format. Expected 'words' array"}, 400
-            flat, structured = settings_service.add_missed_words(get_jwt_identity(), words_data['words'])
+            flat, structured = settings_service.add_missed_words(
+                get_jwt_identity(), words_data['words'], context=words_data.get('context'))
             return {
                 "message": "Missed words updated successfully",
                 "missed_words": flat,

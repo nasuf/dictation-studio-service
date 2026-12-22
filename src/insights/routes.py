@@ -6,7 +6,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from flask_restx import Namespace, Resource
 
 from content.errors import ContentError
-from insights import semantic_service, service
+from insights import coach, semantic_service, service, summary
 from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
@@ -28,11 +28,12 @@ class VideoInsights(Resource):
     @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Video not found', 500: 'Server Error'})
     def get(self, channel_id, video_id):
         """The video's overview and sentence analysis in the user's explanation language, trimmed to their
-        AI access. The first request starts the generation: status is
-        'generating' while it fills in (poll again), then 'ready'; 'failed' or 'unavailable' otherwise."""
+        AI access. cachedOnly=1 returns 'idle' for a cache miss, with no generation.
+        Otherwise the first request starts generation. Poll 'generating' until 'ready' or 'failed'."""
         try:
             email = get_jwt_identity()
-            return service.get_video_insights(email, channel_id, video_id, _explanation_language(email)), 200
+            return service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
+                                              cached_only=request.args.get('cachedOnly') == '1'), 200
         except ContentError as e:
             return {"error": e.message}, e.status
         except Exception as e:
@@ -51,6 +52,8 @@ class UnlockOverview(Resource):
             email = get_jwt_identity()
             result = service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
                                                 unlock_overview=True)
+            if result.get('status') == 'generating':
+                return result, 202
             if 'access' in result and not result['access']['overview']['allowed']:
                 return result, 403
             return result, 200
@@ -67,12 +70,14 @@ class Glossary(Resource):
     @ai_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 500: 'Server Error'})
     def post(self):
         """Meanings of the given words (the missed-words notebook) taken from the analyzed videos."""
-        words = (request.get_json(silent=True) or {}).get('words')
+        body = request.get_json(silent=True)
+        words = body.get('words') if isinstance(body, dict) else None
         if not isinstance(words, list):
             return {"error": "Expected a 'words' array"}, 400
         try:
             email = get_jwt_identity()
-            return service.get_glossary(email, words, _explanation_language(email)), 200
+            return service.get_glossary(email, words, _explanation_language(email),
+                                        include_contexts=body.get('includeContexts') is True), 200
         except Exception as e:
             logger.error(f"Error getting the glossary: {str(e)}")
             return {"error": "An error occurred"}, 500
@@ -88,22 +93,27 @@ class DictationSummary(Resource):
         Body: {wrong: [{correct, typed}], weakPoints: {key: count}, and optionally leftOut and writtenWrong
         (word counts) and weakPointsLeftOut: {key: how many of its words were left out}}"""
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return {"error": "Invalid report"}, 400
         wrong, weak_points = body.get('wrong', []), body.get('weakPoints', {})
         if not isinstance(wrong, list) or not isinstance(weak_points, dict):
             return {"error": "Expected 'wrong' to be an array and 'weakPoints' an object"}, 400
         wrong = [{'correct': str(w.get('correct', ''))[:500], 'typed': str(w.get('typed', ''))[:500]}
-                 for w in wrong if isinstance(w, dict)]
-        weak_points = {str(k): v for k, v in weak_points.items() if isinstance(v, int) and v > 0}
+                 for w in wrong[:summary.MAX_WRONG_SENTENCES] if isinstance(w, dict)]
+        if 'answered' in body:
+            for row, raw in zip(wrong, (v for v in body['wrong'] if isinstance(v, dict))):
+                row.update(index=raw.get('index'), impact=raw.get('impact') is True)
+        weak_points = {str(k): v for k, v in weak_points.items() if k in summary.WEAK_POINTS and type(v) is int and 0 < v <= 100000}
         counts = {name: body.get(field) for name, field in (('left_out', 'leftOut'), ('written_wrong', 'writtenWrong'))}
         mistakes = {name: v for name, v in counts.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
         left_out_by = body.get('weakPointsLeftOut')
         if isinstance(left_out_by, dict):
             mistakes['weak_points_left_out'] = {str(k): v for k, v in left_out_by.items()
-                                                if str(k) in weak_points and isinstance(v, int) and v >= 0}
+                                                if str(k) in weak_points and type(v) is int and 0 <= v <= weak_points[k]}
         try:
             email = get_jwt_identity()
             return service.summarize_dictation(email, channel_id, video_id, wrong, weak_points,
-                                               _explanation_language(email), mistakes), 200
+                                               _explanation_language(email), mistakes, body), 200
         except service.SummaryQuotaError as e:
             return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
         except ContentError as e:
@@ -148,7 +158,15 @@ class SemanticSession(Resource):
         """The user's semantic dictation of a video: their retellings with the AI scores so far, the overall
         summary, and the quota. Poll while an answer is 'scoring' or the summary is 'generating'."""
         try:
-            return semantic_service.get_session(get_jwt_identity(), channel_id, video_id), 200
+            email = get_jwt_identity()
+            result = semantic_service.get_session(email, channel_id, video_id,
+                                                  joint_view=request.args.get('joint') == '1')
+            if request.args.get('joint') == '1':
+                if not entitlements.has_ai(email):
+                    return {'error': 'Full AI access required'}, 403
+                result['seen'] = sorted(semantic_service.seen_indexes(email, channel_id, video_id,
+                                                                     result['transcriptVersion']))
+            return result, 200
         except Exception as e:
             return _semantic_error(e)
 
@@ -212,6 +230,7 @@ class AiAccess(Resource):
             source = entitlements.ai_access(email)
             return {"full": source is not None, "source": source,
                     "aiPackExpireTime": entitlements.ai_expire_time(email),
+                    "limits": {k: {"trial": v[0], "full": v[1]} for k, v in entitlements.AI_LIMITS.items()},
                     "trial": {"overviewVideos": entitlements.TRIAL_OVERVIEW_VIDEOS,
                               "analyzedSentences": entitlements.TRIAL_ANALYZED_SENTENCES,
                               "glossaryWords": entitlements.TRIAL_GLOSSARY_WORDS}}, 200
@@ -252,3 +271,60 @@ class VoiceToken(Resource):
         if credentials is None:
             return {"error": "Voice input quota used up", "quota": quota}, 403, headers
         return {**credentials, "quota": quota}, 200, headers
+
+
+@ai_ns.route('/coach/profile')
+class CoachProfile(Resource):
+    @jwt_required()
+    def get(self):
+        try:
+            return coach.profile(get_jwt_identity(), request.args)
+        except Exception as exc:
+            return _semantic_error(exc)
+
+
+@ai_ns.route('/coach/drills')
+class CoachDrills(Resource):
+    @jwt_required()
+    def get(self):
+        try:
+            return coach.drills(get_jwt_identity(), request.args)
+        except Exception as exc:
+            return _semantic_error(exc)
+
+
+@ai_ns.route('/coach/attempts/<string:channel_id>/<string:video_id>')
+class CoachAttempts(Resource):
+    @jwt_required()
+    def post(self, channel_id, video_id):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {'error': 'Invalid measurements'}, 400
+        try:
+            return coach.record(get_jwt_identity(), channel_id, video_id, data)
+        except Exception as exc:
+            return _semantic_error(exc)
+
+
+@ai_ns.route('/semantic/<string:channel_id>/<string:video_id>/joint')
+class JointAnswers(Resource):
+    @jwt_required()
+    def post(self, channel_id, video_id):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {'error': 'Invalid measurements'}, 400
+        email = get_jwt_identity()
+        try:
+            return semantic_service.joint(email, channel_id, video_id, data, _explanation_language(email))
+        except Exception as exc:
+            return _semantic_error(exc)
+
+
+@ai_ns.route('/coach/reports/<string:fingerprint>')
+class CoachReport(Resource):
+    @jwt_required()
+    def get(self, fingerprint):
+        try:
+            return service.read_report(get_jwt_identity(), fingerprint)
+        except Exception as exc:
+            return _semantic_error(exc)
