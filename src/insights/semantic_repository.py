@@ -121,7 +121,7 @@ def claim_pending(email, channel_id, video_id, limit):
             update ai.semantic_answers a set scoring_since = now() from picked
             where a.email = %(email)s and a.channel_id = %(channel)s and a.video_id = %(video)s
               and a.sentence_index = picked.sentence_index
-            returning a.sentence_index, a.original, a.retelling, a.attempts, a.scoring_since""",
+            returning a.sentence_index, a.original, a.retelling, a.attempts, a.scoring_since, a.paired_score""",
             _key(email, channel_id, video_id, limit=limit, stale=STALE_CLAIM)).fetchall()
 
 

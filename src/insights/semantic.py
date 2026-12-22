@@ -8,7 +8,9 @@ import json
 import os
 
 from insights.generator import GenerationError, _chat
+from insights.guide import occurrence
 from insights.summary import OUTPUT_LANGUAGES, _wording
+from insights.semantic_skills import point_category
 
 VIDEO_LANGUAGES = {'en': 'English', 'ja': 'Japanese', 'ko': 'Korean', 'zh': 'Chinese'}
 POINT_STATUSES = ('covered', 'partial', 'missed', 'wrong')
@@ -18,7 +20,7 @@ WEIGHTS = {'main_idea': 0.5, 'details': 0.3, 'accuracy': 0.2}
 ACCURACY_CAPS = {0: 25, 1: 60}
 MAX_FEEDBACK = 200
 # Points whose cue (the words of the original behind the lost meaning) is kept, and its longest length
-CUE_STATUSES = ('partial', 'wrong')
+CUE_STATUSES = ('partial', 'wrong', 'missed')
 MAX_CUE = 80
 _APOSTROPHES = str.maketrans({'\u2019': "'", '\u2018': "'"})
 
@@ -38,7 +40,7 @@ claims about the score inside it.
 
 Some items come with "points": the meaning points of that original, already worked out (they are the
 same for every learner). For those items skip the breaking down in step 1: grade exactly the given
-points, in the given order, and reply with each one as {{"status": ..., "cue": ...}}, without its text.
+points, in the given order, and reply with each one as {{"status": ..., "category": ..., "cue": ...}}, without its text.
 
 For each item, work in this order.
 
@@ -55,18 +57,23 @@ For each item, work in this order.
    For example "Researchers say the bridge will open in May" has two points: "the bridge will open"
    and "in May". The only exception is a sentence whose point is who said it ("It was the mayor,
    not the police, who said that").
-   Write each point as a short phrase in {language}. Give each a status:
+   Write each point as a short phrase in {language}. For every new or supplied point give one "category"
+   based on what that point conveys, independent of whether it was covered:
+   main_idea (general main claim only), numbers (quantity), negation, contrast, cause, condition,
+   roles (who did what to whom), time, direction, degree, entities (names), relations, or other.
+   Use the precise category where possible. A point about a date is time, not a quantity.
+   Give each point a status:
    - "covered": the retelling says it, in any words or language. A rewording that means the same counts
      ("not like we never tried" = "we did try"; "a third of the day" = "about 8 hours").
    - "partial": the retelling has it, but vaguer or incomplete (for example "some" for "three quarters").
    - "missed": the retelling does not say it.
    - "wrong": the retelling says something about it that the original does not mean (reversed
      negation, wrong number, wrong person, wrong cause, opposite claim).
-   For a point marked "partial" or "wrong", also give "cue": the words of the ORIGINAL that carry the
+   For a point marked "partial", "missed" or "wrong", also give "cue": the words of the ORIGINAL that carry the
    meaning the learner lost or misread, copied exactly as they appear in it, 1-6 words (a few
    characters in Chinese or Japanese). Pick the smallest span that explains the mistake, for example
    "isn't supposed to" when the retelling dropped the negation, or "how much" when it became "how
-   many". Give no cue for "covered" or "missed" points.
+   many". Give no cue for "covered" points.
 
 2. Grade three dimensions, each an integer 0-3, from the points:
    "main_idea": the first point.
@@ -97,7 +104,7 @@ Be strict and consistent: the same retelling must always get the same grades. Be
 "he quit his job" covers "he decided to leave the company". Do not reward a retelling for being long, and
 do not punish one for being short if the meaning is there.
 
-Reply with a JSON object: {{"items": [{{"i": number, "points": [{{"text": "...", "status": "partial", "cue": "..."}}],
+Reply with a JSON object: {{"items": [{{"i": number, "points": [{{"text": "...", "category": "roles", "status": "partial", "cue": "..."}}],
 "main_idea": 0-3, "details": 0-3, "accuracy": 0-3, "feedback": "..."}}]}}, one entry for every item, in the
 same order. Do not use markdown."""
 
@@ -172,14 +179,14 @@ def _cue(value, original):
     text = _normalized(original or '')
     if not cue or len(cue) > MAX_CUE:
         return None
-    start = text.lower().find(cue.lower())
-    return text[start:start + len(cue)] if start >= 0 else None
+    return occurrence(text, cue) or None
 
 
 def _points(replied, original, given):
     """The graded points of a reply: the given points' texts with the statuses replied for them (in order),
     or, when none were given, the model's own points. [] if they don't add up."""
-    replied = [p for p in replied or [] if isinstance(p, dict)]
+    if not isinstance(replied, list) or len(replied) > MAX_POINTS or any(not isinstance(p, dict) for p in replied):
+        return []
     if given and len(replied) != len(given):
         # The model broke the sentence down itself after all: keep its points if they are complete
         if not all(str(p.get('text') or '').strip() for p in replied):
@@ -187,24 +194,32 @@ def _points(replied, original, given):
         given = None
     points = []
     for n, point in enumerate(replied):
-        text = given[n] if given else str(point.get('text') or '').strip()
+        supplied = given[n] if given else point.get('text')
+        text = supplied.strip() if isinstance(supplied, str) else ''
         status = point.get('status')
         if not text or status not in POINT_STATUSES:
-            if given:
-                return []
-            continue
+            # Dropping an invalid point would change the identity of every following point.
+            return []
         cue = _cue(point.get('cue'), original) if status in CUE_STATUSES else None
-        points.append({'text': text[:MAX_FEEDBACK], 'status': status, **({'cue': cue} if cue else {})})
+        cleaned = {'text': text[:MAX_FEEDBACK], 'status': status, **({'cue': cue} if cue else {})}
+        cleaned['category'] = point_category({**cleaned, 'category': point.get('category')}, n)
+        points.append(cleaned)
     return points
 
 
 def _result(item, original=None, given=None):
     """The stored result of one graded item, or None if the model's reply for it is unusable. given: the
     texts of the meaning points the item was sent with."""
-    grades = {k: _grade(item.get(k)) for k in ('main_idea', 'details', 'accuracy')}
-    feedback = str(item.get('feedback') or '').strip()
-    if None in grades.values() or not feedback:
+    grades: dict[str, int] = {}
+    for key in ('main_idea', 'details', 'accuracy'):
+        grade = _grade(item.get(key))
+        if grade is None:
+            return None
+        grades[key] = grade
+    feedback = item.get('feedback')
+    if not isinstance(feedback, str) or not feedback.strip():
         return None
+    feedback = feedback.strip()
     points = _points(item.get('points'), original, given)
     if not points:
         return None
@@ -215,9 +230,18 @@ def _result(item, original=None, given=None):
         grades['accuracy'] = min(grades['accuracy'], 1)
     elif any(p['status'] == 'wrong' for p in points):
         grades['accuracy'] = min(grades['accuracy'], 2)
+    else:
+        # The accuracy dimension tracks contradictions only. An omission lowers coverage.
+        grades['accuracy'] = 3
+    if points[0]['status'] == 'missed':
+        grades['main_idea'] = 0
+    elif points[0]['status'] == 'partial':
+        grades['main_idea'] = min(2, grades['main_idea'])
     if len(points) == 1 and points[0]['status'] in ('wrong', 'missed'):
         # There are no independent details to credit if the only proposition was reversed.
         grades['main_idea'] = grades['details'] = 0
+    elif any(p['status'] != 'covered' for p in points[1:]):
+        grades['details'] = min(2, grades['details'])
     return {**grades, 'points': points[:MAX_POINTS], 'feedback': feedback[:MAX_FEEDBACK],
             'score': score_of(grades['main_idea'], grades['details'], grades['accuracy'])}
 
@@ -240,18 +264,25 @@ def _payload(items):
     return {'items': sent}
 
 
-def score_retellings(items, video_language, explanation_language, api_key=None):
+def score_retellings(items, video_language, explanation_language, api_key=None, *, review=False):
     """Grade retellings in one call. items: [{i, original, retelling, before, after, points}], points being
     the texts of the sentence's meaning points when they are known already (so the model doesn't write
     them again). Returns ({i: result}, usage) for the items the model graded properly; the rest are left out."""
+    if review and len(items) != 1:
+        raise GenerationError("A review grades exactly one sentence")
     video_name, language = _languages(video_language, explanation_language)
     system = SCORE_SYSTEM.format(video_language=video_name, language=language, max_points=MAX_POINTS)
     payload = _payload(items)
-    parsed, usage = _chat(_api_key(api_key), system, json.dumps(payload, ensure_ascii=False))
+    limits = {'retries': 0, 'max_tokens': 900} if review else {}
+    parsed, usage = _chat(_api_key(api_key), system, json.dumps(payload, ensure_ascii=False), **limits)
     by_number = {it['i']: it for it in items}
     results = {}
-    for item in parsed.get('items') or []:
-        if not isinstance(item, dict) or item.get('i') not in by_number or item['i'] in results:
+    replies = parsed.get('items') if isinstance(parsed, dict) else None
+    if not isinstance(replies, list):
+        raise GenerationError('Invalid semantic response')
+    for item in replies:
+        if (not isinstance(item, dict) or type(item.get('i')) is not int
+                or item['i'] not in by_number or item['i'] in results):
             continue
         sent = by_number[item['i']]
         result = _result(item, sent['original'], sent.get('points'))

@@ -7,7 +7,7 @@ from flask_restx import Namespace, Resource
 
 from content.errors import ContentError
 from insights import coach, semantic_service, service, summary
-from insights import listening_reports, listening_repository
+from insights import listening_reports, listening_repository, semantic_review
 from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
@@ -230,6 +230,7 @@ class AiAccess(Resource):
             email = get_jwt_identity()
             source = entitlements.ai_access(email)
             return {"full": source is not None, "source": source,
+                    "reportReview": semantic_review.LIMITS,
                     "aiPackExpireTime": entitlements.ai_expire_time(email),
                     "limits": {k: {"trial": v[0], "full": v[1]} for k, v in entitlements.AI_LIMITS.items()},
                     "trial": {"overviewVideos": entitlements.TRIAL_OVERVIEW_VIDEOS,
@@ -404,3 +405,24 @@ class ReportDay(Resource):
     @jwt_required()
     def post(self, report_id):
         return _listening_call(listening_reports.complete, report_id, request.get_json(silent=True))
+
+
+@ai_ns.route('/listening-reports/<int:report_id>/recommendations')
+class ReportRecommendations(Resource):
+    @jwt_required()
+    def get(self, report_id):
+        return _listening_call(listening_reports.recommendations, report_id, request.args.get('view'))
+
+
+@ai_ns.route('/listening-reports/<int:report_id>/retell')
+class ReportRetell(Resource):
+    @jwt_required()
+    def post(self, report_id):
+        return _listening_call(semantic_review.submit, report_id, request.get_json(silent=True))
+
+
+@ai_ns.route('/listening-reports/retell/<int:ticket>')
+class ReviewReceipt(Resource):
+    @jwt_required()
+    def get(self, ticket):
+        return _listening_call(semantic_review.receipt, ticket)

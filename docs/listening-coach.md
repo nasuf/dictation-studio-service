@@ -75,16 +75,18 @@ service prefix. All personal APIs require the learner's own JWT.
   failed generation with a one-minute cooldown and at most three claims including the initial attempt.
   Requests reuse the original cohort, time boundary and explanation language.
 
-A video qualifies on its fifth distinct first transcription, including the word portion of joint practice.
+A video qualifies at five distinct original sentences. A transcription, a scored meaning retelling,
+or a validated historical answer counts. The same sentence practised in two modes counts only once.
 Different source languages never pool their counts. The first report needs five qualifying videos and 50
-first transcriptions among them. If that happens at seven videos, the next report is due at twelve.
+different sentence positions among them. If that happens at seven videos, the next report is due at twelve.
 A syndicated video only counts once. An upgrade or first visit with older qualifying observations produces
 one current report per eligible language, without buying a retrospective series of completions.
 
-Migration 016 adds the optional wrong_words contrasts, per-edition counters, report snapshots and practice
-targets. It derives counters only from existing first-answer measurements. It does not infer missing word
-details or use saved progress as a first answer. All new tables have RLS enabled. No new environment
-variables or model credentials are needed. Keep this additive schema if reverting a Web build.
+Migration 016 introduced the optional wrong_words contrasts, per-edition counters, report snapshots and practice
+targets. Migration 017 extends the schema to include historical measurements, meaning points, separate
+view progress and review receipts. Prior reports and days remain accessible. All new tables have RLS
+enabled and the coverage views use the caller's permissions. No new credentials are required. During
+a rollback keep the service compatible with the report_view key on listening_days.
 
 A unique database constraint reserves a single trial across all languages of an account. A separate
 milestone constraint deduplicates writes. Neither modifies single-video quotas or entitlements. A normal
@@ -94,3 +96,36 @@ The site reserves at most 60 stage inference calls per rolling hour. A model out
 budget exhaustion or stale lease can produce a clearly identified data-only edition. A retry enriches the
 same report. An empty failed job releases the trial reservation. Reading a report, replaying clips,
 switching languages or periods, and marking a practice day complete require no additional inference.
+
+## Returning learners and adaptive reports
+
+The first authenticated badge check or report view starts one account-scoped archive scan. It can also
+start when a qualifying submission arrives. There is no bulk provider backfill. A short-lived claim and
+a bounded worker publish the results only after the entire import has succeeded. Expired or interrupted
+imports can resume on the next check. A clean account with no saved material needs no worker.
+
+The importer resolves saved answers against the learner's public, versioned subtitles. Empty, unavailable,
+out-of-range or conflicting records are skipped. Word scoring uses the same bundled Web algorithms.
+Run scripts/build_history_grader.sh with the Web repo as its optional argument after changing the Web
+grader. The Docker image copies Node from the pinned base image. Only the fixed local grading script runs
+and receives a JSON batch on standard input. Historical meaning exercises reuse existing graded points and
+dimensions, with exact original-line checks and no retroactive scoring calls.
+
+First attempts take precedence over saved answers. Historical scores contribute to eligibility, factual
+summaries and training, but do not become first attempts or establish a time trend. The language used for
+each generated report is the learner's explanation setting at creation. A semantic preview appears with
+20 distinct graded retellings in at least two videos with five each. It uses no model calls or trial credit.
+
+The last five qualified videos determine the preferred view. An independent word or semantic share of
+70% selects that mode. Mixed work and verified paired practice can select the combined view.
+Direct comparisons require at least five verified blind pairs. The saved views share one AI commentary.
+GET /ai/listening-reports/{id}/recommendations?view=... uses only existing public catalogue data.
+The clips and complete endpoints accept view. A skill request can also specify the drill mode.
+Old untagged report days map to the original word view.
+
+POST /ai/listening-reports/{id}/retell requires a previously graded report item. It returns a receipt
+polled at GET /ai/listening-reports/retell/{ticket}. The server never edits the original retelling.
+Same-answer cache hits, polling and failures do not spend a new successful review. Only explicit new
+answers can trigger a single 900-token-capped scoring call without automatic retries. Limits are two new
+scores per sentence, and 20 trial or 100 full scores per account in 30 rolling days. These are separate
+from video and summary quotas. GET /ai/access exposes them as reportReview.

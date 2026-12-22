@@ -22,13 +22,16 @@ def overview(email: str) -> tuple[list[dict], list[dict]]:
                          (email, STALE, MAX_ATTEMPTS))
             sources = conn.execute("""
                 select distinct on (language,video_id) language,channel_id,video_id,transcript_hash,
-                    sentences,credit,units,qualified_at
-                from ai.listening_sources where email=%s
+                    sentences,credit,units,qualified_at,words,semantic,saved
+                from ai.listening_coverage where email=%s
                 order by language,video_id,qualified_at nulls last,sentences desc,channel_id,transcript_hash
                 """, (email,))
             history = conn.execute("""
                 select id, language, milestone, explanation_language as "explanationLanguage", trial, state,
-                       created_at, content is not null as visible, read_at is null as unread, claimed_at < now() - %s as stale,
+                       created_at, content->>'mode' as mode, content->'accuracy' as "wordScore",
+                       content->'semantic'->'score' as "semanticScore",
+                       coalesce(content->'sampleCount',content->'sentences') as "sampleCount",
+                       content is not null as visible, read_at is null as unread, claimed_at < now() - %s as stale,
                        attempts, greatest(0,ceil(extract(epoch from claimed_at+%s-now())))::int as cooldown
                 from ai.listening_reports where email=%s order by id desc
                 """, (STALE, RETRY_DELAY, email))
@@ -46,7 +49,7 @@ def badge(email: str) -> dict:
                           and claimed_at<now()-%(stale)s) as stale,
                    exists(select from (
                               select distinct on (language,video_id) language,video_id,sentences
-                              from ai.listening_sources where email=%(email)s and qualified_at is not null
+                              from ai.listening_coverage where email=%(email)s and qualified_at is not null
                               order by language,video_id,qualified_at,sentences desc,channel_id,transcript_hash
                           ) s group by s.language having sum(sentences)>=50 and count(*) >= 5 + coalesce(
                               (select max(milestone) from ai.listening_reports r
@@ -150,26 +153,51 @@ def measurements(job: dict) -> list[dict]:
                     as s(channel_id text,video_id text,transcript_hash text,video_rank int)
             ), observed as (
                 select a.channel_id,a.video_id,a.transcript_hash,a.sentence_index,a.mode,a.level,
-                       a.first_try,a.score,a.units,a.skills,a.errors,a.impact,a.dimensions,a.recorded_at,
-                       a.wrong_words, s.video_rank
+                       a.first_try,a.score,a.units,a.skills,a.errors,a.impact,a.dimensions,
+                       a.recorded_at,a.wrong_words,s.video_rank,case when a.first_try then 'first' else 'review' end as source,
+                       a.meaning_points as points,a.paired_score
                 from ai.coach_attempts a join cohort s using(channel_id,video_id,transcript_hash)
                 where a.email=%(email)s and a.language=%(language)s and a.recorded_at<=%(cutoff)s
+                union all
+                -- A later measured first attempt suppresses a saved answer only on later reports.
+                select h.channel_id,h.video_id,h.transcript_hash,h.sentence_index,h.mode,h.level,
+                       false,h.score,h.units,h.skills,h.errors,h.impact,h.dimensions,
+                       coalesce(h.practiced_at,i.completed_at),h.wrong_words,s.video_rank,'saved',
+                       h.meaning_points,null::smallint
+                from ai.listening_saved h join ai.listening_imports i using(email)
+                join cohort s using(channel_id,video_id,transcript_hash)
+                where h.email=%(email)s and h.language=%(language)s and i.state='done'
+                  and i.completed_at<=%(cutoff)s
+                  and not exists (
+                      select 1 from ai.coach_attempts a where a.email=h.email and a.first_try
+                        and a.recorded_at<=%(cutoff)s and a.channel_id=h.channel_id and a.video_id=h.video_id
+                        and a.transcript_hash=h.transcript_hash and a.sentence_index=h.sentence_index and a.mode=h.mode)
+            ), pairs as (
+                select s.video_rank,a.sentence_index,a.result,a.answered_at,a.paired_score,
+                       a.attempts,a.paired_snapshot,s.channel_id,s.video_id,s.transcript_hash
+                from ai.semantic_answers a join ai.semantic_sessions v using(email,channel_id,video_id)
+                join cohort s on s.channel_id=v.channel_id and s.video_id=v.video_id
+                             and s.transcript_hash=v.transcript_hash
+                where a.email=%(email)s and (a.result is not null or a.paired_snapshot is not null)
             )
-            select * from observed
+            select o.channel_id,o.video_id,o.transcript_hash,o.sentence_index,o.mode,o.level,o.first_try,
+                   o.score,o.units,o.skills,o.errors,o.impact,o.dimensions,o.recorded_at,o.wrong_words,o.video_rank,
+                   o.source,coalesce(o.points,case when p.attempts=1 and p.answered_at<=%(cutoff)s
+                           then p.result->'points' else p.paired_snapshot->'result'->'points' end) as points,
+                   coalesce(o.paired_score,case when p.attempts=1 and p.answered_at<=%(cutoff)s
+                           then p.paired_score else (p.paired_snapshot->>'pairedScore')::int end) as paired_score
+            from observed o left join pairs p on o.video_rank=p.video_rank and o.sentence_index=p.sentence_index
+                and o.mode='semantic' and o.first_try
             union all
-            -- If the final joint batch finishes after the cutoff, its first result still
-            -- belongs to this submission. Never pull in a later retelling or count it twice.
-            select s.channel_id,s.video_id,s.transcript_hash,a.sentence_index,'semantic',null,
-                   true,(a.result->>'score')::integer,0,'{}','{}',false,
-                   jsonb_build_object('main_idea',a.result->'main_idea','details',a.result->'details',
-                                      'accuracy',a.result->'accuracy'),a.answered_at,null,s.video_rank
-            from ai.semantic_answers a join ai.semantic_sessions v using(email,channel_id,video_id)
-            join cohort s on s.channel_id=v.channel_id and s.video_id=v.video_id
-                         and s.transcript_hash=v.transcript_hash
-            where a.email=%(email)s and a.answered_at<=%(cutoff)s and a.result is not null
-              and a.paired_score is not null and a.attempts=1
+            select p.channel_id,p.video_id,p.transcript_hash,p.sentence_index,'semantic',null,
+                   true,(p.result->>'score')::integer,0,'{}','{}',false,
+                   jsonb_build_object('main_idea',p.result->'main_idea','details',p.result->'details',
+                                      'accuracy',p.result->'accuracy'),p.answered_at,null,p.video_rank,'first',
+                   p.result->'points',p.paired_score
+            from pairs p
+            where p.answered_at<=%(cutoff)s and p.paired_score is not null and p.attempts=1 and p.result is not null
               and not exists(select from observed o where o.mode='semantic' and o.first_try
-                   and o.video_rank=s.video_rank and o.sentence_index=a.sentence_index)
+                   and o.video_rank=p.video_rank and o.sentence_index=p.sentence_index)
             order by recorded_at,video_rank,sentence_index
             """, {'email': job['email'], 'sources': Jsonb(job['sources']),
                   'cutoff': job['cutoff'], 'language': job['language']}).fetchall()
@@ -192,7 +220,11 @@ def ready(email: str, report_id: int) -> dict | None:
             select id,language,milestone,trial,created_at,read_at is null as unread,content,sources,cutoff,
                    explanation_language as "explanationLanguage",
                    array(select d.day from ai.listening_days d where d.report_id=r.id
-                         and completed_at is not null order by day) as "completedDays"
+                         and completed_at is not null and report_view=coalesce(r.content->>'mode','words')
+                         order by day) as "completedDays",
+                   (select coalesce(jsonb_object_agg(v.report_view,v.days),'{}') from (
+                       select report_view,array_agg(day order by day) as days from ai.listening_days
+                       where report_id=r.id and completed_at is not null group by report_view) v) as "completedDaysByView"
             from ai.listening_reports r where email=%s and id=%s and content is not null
             """, (email, report_id)).fetchone()
 
@@ -205,38 +237,39 @@ def mark_read(email: str, report_id: int) -> bool:
             """, (email, report_id)).rowcount == 1
 
 
-def start_day(email: str, report_id: int, day: int, targets: list[dict]) -> None:
+def start_day(email: str, report_id: int, day: int, targets: list[dict], view: str = "words") -> None:
     with db.connection() as conn:
         conn.execute("""
-            insert into ai.listening_days as d(report_id,day,targets)
-            select id,%s,%s from ai.listening_reports where email=%s and id=%s and content is not null
-            on conflict(report_id,day) do update set targets=excluded.targets, started_at=now()
+            insert into ai.listening_days as d(report_id,day,targets,report_view)
+            select id,%s,%s,%s from ai.listening_reports where email=%s and id=%s and content is not null
+            on conflict(report_id,report_view,day) do update set targets=excluded.targets, started_at=now()
             where d.completed_at is null and d.targets is distinct from excluded.targets
-            """, (day, Jsonb(targets), email, report_id))
+            """, (day, Jsonb(targets), view, email, report_id))
 
 
-def complete_day(email: str, report_id: int, day: int) -> bool:
+def complete_day(email: str, report_id: int, day: int, view: str = "words") -> bool:
     """A click or a skipped exercise cannot mark a day complete. Every assigned clip needs a new answer."""
     with db.connection() as conn:
         return conn.execute("""
             update ai.listening_days d set completed_at=coalesce(d.completed_at,now())
-            from ai.listening_reports r where r.email=%s and r.id=%s and r.id=d.report_id and d.day=%s
+            from ai.listening_reports r where r.email=%s and r.id=%s and r.id=d.report_id and d.day=%s and d.report_view=%s
               and r.content is not null and jsonb_array_length(d.targets)>0 and (
                 d.completed_at is not null or not exists (
                     select from jsonb_to_recordset(d.targets)
-                        as t(channel_id text,video_id text,transcript_hash text,idx int)
+                        as t(channel_id text,video_id text,transcript_hash text,idx int,mode text)
                     where not exists (select from ai.coach_attempts a
-                        where a.email=r.email and a.mode='words' and a.recorded_at>=d.started_at
+                        where a.email=r.email and a.mode=coalesce(t.mode,'words') and a.recorded_at>=d.started_at
                           and (a.channel_id,a.video_id,a.transcript_hash,a.sentence_index)
                               =(t.channel_id,t.video_id,t.transcript_hash,t.idx))))
-            """, (email, report_id, day)).rowcount == 1
+            """, (email, report_id, day, view)).rowcount == 1
 
 
 def visited(email: str, sources: list[dict]) -> set[tuple]:
     with db.connection() as conn:
         rows = conn.execute("""
             select distinct channel_id,video_id,transcript_hash,sentence_index
-            from ai.coach_attempts a join jsonb_to_recordset(%s)
+            from (select email,channel_id,video_id,transcript_hash,sentence_index from ai.coach_attempts
+                  union all select email,channel_id,video_id,transcript_hash,sentence_index from ai.listening_saved) a join jsonb_to_recordset(%s)
                 as s(channel_id text,video_id text,transcript_hash text)
                 using(channel_id,video_id,transcript_hash)
             where a.email=%s

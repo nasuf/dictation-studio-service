@@ -81,43 +81,47 @@ def record(email: str, channel: str, video: str, version: str, language: str, le
                        %s::text as language,%s::smallint as level, e.*
                 from jsonb_to_recordset(%s) as e(id text, idx int, mode text, score int, units int, skills text[],
                                                 errors text[], impact boolean, review boolean, dimensions jsonb,
-                                                wrong_words jsonb)
+                                                wrong_words jsonb, meaning_points jsonb, paired_score int)
             ), firsts as (
                 insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words)
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score)
                 select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                       skills,errors,impact,true,dimensions,wrong_words from incoming where not review
+                       skills,errors,impact,true,dimensions,wrong_words,meaning_points,paired_score from incoming where not review
                 on conflict do nothing returning *
             ), reviews as (
                 insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words)
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score)
                 select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                       skills,errors,impact,false,dimensions,wrong_words from incoming
+                       skills,errors,impact,false,dimensions,wrong_words,meaning_points,paired_score from incoming
                 where id not in (select event_id from firsts) on conflict do nothing
             ), counts as (
                 select email,language,channel_id,video_id,transcript_hash,count(*) as n,
                        sum(units) as units,sum(units*score) as credit
                 from firsts where mode='words'
                 group by email,language,channel_id,video_id,transcript_hash
+            ), legacy_counts as (
+                insert into ai.listening_sources as s
+                    (email,language,channel_id,video_id,transcript_hash,sentences,units,credit,qualified_at)
+                select email,language,channel_id,video_id,transcript_hash,n,units,credit,
+                       case when n>=5 then now() end from counts
+                on conflict (email,language,channel_id,video_id,transcript_hash) do update set
+                    sentences=s.sentences+excluded.sentences,units=s.units+excluded.units,
+                    credit=s.credit+excluded.credit,
+                    qualified_at=coalesce(s.qualified_at,case when s.sentences+excluded.sentences>=5 then now() end)
             )
-            insert into ai.listening_sources as s
-                (email,language,channel_id,video_id,transcript_hash,sentences,units,credit,qualified_at)
-            select email,language,channel_id,video_id,transcript_hash,n,units,credit,
-                   case when n>=5 then now() end from counts
-            on conflict (email,language,channel_id,video_id,transcript_hash) do update set
-                sentences=s.sentences+excluded.sentences,units=s.units+excluded.units,
-                credit=s.credit+excluded.credit,
-                qualified_at=coalesce(s.qualified_at,case when s.sentences+excluded.sentences>=5 then now() end)
-            returning sentences, (select n from counts) as added,
-                exists(select from ai.listening_reports r where r.email=s.email and r.language=s.language)
-                    as has_stage
-            """, (email, channel, video, version, language, level, Jsonb(events))).fetchone()
-        # All eligible sources have at least five sentences. Once this source alone
-        # already had 30, its next answer cannot cross the 50-sentence threshold.
-        if not marked or marked['sentences'] < 5:
+            -- The old word-only counter is maintained for rollback. The adaptive stage
+            -- uses the union of scored meaning and word answers at the same offsets.
+            select (select count(*) from firsts) as added,
+                   (select count(distinct a.sentence_index) from ai.listening_baseline a
+                    where (a.email,a.channel_id,a.video_id,a.transcript_hash)=(%s,%s,%s,%s)) as previous,
+                   exists(select from ai.listening_reports r where r.email=%s and r.language=%s) as has_stage
+            """, (email, channel, video, version, language, level, Jsonb(events),
+                  email, channel, video, version, email, language)).fetchone()
+        if not marked or not marked['added']:
             return False
-        before = marked['sentences'] - marked['added']
-        return before < 5 or (not marked['has_stage'] and before < 30)
+        before = marked['previous']
+        # Above 30 distinct lines this video cannot be the one bringing five videos to 50.
+        return before + marked['added'] >= 5 and (before < 5 or (before < 30 and not marked['has_stage']))
 
 
 def stats(email: str, days: int, language: str | None, level: int | None) -> list:

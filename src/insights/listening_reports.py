@@ -4,9 +4,11 @@ import logging
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 
 from content.errors import ContentError
 from insights import coach, listening_analysis as analysis, listening_repository as repo
+from insights import listening_history, semantic_skills, semantic_review
 from payments import entitlements
 from users import explanation_language, repository as users
 
@@ -32,7 +34,7 @@ def _generate(job: dict) -> None:
             time.sleep(2)
         rows = repo.measurements(job)
         measured = analysis.aggregate(rows, len(job['sources']), cutoff=job['cutoff'])
-        if measured['sentences'] < MIN_SENTENCES or measured['videos'] < job['milestone']:
+        if measured['sampleCount'] < MIN_SENTENCES or measured['videos'] < job['milestone']:
             raise ValueError('Incomplete snapshot')
         if not repo.owns(job):
             return
@@ -91,7 +93,9 @@ def _schedule(email: str, grouped: dict, history: list, *, only: str | None = No
               full: bool | None = None, retry: bool = False) -> bool:
     """One new milestone per qualified language. Never buy a backlog on enrollment or upgrade."""
     triggered = False
-    for language, records in grouped.items():
+    # A single trial across languages goes to the strongest eligible cohort, not alphabetical order.
+    for language, records in sorted(grouped.items(), key=lambda pair: (
+            -len(_qualified(pair[1])), -sum(r['sentences'] for r in _qualified(pair[1])), pair[0])):
         if only and language != only:
             continue
         qualified = _qualified(records)
@@ -113,8 +117,7 @@ def _schedule(email: str, grouped: dict, history: list, *, only: str | None = No
             full = entitlements.has_ai(email)
         if not full and _trial_taken(history) and not (old and old['trial']):
             continue
-        snapshot = [dict(channel_id=s['channel_id'], video_id=s['video_id'], transcript_hash=s['transcript_hash'],
-                         video_rank=i) for i, s in enumerate(qualified, 1)]
+        snapshot = _snapshot(qualified)
         if _queue(email, language, milestone, snapshot, not full, retry):
             triggered = True
             if not full:
@@ -122,9 +125,18 @@ def _schedule(email: str, grouped: dict, history: list, *, only: str | None = No
     return triggered
 
 
+def after_import(email: str) -> None:
+    """Do not issue five-video reports while the rest of the archive is still being checked."""
+    sources, history = repo.overview(email)
+    _schedule(email, _by_language(sources), history)
+
+
 def on_measurement(email: str, language: str) -> bool:
     """The measurement was committed first. A generation failure never prevents normal practice."""
     try:
+        importing = listening_history.ensure(email)
+        if importing != 'done':
+            return importing == 'pending'
         sources, history = repo.overview(email)
         return _schedule(email, _by_language(sources), history, only=language)
     except Exception as exc:
@@ -133,7 +145,10 @@ def on_measurement(email: str, language: str) -> bool:
 
 
 def badge(email: str) -> dict:
+    importing = listening_history.ensure(email)
     flags = repo.badge(email)
+    if importing != 'done':
+        return {'unread': flags['unread'], 'pending': importing == 'pending' or flags['pending']}
     if flags['stale'] or flags['due']:
         # Recover interruptions and pre-deploy measured attempts without replaying the archive.
         sources, history = repo.overview(email)
@@ -144,7 +159,8 @@ def badge(email: str) -> dict:
 
 def _meta(row: dict) -> dict:
     return {**{k: row[k] for k in ('id', 'language', 'milestone', 'explanationLanguage', 'trial', 'unread')},
-            'createdAt': row['created_at'].isoformat()}
+            'createdAt': row['created_at'].isoformat(),
+            **{k:row[k] for k in ('mode','sampleCount','wordScore','semanticScore') if row.get(k) is not None}}
 
 
 def _durations(email: str) -> dict:
@@ -154,27 +170,44 @@ def _durations(email: str) -> dict:
         return {}
 
 
-def _progress(language: str, records: list, durations: dict, history: list) -> dict:
+def _snapshot(records: list[dict]) -> list[dict]:
+    return [dict(channel_id=s['channel_id'], video_id=s['video_id'], transcript_hash=s['transcript_hash'],
+                 video_rank=i) for i, s in enumerate(records, 1)]
+
+
+def _progress(email: str, language: str, records: list, durations: dict, history: list, ready: bool) -> dict:
     eligible = _qualified(records)
     units = sum(r['units'] for r in records)
     times = [(durations.get(s['channel_id'], {}).get('videos') or {}).get(s['video_id']) for s in records]
     seconds = [v for v in times if isinstance(v, (float, int)) and not isinstance(v, bool) and v >= 0]
     last = _last(history, language)
     target = last['milestone'] + (INTERVAL if last['visible'] else 0) if last else INTERVAL
+    retold = [r for r in eligible if r['semantic'] >= MIN_PER_VIDEO]
+    semantic_count = sum(r['semantic'] for r in retold)
+    preview = None
+    if ready and not last and len(retold) >= 2 and semantic_count >= 20:
+        samples = repo.measurements(dict(email=email, language=language, sources=_snapshot(retold),
+                                         cutoff=datetime.now(timezone.utc)))
+        preview = analysis.preliminary([r for r in samples if r['mode'] == 'semantic'],
+                                       explanation_language.for_email(email) or 'en')
     return dict(language=language, videos=len(eligible), sentences=sum(r['sentences'] for r in eligible),
                 practiceVideos=len(records), practiceSentences=sum(r['sentences'] for r in records),
-                next=target,
+                next=target, preliminary=preview, semanticEligible=semantic_count, semanticVideos=len(retold),
+                saved=sum(r['saved'] for r in records), words=sum(r['words'] for r in records),
+                semantic=sum(r['semantic'] for r in records),
                 accuracy=(sum(r['credit'] for r in records) * 2 + units) // (2 * units) if units else None,
                 minutes=round(sum(seconds) / 60) if seconds else None)
 
 
 def overview(email: str, retry_language: str | None = None) -> dict:
+    importing = listening_history.ensure(email)
     full = entitlements.has_ai(email)
     sources, history = repo.overview(email)
     grouped = _by_language(sources)
     if retry_language is not None and retry_language not in grouped:
         raise ContentError('No report to retry', 400)
-    started = _schedule(email, grouped, history, full=full, only=retry_language, retry=bool(retry_language))
+    started = importing == 'done' and _schedule(
+        email, grouped, history, full=full, only=retry_language, retry=bool(retry_language))
     if started:
         sources, history = repo.overview(email)
     elif retry_language:
@@ -186,8 +219,9 @@ def overview(email: str, retry_language: str | None = None) -> dict:
     failed = {r['language'] for r in issues}
     exhausted = [r['language'] for r in issues if r['attempts'] >= repo.MAX_ATTEMPTS]
     countdown = {r['language']: r['cooldown'] for r in issues}
-    return dict(full=full, trialUsed=_trial_taken(history), history=[_meta(r) for r in history if r['visible']],
-                languages=[_progress(lang, rows, durations, history) for lang, rows in grouped.items()],
+    return dict(historyPending=importing == 'pending', historyFailed=importing == 'failed',
+                full=full, trialUsed=_trial_taken(history), history=[_meta(r) for r in history if r['visible']],
+                languages=[_progress(email, lang, rows, durations, history, importing == 'done') for lang, rows in grouped.items()],
                 pending=sorted(pending), failed=sorted(failed - pending),
                 exhausted=exhausted, retryAfterSeconds=countdown,
                 minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO, interval=INTERVAL)
@@ -202,7 +236,12 @@ def get(email: str, report_id: int) -> dict:
 
 def detail(email: str, report_id: int) -> dict:
     row = get(email, report_id)
-    return {**_meta(row), 'content': row['content'], 'completedDays': row['completedDays']}
+    return {
+        **_meta(row),
+        'content': row['content'],
+        'completedDays': row['completedDays'],
+        'completedDaysByView': row['completedDaysByView'],
+    }
 
 
 def trend(email: str, args) -> dict:
@@ -224,31 +263,66 @@ def _evidence_key(row: dict) -> tuple:
     return row.get('channelId'), row.get('videoId'), row.get('transcriptVersion'), row.get('index')
 
 
+def _view(content: dict, requested) -> tuple[str, dict]:
+    if not content.get('views'):
+        if requested not in (None, 'words'):
+            raise ContentError("View not available", 400)
+        return 'words', content
+    name = requested if requested is not None else content['mode']
+    if not isinstance(name, str) or name not in content['views']:
+        raise ContentError("View not available", 400)
+    return name, content['views'][name]
+
+
 def _selected(report: dict, params: dict) -> tuple:
-    """Clients select an exercise on an owned report, never an arbitrary private video."""
-    body = report['content']
-    if not isinstance(params, dict) or len(params) != 1:
+    """Resolve a drill from the saved report. Do not trust caller-supplied eligibility or skill labels."""
+    if not isinstance(params, dict):
+        raise ContentError("Select one exercise", 400)
+    content = report['content']
+    view, body = _view(content, params.get('view'))
+    requested = params.get('mode')
+    options = set(params) - {'mode', 'view'}
+    if len(options) != 1 or requested not in (None, 'words', 'semantic'):
         raise ContentError("Select one exercise", 400)
     if 'day' in params:
-        number = params['day']
-        if type(number) is int and 1 <= number <= len(body['plan']):
-            step = body['plan'][number - 1]
-            return step['skill'], None, None, step
-    elif 'skill' in params and any(item['key'] == params['skill'] for item in body['focus']):
-        return params['skill'], None, None, None
-    elif 'word' in params and any(item['word'] == params['word'] for item in body['words']):
-        return None, params['word'], None, None
-    elif isinstance(params.get('evidence'), dict):
-        request = params['evidence']
-        if type(request.get('index')) is int and any(
-                _evidence_key(e) == _evidence_key(request)
-                for item in body['focus'] + body['words'] for e in item['evidence']):
-            return None, None, _evidence_key(request), None
+        day = params['day']
+        if type(day) is int and 1 <= day <= len(body['plan']):
+            step = body['plan'][day - 1]
+            return view, step.get('mode', 'words'), step.get('skill'), None, None, step
+    if 'skill' in params:
+        for item in body['focus']:
+            mode = item.get('mode', 'words')
+            if item['key'] == params['skill'] and requested in (None, mode):
+                return view, mode, item['key'], None, None, None
+    if (
+        'word' in params
+        and view != 'semantic'
+        and any(item['word'] == params['word'] for item in content['words'])
+    ):
+        return view, 'words', None, params['word'], None, None
+    if isinstance(params.get('evidence'), dict):
+        evidence = params['evidence']
+        examples = list(body['focus'])
+        if view != 'semantic':
+            examples += content['words']
+        if view == 'combined' and content.get('joint'):
+            examples.append(content['joint'])
+        for group in examples:
+            for e in group['evidence']:
+                mode = e.get('mode', 'words')
+                if (
+                    type(evidence.get('index')) is int
+                    and _evidence_key(e) == _evidence_key(evidence)
+                    and evidence.get('mode') in (None, mode)
+                    and requested in (None, mode)
+                ):
+                    return view, mode, None, None, _evidence_key(e), None
     raise ContentError("Exercise not available on this report", 400)
 
 
 def _source(email: str, key: tuple) -> tuple[dict, list] | None:
     from content.transcript_versions import for_learner
+
     channel, video, version = key
     try:
         _, raw = coach._public(channel, video)
@@ -258,8 +332,9 @@ def _source(email: str, key: tuple) -> tuple[dict, list] | None:
         return None
 
 
-def _targets(email: str, report: dict, skill: str | None, word: str | None, evidence: tuple | None,
-             step: dict | None) -> list[dict]:
+def _targets(
+    email: str, report: dict, skill: str | None, word: str | None, evidence: tuple | None, step: dict | None
+) -> list[dict]:
     """Pick review examples from the frozen cohort. For transfer, prefer unattempted lines
     in these same videos. The free preview cannot unlock another video or another edition.
     """
@@ -285,7 +360,7 @@ def _targets(email: str, report: dict, skill: str | None, word: str | None, evid
         return selected
 
     rows = repo.measurements({**report, 'email': email})
-    originals = [r for r in rows if r['mode'] == 'words' and r['first_try']]
+    originals = [r for r in rows if r['mode'] == 'words' and r['source'] != 'review']
     latest = {_line_key(r): r for r in rows if r['mode'] == 'words'}
     if kind in ('transfer', 'test'):
         # Check recent practice too, even when the report is several weeks old.
@@ -305,14 +380,22 @@ def _targets(email: str, report: dict, skill: str | None, word: str | None, evid
                 if kind == 'test':
                     break
     if word:
-        originals = [r for r in originals if any(w['word'].casefold() == word.casefold()
-                                                  for w in (r['wrong_words'] or []))]
+        originals = [
+            r for r in originals if any(w['word'].casefold() == word.casefold() for w in (r['wrong_words'] or []))
+        ]
     elif skill:
         originals = [r for r in originals if skill in r['skills']]
     # Spread practice across sources. Stable rotation lets the learner resume a day.
-    originals.sort(key=lambda r: (bool(skill) and skill not in r['errors'],
-                                  latest[_line_key(r)]['score'] == 100, not r['impact'], r['score'],
-                                  (r['sentence_index'] + day * 3) % 23, r['video_rank']))
+    originals.sort(
+        key=lambda r: (
+            bool(skill) and skill not in r['errors'],
+            latest[_line_key(r)]['score'] == 100,
+            not r['impact'],
+            r['score'],
+            (r['sentence_index'] + day * 3) % 23,
+            r['video_rank'],
+        )
+    )
     for row in originals:
         add(_line_key(row))
         if len(selected) >= limit:
@@ -320,14 +403,92 @@ def _targets(email: str, report: dict, skill: str | None, word: str | None, evid
     return selected
 
 
+def _semantic_clips(email: str, report: dict, skill, example, step) -> list[dict]:
+    """Only previously scored, accessible retellings are eligible. Never open a new video here."""
+    rows = repo.measurements({**report, 'email': email})
+    terms = [r for r in rows if r['mode'] == 'semantic' and r['source'] != 'review']
+    left = semantic_review.remaining(email, report['sources'])
+    day = step['day'] if step else 0
+
+    def relevant(row):
+        if not skill:
+            return True
+        if skill in ('main_idea', 'details', 'accuracy'):
+            return (row.get('dimensions') or {}).get(skill, 3) < 3
+        return any(
+            isinstance(point, dict)
+            and point.get('status') != 'covered'
+            and semantic_skills.point_category(point, i) == skill
+            for i, point in enumerate(row.get('points') or [])
+        )
+
+    def available(row):
+        return left.get(_line_key(row), semantic_review.LIMITS['perSentence'])
+
+    if example:
+        terms = [r for r in terms if _line_key(r) == example]
+    # Prefer the least practised clips, rotate days, and spread the task across videos.
+    terms.sort(
+        key=lambda r: (
+            not available(r),
+            not relevant(r),
+            -available(r),
+            r['score'] == 100,
+            (r['sentence_index'] + day * 3) % 13,
+            (r['video_rank'] + day) % len(report['sources']),
+        )
+    )
+    result, seen, editions = [], set(), {}
+    limit = 1 if example else 2 if report['trial'] else min(5, max(2, len(terms) // 7))
+    for row in terms:
+        key = _line_key(row)
+        if not example and not available(row):
+            continue
+        if key[:3] not in editions:
+            editions[key[:3]] = _source(email, key[:3])
+        source = editions[key[:3]]
+        if not source or key[3] >= len(source[1]):
+            continue
+        video, lines = source
+        clip = coach._card(key[0], key[1], video, key[3], lines[key[3]], skill, False)
+        if not clip or clip['transcript'] in seen:
+            continue
+        seen.add(clip['transcript'])
+        result.append(
+            {
+                **clip,
+                'mode': 'semantic',
+                'previousScore': row['score'],
+                'attemptsLeft': available(row),
+                'reportId': report['id'],
+            }
+        )
+        if len(result) >= limit:
+            break
+    return result
+
+
 def clips(email: str, report_id: int, params: dict) -> dict:
     report = get(email, report_id)
-    skill, word, evidence, step = _selected(report, params)
-    items = _targets(email, report, skill, word, evidence, step)
+    view, mode, skill, word, evidence, step = _selected(report, params)
+    if mode == 'semantic':
+        items = _semantic_clips(email, report, skill, evidence, step)
+    else:
+        items = _targets(email, report, skill, word, evidence, step)
+        for item in items:
+            item['mode'] = 'words'
     if step and items:
-        targets = [dict(channel_id=i['channelId'], video_id=i['videoId'],
-                        transcript_hash=i['transcriptVersion'], idx=i['index']) for i in items]
-        repo.start_day(email, report_id, step['day'], targets)
+        targets = [
+            dict(
+                channel_id=i['channelId'],
+                video_id=i['videoId'],
+                transcript_hash=i['transcriptVersion'],
+                idx=i['index'],
+                mode=mode,
+            )
+            for i in items
+        ]
+        repo.start_day(email, report_id, step['day'], targets, view)
     return {'items': items}
 
 
@@ -336,6 +497,15 @@ def complete(email: str, report_id: int, params: dict) -> dict:
     if type(day) is not int or not 1 <= day <= 7:
         raise ContentError('Invalid plan day', 400)
     report = get(email, report_id)
-    if not repo.complete_day(email, report_id, day):
+    view, _ = _view(report['content'], params.get('view'))
+    if not repo.complete_day(email, report_id, day, view):
         raise ContentError('Please submit each assigned answer first', 409)
-    return {'completedDays': sorted(set(report['completedDays']) | {day})}
+    return {'completedDays': sorted(set(report['completedDaysByView'].get(view, [])) | {day})}
+
+
+def recommendations(email: str, report_id: int, requested=None) -> dict:
+    from insights.listening_recommendations import recommend
+
+    report = get(email, report_id)
+    view, _ = _view(report['content'], requested)
+    return recommend(email, report, view)

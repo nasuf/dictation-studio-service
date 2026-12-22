@@ -205,12 +205,20 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
                 observations.append(dict(id='semantic:' + str(uuid4()), idx=index, mode='semantic', units=0,
                                          score=result['score'], skills=[], errors=[], impact=False,
                                          dimensions={k: result[k] for k in semantic.DIMENSIONS},
+                                         meaning_points=result.get('points'), paired_score=c.get('paired_score'),
                                          review=c['attempts'] > 1))
         if observations:
             try:
                 video = content_repository.get_video(channel_id, video_id)
-                version = session.get('transcript_hash') or transcript_hash(video.get('transcript') or '[]')
-                coach_repository.record(email, channel_id, video_id, version, video_language, _level(video), observations)
+                version = session.get('transcript_hash')
+                if not version:
+                    edition = for_learner(email, channel_id, video_id, video, bind=False, semantic_session=session)
+                    version = transcript_hash(edition['transcript'])
+                candidate = coach_repository.record(email, channel_id, video_id, version, video_language,
+                                                    _level(video), observations)
+                if candidate and any(c.get('paired_score') is None for c in claimed):
+                    from insights import listening_reports
+                    listening_reports.on_measurement(email, video_language)
             except Exception as exc:
                 logger.warning("Could not record semantic measurements: %s", type(exc).__name__)
         claimed = None

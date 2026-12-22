@@ -53,7 +53,7 @@ def test_first_review_and_semantic_denominators_are_separate():
     assert result['accuracy'] == 75 and result['reviewAccuracy'] == 44
     assert result['sentences'] == 2 and result['semanticCount'] == 5
     assert result['repeated'] == result['recovered'] == 1
-    assert ability(result, 'numbers') == dict(key='numbers', total=2, errors=1, score=None, previous=None, videos=2)
+    assert ability(result, 'numbers') == dict(key='numbers', mode='words', total=2, errors=1, score=None, previous=None, videos=2)
     assert ability(result, 'main_idea')['score'] == 33
     assert ability(result, 'details')['score'] == 67
     assert ability(result, 'accuracy')['errors'] == 0
@@ -81,7 +81,7 @@ def test_focus_requires_recurrence_across_videos_and_matches_exact_evidence():
     for item in report['focus']:
         assert (item['errors'], item['total'], item['videos']) == (5, 50, 5)
         assert item['evidence'] == [
-            {'channelId': 'ch', 'videoId': f'vid{i}', 'transcriptVersion': f'edition{i}', 'index': 0}
+            {'channelId': 'ch', 'videoId': f'vid{i}', 'transcriptVersion': f'edition{i}', 'index': 0, 'mode': 'words'}
             for i in (5, 4)]
     assert [entry['day'] for entry in report['plan']] == list(range(1, 8))
     assert report['plan'][-1]['skill'] == report['focus'][0]['key']
@@ -166,8 +166,8 @@ def test_trends_use_utc_calendar_days_and_do_not_fill_gaps_or_blend_attempts():
             event(3, 4, 80, recorded_at=today, mode='semantic', units=0)]
     assert analysis.trend(rows, 7) == [
         {'date': (today - timedelta(days=1)).date().isoformat(), 'accuracy': 77, 'review': 93, 'sentences': 1,
-         'semantic': None},
-        {'date': today.date().isoformat(), 'accuracy': None, 'review': None, 'sentences': 0, 'semantic': 80}]
+         'semantic': None, 'semanticReview': None, 'semanticCount': 0},
+        {'date': today.date().isoformat(), 'accuracy': None, 'review': None, 'sentences': 0, 'semantic': 80, 'semanticReview': None, 'semanticCount': 1}]
     stage = analysis.aggregate(rows, 5)
     assert len(stage['trends']) == 3 and stage['trends'][0]['accuracy'] == 60
     assert analysis.trend([], 30) == []
