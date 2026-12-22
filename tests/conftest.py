@@ -42,7 +42,8 @@ BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders
                   'billing.entitlements, billing.entitlement_history, billing.ai_usage, billing.ai_video_unlocks, billing.ai_glossary_unlocks, '
                   'billing.invite_codes, billing.referrals, billing.referral_events, ai.video_insights, '
                   'ai.semantic_sessions, ai.semantic_answers, ai.semantic_points, ai.coach_attempts, '
-                  'ai.coach_reports, ai.report_leases, ai.word_contexts')
+                  'ai.coach_reports, ai.report_leases, ai.word_contexts, '
+                  'ai.listening_sources, ai.listening_reports, ai.listening_days')
 
 
 @pytest.fixture(scope='session')

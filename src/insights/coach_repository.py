@@ -33,6 +33,7 @@ def status(email: str, fingerprint: str) -> dict:
                    exists(select 1 from ai.report_leases where email=%(email)s and fingerprint=%(key)s
                           and started_at>now()-interval '5 minutes') as pending
             """, {'email': email, 'key': fingerprint}).fetchone()
+    assert row is not None
     return row['content'] or ({'pending': fingerprint} if row['pending'] else {})
 
 
@@ -68,30 +69,55 @@ def history(email: str, offset: int = 0) -> list:
 
 
 def record(email: str, channel: str, video: str, version: str, language: str, level: int | None,
-           events: list[dict], *, connection=None) -> None:
+           events: list[dict], *, connection=None) -> bool:
     """First is determined by the server; replaying a network submission never creates another row."""
     if not events:
-        return
+        return False
     with (nullcontext(connection) if connection is not None else db.connection()) as conn:
-        conn.execute("""
+        assert conn is not None
+        marked = conn.execute("""
             with incoming as (
                 select %s::text as email,%s::text as channel_id,%s::text as video_id,%s::text as transcript_hash,
                        %s::text as language,%s::smallint as level, e.*
                 from jsonb_to_recordset(%s) as e(id text, idx int, mode text, score int, units int, skills text[],
-                                                errors text[], impact boolean, review boolean, dimensions jsonb)
+                                                errors text[], impact boolean, review boolean, dimensions jsonb,
+                                                wrong_words jsonb)
             ), firsts as (
                 insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions)
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words)
                 select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                       skills,errors,impact,true,dimensions from incoming where not review
-                on conflict do nothing returning event_id
+                       skills,errors,impact,true,dimensions,wrong_words from incoming where not review
+                on conflict do nothing returning *
+            ), reviews as (
+                insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words)
+                select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
+                       skills,errors,impact,false,dimensions,wrong_words from incoming
+                where id not in (select event_id from firsts) on conflict do nothing
+            ), counts as (
+                select email,language,channel_id,video_id,transcript_hash,count(*) as n,
+                       sum(units) as units,sum(units*score) as credit
+                from firsts where mode='words'
+                group by email,language,channel_id,video_id,transcript_hash
             )
-            insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions)
-            select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                   skills,errors,impact,false,dimensions from incoming
-            where id not in (select event_id from firsts) on conflict do nothing
-            """, (email, channel, video, version, language, level, Jsonb(events)))
+            insert into ai.listening_sources as s
+                (email,language,channel_id,video_id,transcript_hash,sentences,units,credit,qualified_at)
+            select email,language,channel_id,video_id,transcript_hash,n,units,credit,
+                   case when n>=5 then now() end from counts
+            on conflict (email,language,channel_id,video_id,transcript_hash) do update set
+                sentences=s.sentences+excluded.sentences,units=s.units+excluded.units,
+                credit=s.credit+excluded.credit,
+                qualified_at=coalesce(s.qualified_at,case when s.sentences+excluded.sentences>=5 then now() end)
+            returning sentences, (select n from counts) as added,
+                exists(select from ai.listening_reports r where r.email=s.email and r.language=s.language)
+                    as has_stage
+            """, (email, channel, video, version, language, level, Jsonb(events))).fetchone()
+        # All eligible sources have at least five sentences. Once this source alone
+        # already had 30, its next answer cannot cross the 50-sentence threshold.
+        if not marked or marked['sentences'] < 5:
+            return False
+        before = marked['sentences'] - marked['added']
+        return before < 5 or (not marked['has_stage'] and before < 30)
 
 
 def stats(email: str, days: int, language: str | None, level: int | None) -> list:

@@ -7,6 +7,7 @@ from flask_restx import Namespace, Resource
 
 from content.errors import ContentError
 from insights import coach, semantic_service, service, summary
+from insights import listening_reports, listening_repository
 from insights.generator import GenerationError
 from payments import entitlements
 from shadowing import tokens
@@ -19,7 +20,7 @@ ai_ns = Namespace('ai', description='AI features: video insights and the word gl
 
 def _explanation_language(email):
     """The language the user reads explanations in (users/explanation_language.py)."""
-    return explanation_language.for_email(email)
+    return explanation_language.for_email(email) or 'en'
 
 
 @ai_ns.route('/insights/<string:channel_id>/<string:video_id>')
@@ -50,7 +51,7 @@ class UnlockOverview(Resource):
         """Spend one trial overview on this video (free if already unlocked or with full AI access)."""
         try:
             email = get_jwt_identity()
-            result = service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
+            result: dict = service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
                                                 unlock_overview=True)
             if result.get('status') == 'generating':
                 return result, 202
@@ -72,7 +73,7 @@ class Glossary(Resource):
         """Meanings of the given words (the missed-words notebook) taken from the analyzed videos."""
         body = request.get_json(silent=True)
         words = body.get('words') if isinstance(body, dict) else None
-        if not isinstance(words, list):
+        if not isinstance(body, dict) or not isinstance(words, list):
             return {"error": "Expected a 'words' array"}, 400
         try:
             email = get_jwt_identity()
@@ -98,21 +99,21 @@ class DictationSummary(Resource):
         wrong, weak_points = body.get('wrong', []), body.get('weakPoints', {})
         if not isinstance(wrong, list) or not isinstance(weak_points, dict):
             return {"error": "Expected 'wrong' to be an array and 'weakPoints' an object"}, 400
-        wrong = [{'correct': str(w.get('correct', ''))[:500], 'typed': str(w.get('typed', ''))[:500]}
+        examples: list[dict] = [{'correct': str(w.get('correct', ''))[:500], 'typed': str(w.get('typed', ''))[:500]}
                  for w in wrong[:summary.MAX_WRONG_SENTENCES] if isinstance(w, dict)]
         if 'answered' in body:
-            for row, raw in zip(wrong, (v for v in body['wrong'] if isinstance(v, dict))):
+            for row, raw in zip(examples, (v for v in body['wrong'] if isinstance(v, dict))):
                 row.update(index=raw.get('index'), impact=raw.get('impact') is True)
         weak_points = {str(k): v for k, v in weak_points.items() if k in summary.WEAK_POINTS and type(v) is int and 0 < v <= 100000}
         counts = {name: body.get(field) for name, field in (('left_out', 'leftOut'), ('written_wrong', 'writtenWrong'))}
-        mistakes = {name: v for name, v in counts.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+        mistakes: dict = {name: v for name, v in counts.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
         left_out_by = body.get('weakPointsLeftOut')
         if isinstance(left_out_by, dict):
             mistakes['weak_points_left_out'] = {str(k): v for k, v in left_out_by.items()
                                                 if str(k) in weak_points and type(v) is int and 0 <= v <= weak_points[k]}
         try:
             email = get_jwt_identity()
-            return service.summarize_dictation(email, channel_id, video_id, wrong, weak_points,
+            return service.summarize_dictation(email, channel_id, video_id, examples, weak_points,
                                                _explanation_language(email), mistakes, body), 200
         except service.SummaryQuotaError as e:
             return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
@@ -328,3 +329,78 @@ class CoachReport(Resource):
             return service.read_report(get_jwt_identity(), fingerprint)
         except Exception as exc:
             return _semantic_error(exc)
+
+
+# A report ticket is scoped to its authenticated owner. The client never sends
+# aggregate statistics, free/paid flags, model prompts, or a requested milestone.
+
+
+def _listening_call(fn, *args):
+    try:
+        return fn(get_jwt_identity(), *args)
+    except ContentError as exc:
+        return {'error': exc.message}, exc.status
+    except Exception as exc:
+        logger.error("Listening report unavailable (%s): %s", fn.__name__, type(exc).__name__)
+        return {'error': 'Listening report unavailable'}, 500
+
+
+@ai_ns.route('/listening-reports')
+class ListeningReports(Resource):
+    @jwt_required()
+    def get(self):
+        return _listening_call(listening_reports.overview)
+
+
+@ai_ns.route('/listening-reports/badge')
+class ReportBadge(Resource):
+    @jwt_required()
+    def get(self):
+        return _listening_call(listening_reports.badge)
+
+
+@ai_ns.route('/listening-reports/trend')
+class ListeningTrend(Resource):
+    @jwt_required()
+    def get(self):
+        return _listening_call(listening_reports.trend, request.args)
+
+
+@ai_ns.route('/listening-reports/retry')
+class RetryListeningReport(Resource):
+    @jwt_required()
+    def post(self):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or data.get('language') not in listening_reports.LANGUAGES:
+            return {'error': 'Invalid learning language'}, 400
+        return _listening_call(listening_reports.overview, data['language'])
+
+
+@ai_ns.route('/listening-reports/<int:report_id>')
+class ListeningReport(Resource):
+    @jwt_required()
+    def get(self, report_id):
+        return _listening_call(listening_reports.detail, report_id)
+
+
+@ai_ns.route('/listening-reports/<int:report_id>/read')
+class ReadListeningReport(Resource):
+    @jwt_required()
+    def post(self, report_id):
+        if not listening_repository.mark_read(get_jwt_identity(), report_id):
+            return {'error': 'Report not found'}, 404
+        return {'read': True}
+
+
+@ai_ns.route('/listening-reports/<int:report_id>/clips')
+class ReportClips(Resource):
+    @jwt_required()
+    def post(self, report_id):
+        return _listening_call(listening_reports.clips, report_id, request.get_json(silent=True))
+
+
+@ai_ns.route('/listening-reports/<int:report_id>/complete')
+class ReportDay(Resource):
+    @jwt_required()
+    def post(self, report_id):
+        return _listening_call(listening_reports.complete, report_id, request.get_json(silent=True))

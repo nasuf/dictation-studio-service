@@ -177,7 +177,7 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
             return True
         indexes = [c['sentence_index'] for c in claimed]
         session = repository.get_session(email, channel_id, video_id)
-        if tried.issuperset(indexes):
+        if not session or tried.issuperset(indexes):
             repository.complete_batch(email, channel_id, video_id, claimed, {}, None)
             return False
         token = None
@@ -201,7 +201,7 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
         for c in claimed:
             index = c['sentence_index']
             result = results.get(index)
-            if index in saved:
+            if result and index in saved:
                 observations.append(dict(id='semantic:' + str(uuid4()), idx=index, mode='semantic', units=0,
                                          score=result['score'], skills=[], errors=[], impact=False,
                                          dimensions={k: result[k] for k in semantic.DIMENSIONS},
@@ -264,7 +264,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     unscored = any(a['result'] is None for a in answers)
-    if not unscored and session['summary_status'] == 'ready' and (
+    if session and not unscored and session['summary_status'] == 'ready' and (
             session['summary_scored'] == len(answers) and session['summary_language'] == explanation_language):
         return get_session(email, channel_id, video_id)
     started_at = repository.claim_summary(email, channel_id, video_id)
@@ -287,7 +287,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
                 _score(email, channel_id, video_id, sentences, video_language, explanation_language, False)
                 current = repository.get_answers(email, channel_id, video_id)
             if (not current or any(not a['result'] for a in current)
-                    or repository.get_session(email, channel_id, video_id)['summary_started_at'] != started_at):
+                    or (repository.get_session(email, channel_id, video_id) or {}).get('summary_started_at') != started_at):
                 raise GenerationError('Scoring incomplete or answers changed')
             scored = [{'index': a['sentence_index'], 'original': a['original'], 'retelling': a['retelling'],
                        'result': a['result']} for a in current]
@@ -335,11 +335,12 @@ def joint(email: str, channel: str, video_id: str, data: dict, language: str) ->
         return {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}
     if session:
         seen.update(a['sentence_index'] for a in _checked_answers(email, channel, video_id, sentences))
+    assert isinstance(answers, list)
     rows, events = [], []
     for answer in answers:
         if not isinstance(answer, dict) or not isinstance(answer.get('retelling'), str):
             raise SemanticInputError("Invalid joint answer")
-        event = coach.clean_events([answer.get('measurement')], len(sentences))[0]
+        event = coach.clean_events([answer.get('measurement')], sentences)[0]
         idx = event['idx']
         retelling = answer['retelling'].strip()
         if idx in seen or event['review'] or idx != answer.get('index') or not 0 < len(retelling) <= MAX_RETELLING:
@@ -347,6 +348,11 @@ def joint(email: str, channel: str, video_id: str, data: dict, language: str) ->
         seen.add(idx)
         events.append(event)
         rows.append(dict(idx=idx, original=sentences[idx], retelling=retelling, score=event['score']))
-    repository.save_joint(email, channel, video_id, version, lang, coach.level_of(video), language, rows, events)
+    candidate = repository.save_joint(email, channel, video_id, version, lang, coach.level_of(video),
+                                      language, rows, events)
     _score_in_background(email, channel, video_id, sentences, lang, language)
-    return {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}
+    response = {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}
+    if candidate:
+        from insights import listening_reports
+        response['reportPending'] = listening_reports.on_measurement(email, lang)
+    return response

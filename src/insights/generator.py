@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 import requests
 from wordfreq import zipf_frequency
@@ -87,20 +87,21 @@ class GenerationError(Exception):
     pass
 
 
-def _chat(api_key, system, user):
+def _chat(api_key, system, user, *, retries=None, max_tokens=6144):
     """One JSON-mode chat completion -> (parsed content, usage). Retries timeouts, 429 and 5xx.
     Thinking is off: for these explanations it adds 10-20 s of hidden reasoning before the first word
     (about 70% of the output tokens) without making them better."""
-    for attempt in range(RETRIES + 1):
+    retries = RETRIES if retries is None else retries
+    for attempt in range(retries + 1):
         try:
             resp = requests.post(API_URL, timeout=REQUEST_TIMEOUT_SECONDS,
                                  headers={"Authorization": f"Bearer {api_key}"},
                                  json={"model": MODEL, "temperature": 0.3, "response_format": {"type": "json_object"},
-                                       "thinking": {"type": "disabled"}, "max_tokens": 6144,
+                                       "thinking": {"type": "disabled"}, "max_tokens": max_tokens,
                                        "messages": [{"role": "system", "content": system},
                                                     {"role": "user", "content": user}]})
             if resp.status_code == 429 or resp.status_code >= 500:
-                if attempt < RETRIES:
+                if attempt < retries:
                     time.sleep(2 * (attempt + 1))
                     continue
                 raise GenerationError(f"DeepSeek returned {resp.status_code}")
@@ -112,7 +113,7 @@ def _chat(api_key, system, user):
         except (ValueError, KeyError, TypeError, IndexError) as e:
             raise GenerationError("Malformed completion") from e
         except requests.RequestException as e:
-            if attempt == RETRIES:
+            if attempt == retries:
                 raise GenerationError(f"DeepSeek call failed: {type(e).__name__}: {e}") from e
             time.sleep(2 * (attempt + 1))
     raise GenerationError("DeepSeek call failed")
@@ -225,12 +226,12 @@ def generate(title, transcript, language, output_language='zh', api_key=None, on
     usage = {}
     with ThreadPoolExecutor(max_workers=PARALLEL_CALLS) as pool:
         # Submitted in order, so the first batches come back first
-        futures = {pool.submit(overview_call): 'overview'}
+        futures: dict[Future, int | None] = {pool.submit(overview_call): None}
         futures.update({pool.submit(batch_call, start): start for start in range(0, len(texts), BATCH)})
         for future in as_completed(futures):
             content, billed = future.result()
             start = futures[future]
-            if start == 'overview':
+            if start is None:
                 overview = _clean_overview(content, texts)
             else:
                 # Process each line once. A malformed batch cannot overwrite another batch's rows.

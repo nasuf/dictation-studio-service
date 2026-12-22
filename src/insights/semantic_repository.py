@@ -99,10 +99,12 @@ def save_answer(email, channel_id, video_id, index, original, retelling, max_att
 def count_pending(email, channel_id, video_id):
     """Unscored answers no live run has claimed."""
     with db.connection() as conn:
-        return conn.execute(f"""select count(*) as n from ai.semantic_answers
+        row = conn.execute(f"""select count(*) as n from ai.semantic_answers
                                 where {_KEY} and result is null
                                   and (scoring_since is null or scoring_since < now() - %(stale)s)""",
-                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()['n']
+                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()
+        assert row is not None
+        return row['n']
 
 
 def claim_pending(email, channel_id, video_id, limit):
@@ -266,7 +268,7 @@ def word_indexes(email: str, channel: str, video: str, version: str) -> set[int]
 
 
 def save_joint(email: str, channel: str, video: str, version: str, language: str, level: int | None,
-               explanation: str, rows: list[dict], events: list[dict]) -> None:
+               explanation: str, rows: list[dict], events: list[dict]) -> bool:
     """Store both halves atomically. Never overwrite an existing retelling with a revealed answer."""
     from insights import coach_repository
     with db.connection() as conn, conn.transaction():
@@ -285,7 +287,7 @@ def save_joint(email: str, channel: str, video: str, version: str, language: str
             raise ContentError("Joint answers already recorded", 409)
         conn.execute(f"""update ai.semantic_sessions set summary_status=null,summary=null,summary_started_at=null
                          where {_KEY} and summary_status is not null""", params)
-        coach_repository.record(email, channel, video, version, language, level, events, connection=conn)
+        return coach_repository.record(email, channel, video, version, language, level, events, connection=conn)
 
 
 def allow_retry(email: str, channel: str, video: str) -> bool:

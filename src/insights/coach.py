@@ -2,13 +2,14 @@
 import json
 import math
 import re
+import unicodedata
 from uuid import UUID
 
 from content import repository as videos
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner
-from insights import coach_repository as repo
+from insights import coach_repository as repo, guide
 from payments import entitlements
 from users import repository as users
 
@@ -76,12 +77,43 @@ def record(email: str, channel: str, video: str, data: dict) -> dict:
     ch, item = _public(channel, video)
     item = for_learner(email, channel, video, item, bind=False, expected=version)
     rows = json.loads(item['transcript'])
-    clean = clean_events(events, len(rows))
-    repo.record(email, channel, video, version, ch.get('language') or 'en', level_of(item), clean)
+    clean = clean_events(events, [row.get('transcript', '') for row in rows])
+    language = ch.get('language') or 'en'
+    candidate = repo.record(email, channel, video, version, language, level_of(item), clean)
+    if candidate:
+        from insights import listening_reports
+        if listening_reports.on_measurement(email, language):
+            return {'saved': True, 'reportPending': True}
     return {'saved': True}
 
 
-def clean_events(events: list, length: int) -> list:
+def _contrast(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 56:
+        return ''
+    value = ' '.join(unicodedata.normalize('NFKC', value).replace('’', "'").split()).lower()
+    if not value or len(value.split()) > 4 or len(value) > 56:
+        return ''
+    if not all(ch.isalnum() or ch in " '-.,%$€£¥°" or unicodedata.category(ch).startswith('M') for ch in value):
+        return ''
+    return value if any(ch.isalnum() for ch in value) else ''
+
+
+def _observed_words(items: object, original: str) -> list | None:
+    if not isinstance(items, list):
+        return None
+    verified = {}
+    for item in items[:10]:
+        if not isinstance(item, dict):
+            continue
+        word = _contrast(item.get('word'))
+        typed = _contrast(item.get('typed'))
+        if not word or word == typed or not guide.occurrence(unicodedata.normalize('NFKC', original), word):
+            continue
+        verified[word] = {'word': word, **({'typed': typed} if typed else {})}
+    return list(verified.values())
+
+
+def clean_events(events: list, sentences: list[str]) -> list:
     clean = []
     for e in events:
         try:
@@ -92,7 +124,11 @@ def clean_events(events: list, length: int) -> list:
         errors = _skills(e.get('errors'))
         if not set(errors).issubset(keys):
             raise ContentError('Invalid practice errors', 400)
-        clean.append(dict(id=event_id, idx=_int(e.get('index'), 0, length-1), mode='words',
+        idx = _int(e.get('index'), 0, len(sentences)-1)
+        if not sentences[idx].strip():
+            raise ContentError('Empty caption', 400)
+        clean.append(dict(id=event_id, idx=idx, mode='words',
+                          wrong_words=_observed_words(e.get('wrongWords'), sentences[idx]),
                           units=_int(e.get('units'), 1, 5000), score=_int(e.get('score'), 0, 100),
                           skills=keys, errors=errors, impact=e.get('impact') is True, review=e.get('review') is True))
     return clean
@@ -115,7 +151,7 @@ def profile(email: str, args) -> dict:
     full = entitlements.has_ai(email)
     empty = dict(sentences=0, videos=0, wordVideos=0, accuracy=None, skills={},
                  semantic=dict(count=0, main_idea=None, details=None, accuracy=None))
-    result = dict(full=full, days=int(days), first=empty, review=empty, previous=empty,
+    result: dict = dict(full=full, days=int(days), first=empty, review=empty, previous=empty,
                   reports=repo.history(email, int(offset)))
     result['hasMore'] = len(result['reports']) > 20
     result['reports'] = result['reports'][:20]
@@ -212,7 +248,7 @@ def drills(email: str, args) -> dict:
             continue
         if len(items) >= count:
             break
-    if items and items[0]['skill']:
+    if items and items[0]['skill'] and lang:
         anchor = items[0]
         fresh = _alternatives(email, anchor['channelId'], anchor['videoId'], lang, anchor['skill'],
                               level, max(1, count//3), excluded)

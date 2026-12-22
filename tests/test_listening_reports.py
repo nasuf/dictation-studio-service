@@ -1,0 +1,352 @@
+"""Authenticated end-to-end contracts with real Postgres claims, mock Redis and synthetic responses."""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import pytest
+from flask_jwt_extended import create_access_token
+
+from conftest import set_plan
+from content.difficulty import transcript_hash
+from insights import generator, listening_reports as reports, listening_repository as store, semantic
+from test_semantic_dictation import EMAIL, PAID, FakeChat, env as semantic_env
+
+env = semantic_env
+BASE = '/ai/listening-reports'
+
+
+@pytest.fixture
+def client_info(env, resource_redis, monkeypatch):
+    calls = []
+
+    def fake_chat(api_key, system, user, **kwargs):
+        assert kwargs['retries'] == 0 and kwargs['max_tokens'] <= 850
+        assert EMAIL not in user and 'fifty' not in user and 'video_id' not in user
+        calls.append((system, user))
+        return {'summary': '核对表达变化，关注数量。', 'tips': ['重放原句，写下金额。'],
+                'notes': [{'key': e['key'], 'note': '不看字幕重放原句。'} for e in json.loads(user)['focus']]}, {}
+
+    monkeypatch.setattr(generator, '_chat', fake_chat)
+    monkeypatch.setattr(reports, '_spawn', lambda job: job())
+    for lang in ('en', 'ja'):
+        ch = 'ch-' + lang
+        resource_redis.hset(f'channel:{ch}', mapping={'visibility':'public', 'language':lang, 'id':ch})
+        for i in range(1, 17):
+            vid = 'v' + str(i)
+            lines = [dict(start=j, end=j+1, transcript=f'Ride {i} cost fifteen dollars on day {j}.') for j in range(20)]
+            resource_redis.hset(f'video:{ch}:{vid}', mapping={
+                'transcript': json.dumps(lines), 'visibility':'public', 'title':f'Video {i}',
+                'difficulty':json.dumps({'grade':{'level':2}})})
+    return *env, resource_redis, calls
+
+
+def event(i, review=False):
+    return {'index':i, 'review':review, 'id':str(uuid4()), 'score':100 if i or review else 78, 'units':8,
+            'keys':['numbers'], 'errors':[] if i or review else ['numbers'], 'impact':not i,
+            'wrongWords':[] if i or review else [{'word':'fifteen','typed':'fifty'}, {'word':'invented'}]}
+
+
+def record(info, number, indices=range(10), lang='en', review=False):
+    client, headers, resources, _ = info
+    ch, vid = f'ch-{lang}', f'v{number}'
+    version = transcript_hash(resources.hget(f'video:{ch}:{vid}', 'transcript'))
+    response = client.post(f'/ai/coach/attempts/{ch}/{vid}', headers=headers, json={
+        'events':[event(i,review) for i in indices], 'transcriptVersion':version})
+    assert response.status_code == 200, response.json
+    return response.json
+
+
+def seed(info, count=5, lang='en'):
+    for n in range(1, count+1):
+        record(info,n,lang=lang)
+
+
+def test_auto_gate_one_trial_globally_upgrade_and_no_single_video_debit(client_info, pg, redis):
+    c,h,_,calls = client_info
+    seed(client_info,4)
+    record(client_info,5,range(4))
+    record(client_info,5,range(4,10),review=True)
+    record(client_info,6,range(4))
+    assert not calls
+    assert c.get(BASE,headers=h).json['languages'][0]['videos'] == 4
+    seed(client_info,2,'ja')
+    record(client_info,5,range(4,9))
+    assert not calls
+    assert record(client_info,5,[9])['reportPending']
+    assert len(calls) == 1
+    data = c.get(BASE, headers=h).json
+    assert data['trialUsed'] and not data['full'] and len(data['history']) == 1
+    row = data['history'][0]
+    assert row['milestone'] == 5 and row['trial'] and row['unread']
+    assert c.get(BASE+'/badge',headers=h).json == {'pending':False,'unread':True}
+    url = BASE + '/' + str(row['id'])
+    report = c.get(url, headers=h).json['content']
+    assert report['videos'] == 5 and report['sentences'] == 50 and report['ai'] is True
+    assert len(report['plan']) == 7 and report['words'][0]['word'] == 'fifteen'
+    assert all(w['word'] != 'invented' for w in report['words'])
+    assert c.post(url+'/read',headers=h).status_code == 200
+    assert not c.get(BASE+'/badge',headers=h).json['unread']
+    for i in range(6,11):
+        record(client_info,i)
+    for i in range(3,6):
+        record(client_info,i,lang='ja')
+    assert len(c.get(BASE,headers=h).json['history']) == len(calls) == 1
+    assert c.get(BASE+'/trend?language=en',headers=h).status_code == 403
+    set_plan(PAID,EMAIL)
+    redis.hset(f'user:{EMAIL}','explanation_language','zhTraditional')
+    data = c.get(BASE,headers=h).json
+    assert data['full'] and len(calls) == 3
+    assert {(r['language'],r['milestone']) for r in data['history']} == {('en',5),('ja',5),('en',10)}
+    assert c.get(url,headers=h).json['content'] == report
+    assert c.get(BASE+'/trend?language=en&level=2&days=7',headers=h).json['points'][0]['sentences'] == 100
+    assert pg.execute("select count(*) as n from billing.ai_usage").fetchone()['n'] == 0
+    assert c.get(BASE+'/trend?language=en&days=60',headers=h).status_code == 400
+
+
+def test_report_scope_and_evidence_ownership(client_info, resource_redis):
+    c,h,_,_ = client_info
+    seed(client_info)
+    url = BASE + '/' + str(c.get(BASE, headers=h).json['history'][0]['id'])
+    assert c.get(BASE).status_code == 401
+    with c.application.app_context():
+        other={'Authorization':'Bearer '+create_access_token(identity='elsewhere@invalid.test')}
+    for method, suffix, payload in [('get','',{}), ('post','/read',{}),
+                                    ('post','/clips',{'day':1}),('post','/complete',{'day':1})]:
+        assert getattr(c,method)(url+suffix,headers=other,json=payload).status_code == 404
+    assert not c.get(BASE,headers=other).json['history']
+    assert c.get(BASE+'/badge',headers=other).json == {'pending':False,'unread':False}
+    evidence = c.get(url,headers=h).json['content']['focus'][0]['evidence'][0]
+    def play(**fields):
+        return c.post(url+'/clips',headers=h,json=fields)
+    assert len(play(word='fifteen').json['items']) == 5
+    assert play(evidence=evidence).json['items'][0]['index'] == evidence['index']
+    assert play(evidence={**evidence,'index':18}).status_code == 400
+    for bad in [dict(skill='unused'),dict(day=8),dict(day=True),dict(day=3,word='x'),dict(word='no')]:
+        assert play(**bad).status_code == 400
+    resource_redis.hset(f"video:ch-en:{evidence['videoId']}", 'visibility','private')
+    assert play(evidence=evidence).json['items'] == []
+
+
+def test_day_requires_actual_attempts_and_stays_complete(client_info):
+    c,h,_,calls = client_info
+    seed(client_info)
+    url = BASE + '/' + str(c.get(BASE,headers=h).json['history'][0]['id'])
+    def done():
+        return c.post(url+'/complete',headers=h,json={'day':1})
+    assert done().status_code == 409
+    clips=c.post(url+'/clips',headers=h,json={'day':1}).json['items']
+    assert len(clips)>=2
+    assert done().status_code==409
+    for clip in clips:
+        record(client_info,int(clip['videoId'][1:]),[clip['index']],review=True)
+    assert done().json['completedDays']==[1] and done().json['completedDays']==[1]
+    assert c.get(url,headers=h).json['completedDays']==[1]
+    transfer=c.post(url+'/clips',headers=h,json={'day':3}).json['items']
+    assert transfer[0]['fresh'] and transfer[0]['index']>=10
+    assert len(calls)==1
+
+
+def test_every_new_block_of_five_and_repeat_events(client_info,redis):
+    c,h,_,calls=client_info
+    set_plan(PAID,EMAIL)
+    seed(client_info)
+    for i in range(6,16):
+        record(client_info,i,range(5))
+        assert len(calls)==i//5
+    seed(client_info,5)
+    assert len(calls)==3
+    data=c.get(BASE,headers=h).json
+    assert [x['milestone'] for x in data['history']]==[15,10,5]
+    assert data['languages'][0]['next']==20
+    redis.hset(f'user:{EMAIL}','explanation_language','ko')
+    assert len(c.get(BASE,headers=h).json['history'])==len(calls)==3
+
+
+def test_joint_can_be_the_last_qualifying_video(client_info,monkeypatch):
+    c,h,r,calls=client_info
+    set_plan(PAID,EMAIL)
+    seed(client_info,4)
+    record(client_info,1,range(10,15))
+    monkeypatch.setattr(semantic,'_chat',FakeChat())
+    res = c.post('/ai/semantic/ch-en/v5/joint',headers=h,json={
+        'transcriptVersion':transcript_hash(r.hget('video:ch-en:v5','transcript')),
+        'answers':[dict(index=i,retelling='an answer',measurement=event(i)) for i in range(5)]})
+    assert res.status_code==200 and res.json['reportPending'] and len(calls)==1
+    assert c.get(BASE,headers=h).json['history'][0]['milestone']==5
+
+
+def test_atomic_trial_claim_with_two_languages(client_info):
+    def claim(lang):
+        return store.reserve(EMAIL,lang,5,True,'en',[])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(claim, ['en','ja']))
+    assert sum(bool(row) for row in results)==1
+    winner=next(row for row in results if row)
+    store.finish(winner,None)
+    # The winner is nondeterministic. It remains in its own retry cooldown,
+    # but a job which never produced a report must free the account-wide slot.
+    assert claim(winner['language']) is None
+    assert claim('ja' if winner['language'] == 'en' else 'en')
+
+
+def test_no_model_on_refresh_or_pending(client_info,monkeypatch):
+    c,h,_,calls=client_info
+    jobs=[]
+    monkeypatch.setattr(reports,'_spawn', jobs.append)
+    seed(client_info)
+    assert len(jobs)==1 and not calls
+    for _ in range(3):
+        assert c.get(BASE,headers=h).json['pending']==['en']
+        assert c.get(BASE+'/badge',headers=h).json['pending']
+    jobs[0]()
+    assert len(calls)==1 and c.get(BASE,headers=h).json['history'][0]['trial']
+
+
+def test_first_at_seven_then_twelve_and_no_early_generation(client_info):
+    c,h,_,calls=client_info
+    set_plan(PAID,EMAIL)
+    for n in range(1,7):
+        record(client_info,n,range(7))
+    assert not calls and c.get(BASE,headers=h).json['languages'][0]['sentences']==42
+    record(client_info,7,range(8))
+    data=c.get(BASE,headers=h).json
+    assert data['history'][0]['milestone']==7 and data['languages'][0]['next']==12
+    first=c.get(BASE+'/'+str(data['history'][0]['id']),headers=h).json['content']
+    assert first['sentences']==50 and first['videos']==7
+    for n in range(8,12):
+        record(client_info,n,range(5))
+    assert len(calls)==1
+    record(client_info,12,range(5))
+    assert len(calls)==2
+    assert c.get(BASE,headers=h).json['languages'][0]['next']==17
+
+
+def test_stale_lease_recovers_without_buying_a_second_completion(client_info,monkeypatch,pg):
+    c,h,_,calls=client_info
+    queued=[]
+    monkeypatch.setattr(reports,'_spawn',queued.append)
+    seed(client_info)
+    assert len(queued)==1
+    pg.execute("update ai.listening_reports set claimed_at=now()-interval '6 minutes'")
+    assert c.get(BASE+'/badge',headers=h).json['pending']
+    assert len(queued)==2
+    queued.pop()()
+    assert not calls
+    queued.pop()()
+    assert not calls
+    info=c.get(BASE,headers=h).json
+    assert len(info['history'])==1 and info['failed']==['en']
+    assert info['trialUsed'] and info['retryAfterSeconds']['en']>0
+    assert c.post(BASE+'/retry',headers=h,json={'language':'en'}).status_code==429
+    report_id=info['history'][0]['id']
+    assert c.get(BASE+'/'+str(report_id),headers=h).json['content']['ai'] is False
+    pg.execute("update ai.listening_reports set claimed_at=now()-interval '2 minutes'")
+    assert c.post(BASE+'/retry',headers=h,json={'language':'en'}).status_code==200
+    queued.pop()()
+    assert c.get(BASE+'/'+str(report_id),headers=h).json['content']['ai'] is True
+    assert c.post(BASE+'/retry',headers=h,json={'language':'en'}).status_code==409
+    assert len(c.get(BASE,headers=h).json['history'])==1
+
+
+def test_overdue_final_claim_does_not_block_new_milestone(client_info,pg):
+    c,h,_,calls=client_info
+    seed(client_info)
+    pg.execute("""update ai.listening_reports set state='pending',content=null,created_at=null,
+                  claimed_at=now()-interval '6 minutes',attempts=3""")
+    data=c.get(BASE,headers=h).json
+    assert not data['trialUsed'] and data['exhausted']==['en']
+    assert c.post(BASE+'/retry',headers=h,json={'language':'en'}).status_code==429
+    for n in range(6,11):
+        record(client_info,n,range(5))
+    data=c.get(BASE,headers=h).json
+    assert len(calls)==2 and data['trialUsed'] and data['history'][0]['milestone']==10
+    assert data['exhausted']==[]
+
+
+def test_global_budget_and_failed_output_never_call_on_refresh(client_info,monkeypatch,pg):
+    c,h,_,calls=client_info
+    monkeypatch.setattr(store,'HOURLY_LIMIT',0)
+    seed(client_info)
+    data=c.get(BASE,headers=h).json
+    assert data['failed']==['en'] and data['trialUsed']
+    assert len(data['history'])==1
+    for _ in range(3):
+        assert not c.get(BASE+'/badge',headers=h).json['pending']
+    assert not calls
+    assert not c.get(BASE+'/'+str(data['history'][0]['id']),headers=h).json['content']['ai']
+    assert pg.execute('select count(*) as n from billing.ai_usage').fetchone()['n']==0
+
+
+def test_repeated_id_does_not_increment_valid_video_progress(client_info,pg):
+    c,h,r,calls=client_info
+    version=transcript_hash(r.hget('video:ch-en:v1','transcript'))
+    batch=[event(i) for i in range(10)]
+    for _ in range(3):
+        res=c.post('/ai/coach/attempts/ch-en/v1',headers=h,json={'events':batch,'transcriptVersion':version})
+        assert res.status_code==200
+    assert c.get(BASE,headers=h).json['languages'][0]['sentences']==10
+    assert pg.execute('select count(*) as n from ai.coach_attempts').fetchone()['n']==10
+    assert not calls
+
+
+def test_multiple_channels_one_video_and_version_do_not_grant_multiple_qualifications(client_info):
+    c,h,r,calls=client_info
+    seed(client_info,4)
+    raw = r.hget('video:ch-en:v1','transcript')
+    r.hset('channel:copy',mapping=dict(id='copy',visibility='public',language='en'))
+    r.hset('video:copy:v1',mapping=dict(visibility='public',transcript=raw,video_id='v1'))
+    assert c.post('/ai/coach/attempts/copy/v1',headers=h,
+                  json=dict(transcriptVersion=transcript_hash(raw),events=[event(i) for i in range(10)])).status_code==200
+    assert c.get(BASE,headers=h).json['languages'][0]['videos']==4
+    assert not calls
+
+
+def test_joint_timing_keeps_the_last_batch_and_does_not_count_it_twice(client_info,monkeypatch,pg):
+    from insights import semantic_service
+    c,h,r,_=client_info
+    set_plan(PAID,EMAIL)
+    seed(client_info,4)
+    record(client_info,1,range(10,15))
+    monkeypatch.setattr(semantic,'_chat',FakeChat())
+    grades,stages=[],[]
+    monkeypatch.setattr(semantic_service,'_spawn',grades.append)
+    monkeypatch.setattr(reports,'_spawn',stages.append)
+    r1=c.post('/ai/semantic/ch-en/v5/joint',headers=h,json={
+        'transcriptVersion':transcript_hash(r.hget('video:ch-en:v5','transcript')),
+        'answers':[dict(index=i,retelling='a test',measurement=event(i)) for i in range(5)]})
+    assert r1.status_code==200 and len(stages)==len(grades)==1
+    job=pg.execute('select * from ai.listening_reports').fetchone()
+    assert store.waiting_for_pairs(job)
+    grades[0]()
+    stages[0]()
+    assert not store.waiting_for_pairs(job)
+    report=c.get(BASE+'/'+str(job['id']),headers=h).json['content']
+    assert report['semanticCount']==5
+    pg.execute("update ai.coach_attempts set recorded_at=now()-interval '5 minutes' where mode='semantic'")
+    assert sum(a['mode']=='semantic' for a in store.measurements(job))==5
+
+
+def test_limited_rule_fallback_does_not_consume_remote_budget(client_info,monkeypatch,pg):
+    c,h,_,calls=client_info
+    set_plan(PAID, EMAIL)
+    monkeypatch.setattr(store,'HOURLY_LIMIT',1)
+    seed(client_info,10)
+    assert len(calls)==1
+    assert pg.execute("select sum(cardinality(model_calls)) as n from ai.listening_reports").fetchone()['n']==1
+    pg.execute("""update ai.listening_reports set claimed_at=now()-interval '4 minutes',
+                  model_calls=array[now()-interval '61 minutes'] where state='ready'""")
+    seed(client_info,5,'ja')
+    assert len(calls)==2
+    assert len(c.get(BASE,headers=h).json['history'])==3
+
+
+def test_fallback_cannot_claim_free_reports_in_other_languages(client_info,monkeypatch):
+    c,h,_,calls=client_info
+    monkeypatch.delenv('DEEPSEEK_API_KEY',raising=False)
+    seed(client_info,5)
+    seed(client_info,5,'ja')
+    data=c.get(BASE, headers=h).json
+    assert not calls
+    assert data['trialUsed'] and len(data['history'])==1
+    assert data['history'][0]['language']=='en'
+    assert data['failed']==['en']

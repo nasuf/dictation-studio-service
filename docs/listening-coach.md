@@ -54,3 +54,43 @@ Run the service suite with python -m pytest -q and the Web suite with npm test. 
 ownership before inspecting any personal material. For rollback, serve the previous Web build first and keep
 the additive schema and all existing learner data. Retain a service version that understands any new language
 choices, or temporarily restrict new choices while rolling the service forward.
+
+## Cross-video reports
+
+The Web page at /dictation/reports is the fourth rail destination. All paths below are relative to the
+service prefix. All personal APIs require the learner's own JWT.
+
+- GET /ai/listening-reports returns eligible and total progress by learning language, available reports,
+  trial status and in-flight or retryable work. GET /ai/listening-reports/badge checks unread and pending
+  work. These reads can pick up a missed milestone after an interruption or an upgrade.
+- GET /ai/listening-reports/{id} returns one saved report and completed practice days. POST to its /read
+  subresource marks it viewed. History and linked exercises stay available after the AI term ends.
+- GET /ai/listening-reports/trend accepts language, days (7, 30 or 90) and optional level (1 through 5).
+  Live UTC trends require AI access. The trial includes the saved series. Missing observations stay blank.
+- POST /ai/listening-reports/{id}/clips selects exactly one of day, skill, word or evidence. The report
+  must belong to the caller. The server rechecks public visibility and the original transcript edition.
+  A plan prefers unattempted lines in the same cohort on transfer days and uses review lines if needed.
+  POST /ai/listening-reports/{id}/complete requires the day and a new measured answer for each assigned line.
+- POST /ai/listening-reports/retry takes the learning language. Explicit retries are limited to the latest
+  failed generation with a one-minute cooldown and at most three claims including the initial attempt.
+  Requests reuse the original cohort, time boundary and explanation language.
+
+A video qualifies on its fifth distinct first transcription, including the word portion of joint practice.
+Different source languages never pool their counts. The first report needs five qualifying videos and 50
+first transcriptions among them. If that happens at seven videos, the next report is due at twelve.
+A syndicated video only counts once. An upgrade or first visit with older qualifying observations produces
+one current report per eligible language, without buying a retrospective series of completions.
+
+Migration 016 adds the optional wrong_words contrasts, per-edition counters, report snapshots and practice
+targets. It derives counters only from existing first-answer measurements. It does not infer missing word
+details or use saved progress as a first answer. All new tables have RLS enabled. No new environment
+variables or model credentials are needed. Keep this additive schema if reverting a Web build.
+
+A unique database constraint reserves a single trial across all languages of an account. A separate
+milestone constraint deduplicates writes. Neither modifies single-video quotas or entitlements. A normal
+generation sends aggregate measurements and up to three original terms to the configured model, with
+an 850-token completion cap and no automatic model retries. Separate Web sessions reuse the result.
+The site reserves at most 60 stage inference calls per rolling hour. A model outage, invalid response,
+budget exhaustion or stale lease can produce a clearly identified data-only edition. A retry enriches the
+same report. An empty failed job releases the trial reservation. Reading a report, replaying clips,
+switching languages or periods, and marking a practice day complete require no additional inference.
