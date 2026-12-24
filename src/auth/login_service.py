@@ -3,7 +3,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from auth import repository
+from auth import avatars, repository
 from auth.errors import AuthError
 from auth.supabase import get_supabase_user_email
 from payments import plans, referrals
@@ -64,7 +64,7 @@ def save_userinfo(email, data):
     if repository.user_exists(email):
         repository.save_user(email, {
             'email': email,
-            'avatar': data['avatar'],
+            'avatar': avatars.hosted(data['avatar']),
             'username': data['username'],
             'updated_at': _now_ms()
         })
@@ -74,7 +74,7 @@ def save_userinfo(email, data):
     now = _now_ms()
     user_info = {
         'email': email,
-        'avatar': data['avatar'],
+        'avatar': avatars.hosted(data['avatar']),
         'username': data['username'],
         'plan': json.loads(USER_PLAN_DEFAULT),
         'role': USER_ROLE_DEFAULT,
@@ -101,7 +101,7 @@ def login(email, username, avatar, picked_explanation_language=None, invite_code
         raise AuthError("Username, email and avatar are required", 400)
 
     existing_user = repository.get_user(email)
-    user_data = {"email": email, "username": username, "avatar": avatar}
+    user_data = {"email": email, "username": username, "avatar": avatars.hosted(avatar)}
 
     if not existing_user:
         user_data["plan"] = USER_PLAN_DEFAULT
