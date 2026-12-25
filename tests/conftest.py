@@ -23,6 +23,7 @@ redis_manager.RedisManager._get_client = classmethod(
     lambda cls, db, max_connections: cls._clients.setdefault(
         db, fakeredis.FakeRedis(server=_server, db=db, decode_responses=True)))
 
+from payments import waffo as payment_waffo  # noqa: E402
 from payments import zpay as payment_zpay  # noqa: E402
 from payments import routes as payment  # noqa: E402
 
@@ -44,7 +45,8 @@ BILLING_TABLES = ('billing.plan_history, billing.user_plans, billing.zpay_orders
                   'ai.semantic_sessions, ai.semantic_answers, ai.semantic_points, ai.coach_attempts, '
                   'ai.coach_reports, ai.report_leases, ai.word_contexts, '
                   'ai.listening_sources, ai.listening_reports, ai.listening_days, '
-                  'ai.listening_imports, ai.listening_saved, ai.listening_retries')
+                  'ai.listening_imports, ai.listening_saved, ai.listening_retries, '
+                  'ai.prompt_checks, ai.checked_generations')
 
 
 @pytest.fixture(scope='session')
@@ -92,6 +94,59 @@ def resource_redis(redis):
     return redis_manager.RedisManager.get_resource_client()
 
 
+@pytest.fixture(autouse=True)
+def _no_waffo(monkeypatch):
+    """Whatever the machine's environment has: no test reaches Waffo unless it sets this up."""
+    import config
+    for name in ('WAFFO_MERCHANT_ID', 'WAFFO_PRIVATE_KEY', 'WAFFO_STORE_ID', 'WAFFO_WEBHOOK_PUBLIC_KEY'):
+        monkeypatch.setattr(config, name, None)
+
+
+@pytest.fixture(scope='session')
+def _waffo_keys():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                           serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    return key, private, public
+
+
+@pytest.fixture
+def waffo_env(monkeypatch, _waffo_keys):
+    """Waffo set up in test mode, with one key pair for requests and webhooks. Returns the private key."""
+    import config
+    key, private, public = _waffo_keys
+    monkeypatch.setattr(config, 'WAFFO_MERCHANT_ID', 'MER_test')
+    monkeypatch.setattr(config, 'WAFFO_PRIVATE_KEY', private.replace('\n', '\\n'))
+    monkeypatch.setattr(config, 'WAFFO_STORE_ID', 'STO_test')
+    monkeypatch.setattr(config, 'WAFFO_ENVIRONMENT', 'test')
+    monkeypatch.setattr(config, 'WAFFO_WEBHOOK_PUBLIC_KEY', public)
+    return key
+
+
+@pytest.fixture
+def sift(monkeypatch, waffo_env):
+    """Blocks prompts with "bad", holds ones with "maybe", is down for "down". Records the prompts."""
+    from core import waffo
+    from insights import moderation
+    prompts = []
+
+    def post(path, payload, timeout):
+        prompt = payload['prompt']
+        prompts.append(payload)
+        assert path == moderation.PATH and len(prompt) <= moderation.MAX_PROMPT
+        if 'down' in prompt:
+            raise waffo.WaffoError('busy', 429, 7)
+        action = 'block' if 'bad' in prompt else 'review' if 'maybe' in prompt else 'allow'
+        return {'action': action, 'reasonCode': 'x', 'requestId': f'REQ_{len(prompts)}'}
+    monkeypatch.setattr(waffo, 'post', post)
+    monkeypatch.setattr(moderation.time, 'sleep', lambda s: prompts.append(s))
+    return prompts
+
+
 @pytest.fixture
 def app():
     flask_app = Flask(__name__)
@@ -99,6 +154,7 @@ def app():
     JWTManager(flask_app)
     api = Api(flask_app)
     api.add_namespace(payment_zpay.payment_zpay_ns, path='/zpay')
+    api.add_namespace(payment_waffo.payment_waffo_ns, path='/waffo')
     api.add_namespace(payment.payment_ns, path='/payment')
     return flask_app
 

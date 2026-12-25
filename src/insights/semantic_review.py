@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from content.errors import ContentError
 from core import db
-from insights import coach, coach_repository, semantic, semantic_repository, semantic_service
+from insights import coach, coach_repository, moderation, semantic, semantic_repository, semantic_service
 from payments import entitlements
 from users import explanation_language
 
@@ -237,6 +237,8 @@ def submit(email: str, report_id: int, data: dict) -> dict:
         model=not cached,
         limit=LIMITS['full' if entitlements.has_ai(email) else 'trial'],
     )
+    if not cached:
+        moderation.refuse_blocked(email, 'retelling', [text])
     ticket, stamp, existing = _claim(params)
     if stamp is None:
         if existing:
@@ -255,6 +257,7 @@ def submit(email: str, report_id: int, data: dict) -> dict:
                     [row['transcript'] for row in lines],
                     points,
                 )
+                moderation.require_clear(email, 'retelling', [text], f'retry:{ticket}', patient=True)
                 results, _ = semantic.score_retellings(item, report['language'], language, review=True)
                 grade = results.get(idx)
             except Exception as exc:

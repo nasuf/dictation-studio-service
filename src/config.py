@@ -56,6 +56,15 @@ ZPAY_KEY = os.getenv('ZPAY_KEY')
 ZPAY_NOTIFY_URL = os.getenv('ZPAY_NOTIFY_URL')
 ZPAY_RETURN_URL = os.getenv('ZPAY_RETURN_URL')
 
+# Waffo Pancake: USD payments, and the safety check of what users write before it goes to an AI model (Prompt Sift).
+# Both stay off until the merchant id and the private key are set. A key belongs to one environment.
+WAFFO_MERCHANT_ID = os.getenv('WAFFO_MERCHANT_ID')
+WAFFO_PRIVATE_KEY = os.getenv('WAFFO_PRIVATE_KEY')  # PEM; line breaks may be written as \n
+WAFFO_STORE_ID = os.getenv('WAFFO_STORE_ID')
+WAFFO_ENVIRONMENT = os.getenv('WAFFO_ENVIRONMENT') or 'test'  # test or prod
+WAFFO_WEBHOOK_PUBLIC_KEY = os.getenv('WAFFO_WEBHOOK_PUBLIC_KEY')  # PEM, of the same environment
+WAFFO_RETURN_URL = os.getenv('WAFFO_RETURN_URL') or 'https://www.dictationstudio.com/payment/success'
+
 # Visibility
 VISIBILITY_PUBLIC = "public"
 VISIBILITY_PRIVATE = "private"

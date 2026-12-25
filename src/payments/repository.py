@@ -31,7 +31,7 @@ return 0
 
 ORDER_COLUMNS = ('order_id', 'user_email', 'plan_name', 'duration', 'amount', 'pay_type', 'status',
                  'created_at', 'paid_at', 'trade_no', 'paid_source', 'payment_url', 'metadata',
-                 'plan_update_result')
+                 'plan_update_result', 'provider', 'currency')
 JSON_ORDER_COLUMNS = {'metadata', 'plan_update_result'}
 
 redis_user_client = RedisManager().get_user_client()
@@ -322,7 +322,7 @@ def iter_verification_codes():
         yield row['code_part'], _code_data(row)
 
 
-# ZPAY orders (Postgres)
+# Orders of every payment provider (Postgres; the table is named after the first one)
 
 def _order_dict(row):
     """The order with unset columns left out, like the Redis hash it replaces."""
@@ -342,6 +342,8 @@ def save_order(order_id, order_data):
     """Insert or update the order; keys outside ORDER_COLUMNS are ignored."""
     values = {c: order_data.get(c) for c in ORDER_COLUMNS}
     values['order_id'] = order_id
+    values['provider'] = values['provider'] or 'zpay'
+    values['currency'] = values['currency'] or 'CNY'
     for c in JSON_ORDER_COLUMNS:
         if values[c] is not None:
             values[c] = Jsonb(values[c])
@@ -374,17 +376,18 @@ def mark_order_failed_if_pending(order_id):
 def list_user_orders(user_email):
     """The user's orders, newest first."""
     with db.connection() as conn:
-        rows = conn.execute("""select order_id, status, plan_name, duration, amount, pay_type, created_at, paid_at
+        rows = conn.execute("""select order_id, status, plan_name, duration, amount, currency, pay_type, created_at, paid_at
                                from billing.zpay_orders where user_email = %s
                                order by created_at desc""", (user_email,)).fetchall()
     return rows
 
 
-def iter_pending_orders():
-    """Yield every pending order."""
+def iter_pending_orders(provider='zpay'):
+    """Yield every pending order of a payment provider."""
     with db.connection() as conn:
         rows = conn.execute("""select order_id, created_at from billing.zpay_orders
-                               where status = 'pending' order by created_at""").fetchall()
+                               where status = 'pending' and provider = %s order by created_at""",
+                            (provider,)).fetchall()
     yield from rows
 
 
@@ -538,7 +541,7 @@ def admin_list_orders(status=None, email=None, limit=50, offset=0):
     """ZPAY orders newest first, with the total matching count; the signed parameters are left out."""
     with db.connection() as conn:
         rows = conn.execute("""
-            select order_id, user_email, plan_name, duration, amount, pay_type, status, created_at, paid_at,
+            select order_id, user_email, plan_name, duration, amount, currency, pay_type, status, created_at, paid_at,
                    trade_no, paid_source, plan_update_result, metadata -> 'referral' as referral,
                    count(*) over () as total
             from billing.zpay_orders
@@ -558,12 +561,15 @@ def admin_list_members(include_free=False, email=None):
             select p.email, p.plan, e.expire_time as ai_expire_time, {_ms('p.updated_at')} as updated_at,
                    h.source as last_source, h.granted_at as last_granted_at,
                    coalesce(o.paid_orders, 0) as paid_orders, coalesce(o.paid_total, 0)::text as paid_total,
+                   coalesce(o.paid_total_usd, 0)::text as paid_total_usd,
                    c.code as invite_code
             from billing.user_plans p
             left join billing.entitlements e on e.email = p.email and e.feature = 'ai'
             left join lateral (select source, granted_at from billing.plan_history
                                where email = p.email order by id desc limit 1) h on true
-            left join lateral (select count(*) as paid_orders, sum(amount::numeric) as paid_total
+            left join lateral (select count(*) as paid_orders,
+                                      sum(amount::numeric) filter (where currency = 'CNY') as paid_total,
+                                      sum(amount::numeric) filter (where currency = 'USD') as paid_total_usd
                                from billing.zpay_orders where user_email = p.email and status = 'paid') o on true
             left join billing.invite_codes c on c.email = p.email
             where (%(all)s or p.plan ->> 'name' <> 'Free' or e.email is not null)
@@ -589,6 +595,7 @@ def admin_member_detail(email):
                  from billing.entitlement_history where email = %(email)s) as entitlement_history,
                 (select coalesce(json_agg(json_build_object(
                             'orderId', order_id, 'planName', plan_name, 'duration', duration, 'amount', amount,
+                            'currency', currency,
                             'payType', pay_type, 'status', status, 'createdAt', created_at, 'paidAt', paid_at,
                             'tradeNo', trade_no, 'paidSource', paid_source, 'referral', metadata -> 'referral')
                         order by created_at desc), '[]'::json)
@@ -621,9 +628,11 @@ def admin_list_inviters():
                    count(r.invitee_email) as invited, count(r.paid_at) as paid,
                    coalesce(sum(r.reward_days) filter (where r.reward_type = 'membership'), 0) as membership_days,
                    coalesce(sum(r.reward_days) filter (where r.reward_type = 'ai'), 0) as ai_days,
-                   coalesce(sum(r.paid_amount::numeric), 0)::text as revenue
+                   coalesce(sum(r.paid_amount::numeric) filter (where o.currency is distinct from 'USD'), 0)::text as revenue,
+                   coalesce(sum(r.paid_amount::numeric) filter (where o.currency = 'USD'), 0)::text as revenue_usd
             from billing.invite_codes c
             left join billing.referrals r on r.inviter_email = c.email
+            left join billing.zpay_orders o on o.order_id = r.first_order_id
             group by c.email, c.code, c.created_at
             order by count(r.paid_at) desc, count(r.invitee_email) desc, c.created_at desc""").fetchall()
 
@@ -644,7 +653,10 @@ def admin_billing_overview():
         return conn.execute("""
             select
                 (select count(*) from billing.zpay_orders where status = 'paid') as paid_orders,
-                (select coalesce(sum(amount::numeric), 0)::text from billing.zpay_orders where status = 'paid') as revenue,
+                (select coalesce(sum(amount::numeric), 0)::text from billing.zpay_orders
+                 where status = 'paid' and currency = 'CNY') as revenue,
+                (select coalesce(sum(amount::numeric), 0)::text from billing.zpay_orders
+                 where status = 'paid' and currency = 'USD') as revenue_usd,
                 (select count(*) from billing.invite_codes) as invite_codes,
                 (select count(*) from billing.referrals) as bindings,
                 (select count(*) from billing.referrals where paid_at is not null) as converted,

@@ -59,8 +59,13 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          WAFFO_MERCHANT_ID: ${{ secrets.WAFFO_MERCHANT_ID }}
+          WAFFO_PRIVATE_KEY: ${{ secrets.WAFFO_PRIVATE_KEY }}
+          WAFFO_STORE_ID: ${{ secrets.WAFFO_STORE_ID }}
+          WAFFO_ENVIRONMENT: ${{ secrets.WAFFO_ENVIRONMENT }}
+          WAFFO_WEBHOOK_PUBLIC_KEY: ${{ secrets.WAFFO_WEBHOOK_PUBLIC_KEY }}
         with:
-          envs: DATABASE_URL,DEEPSEEK_API_KEY,DASHSCOPE_API_KEY
+          envs: DATABASE_URL,DEEPSEEK_API_KEY,DASHSCOPE_API_KEY,WAFFO_MERCHANT_ID,WAFFO_PRIVATE_KEY,WAFFO_STORE_ID,WAFFO_ENVIRONMENT,WAFFO_WEBHOOK_PUBLIC_KEY
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
@@ -101,6 +106,11 @@ jobs:
               -e DATABASE_URL \
               -e DEEPSEEK_API_KEY \
               -e DASHSCOPE_API_KEY \
+              -e WAFFO_MERCHANT_ID \
+              -e WAFFO_PRIVATE_KEY \
+              -e WAFFO_STORE_ID \
+              -e WAFFO_ENVIRONMENT \
+              -e WAFFO_WEBHOOK_PUBLIC_KEY \
               dictation-studio-service
             # Shadowing websocket (nginx /ds/shadowing): same image, its own asyncio process
             docker rm -f dictation-studio-shadowing || true

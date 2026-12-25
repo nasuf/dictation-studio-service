@@ -22,7 +22,7 @@ from content import tags
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner, learner_hashes
-from insights import coach, coach_repository, generator, guide, repository, summary, word_contexts
+from insights import coach, coach_repository, generator, guide, moderation, repository, summary, word_contexts
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
@@ -321,6 +321,9 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
         if not quota['canProceed']:
             raise SummaryQuotaError(quota)
         title = video.get('title', '')[:300]
+        # Without evidence the "correct" sentences come from the client too
+        moderation.require_clear(email, SUMMARY_KIND, [w.get(key) or '' for w in wrong for key in
+                                                       (('typed',) if evidence else ('typed', 'correct'))], fingerprint)
 
         def write(lease):
             result = summary.generate_dictation_summary(title, coach.level_of(video), wrong, weak_points, ui_language,

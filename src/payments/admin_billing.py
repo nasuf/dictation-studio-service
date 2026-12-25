@@ -39,7 +39,8 @@ def list_orders(status=None, email=None, limit=50, offset=0):
     names = _usernames(r['user_email'] for r in rows)
     orders = [{
         'orderId': r['order_id'], 'email': r['user_email'], 'username': names.get(r['user_email'], ''),
-        'planName': r['plan_name'], 'duration': r['duration'], 'amount': r['amount'], 'payType': r['pay_type'],
+        'planName': r['plan_name'], 'duration': r['duration'], 'amount': r['amount'],
+        'currency': r['currency'], 'payType': r['pay_type'],
         'status': r['status'], 'createdAt': r['created_at'], 'paidAt': r['paid_at'], 'tradeNo': r['trade_no'],
         'paidSource': r['paid_source'], 'granted': r['plan_update_result'], 'referral': r['referral'],
     } for r in rows]
@@ -53,7 +54,8 @@ def list_members(include_free=False, email=None):
         'email': r['email'], 'username': names.get(r['email'], ''), 'plan': r['plan'],
         'aiExpireTime': r['ai_expire_time'], 'membership': _membership(r['plan'], r['ai_expire_time']),
         'updatedAt': r['updated_at'], 'lastSource': r['last_source'], 'lastGrantedAt': r['last_granted_at'],
-        'paidOrders': r['paid_orders'], 'paidTotal': r['paid_total'], 'inviteCode': r['invite_code'],
+        'paidOrders': r['paid_orders'], 'paidTotal': r['paid_total'],
+        'paidTotalUsd': r['paid_total_usd'], 'inviteCode': r['invite_code'],
     } for r in rows]
 
 
@@ -88,7 +90,7 @@ def list_inviters():
     return [{
         'email': r['email'], 'username': names.get(r['email'], ''), 'code': r['code'], 'createdAt': r['created_at'],
         'invited': r['invited'], 'paid': r['paid'], 'membershipDays': r['membership_days'], 'aiDays': r['ai_days'],
-        'revenue': r['revenue'],
+        'revenue': r['revenue'], 'revenueUsd': r['revenue_usd'],
     } for r in rows]
 
 

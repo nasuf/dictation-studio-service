@@ -17,7 +17,7 @@ from content import repository as content_repository
 from content.errors import ContentError
 from content.transcript_versions import for_learner
 from content.difficulty import transcript_hash
-from insights import coach, coach_repository, semantic, semantic_repository as repository
+from insights import coach, coach_repository, moderation, semantic, semantic_repository as repository
 from users import explanation_language as explanations
 from insights.generator import GenerationError
 from payments import entitlements
@@ -139,10 +139,16 @@ def _new_points(claimed, known_points, results):
             for c in claimed if c['sentence_index'] in results and c['sentence_index'] not in known_points]
 
 
-def _grade(channel_id, video_id, claimed, sentences, video_language, explanation_language):
-    """{sentence_index: result} from the model for the claimed answers ({} if the call failed). A sentence
+def _grade(email, channel_id, video_id, claimed, sentences, video_language, explanation_language):
+    """{sentence_index: result} from the model for the claimed answers ({} if the call failed). An answer the
+    safety check doesn't clear is left out, so it stays without a score. A sentence
     already scored for anyone keeps its meaning points, so the model only grades them instead of writing
     them again; the points it works out for a new sentence are stored for the next learner."""
+    verdicts = moderation.screen(email, 'retelling', [c['retelling'] for c in claimed], patient=True)
+    claimed = [c for c, verdict in zip(claimed, verdicts) if verdict.allowed]
+    if not claimed:
+        return {}
+    moderation.record(email, 'semantic_scores', f'{channel_id}/{video_id}', [v for v in verdicts if v.allowed])
     known_points = repository.get_points(channel_id, video_id, explanation_language,
                                          {c['sentence_index']: c['original'] for c in claimed})
     try:
@@ -192,7 +198,7 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
             results = repository.find_scored(channel_id, video_id, explanation_language, claimed)
             to_grade = [c for c in claimed if c['sentence_index'] not in results]
             if to_grade:
-                results.update(_grade(channel_id, video_id, to_grade, sentences, video_language, explanation_language))
+                results.update(_grade(email, channel_id, video_id, to_grade, sentences, video_language, explanation_language))
             saved = repository.complete_batch(email, channel_id, video_id, claimed, results, token, explanation_language)
         except Exception:
             repository.complete_batch(email, channel_id, video_id, claimed, {}, token)
@@ -253,6 +259,7 @@ def save_answer(email, channel_id, video_id, index, retelling, explanation_langu
     quota = _quota(email, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
+    moderation.refuse_blocked(email, 'retelling', [retelling])
     if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS,
                               explanation_language, transcript_hash=transcript_hash(video['transcript'])) is None:
         raise SemanticInputError("This sentence was answered too many times")
@@ -305,6 +312,8 @@ def request_summary(email, channel_id, video_id, explanation_language):
             fingerprint = 'semantic:' + hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
             summary = coach_repository.report(email, fingerprint)
             if not summary:
+                moderation.require_clear(email, 'semantic_summary', [a['retelling'] for a in scored], fingerprint,
+                                         patient=True)
                 summary, _ = semantic.generate_summary(title, _level(video), scored, len(sentences),
                                                         video_language, explanation_language)
             repository.save_summary(email, channel_id, video_id, started_at, summary, len(scored),
@@ -356,6 +365,7 @@ def joint(email: str, channel: str, video_id: str, data: dict, language: str) ->
         seen.add(idx)
         events.append(event)
         rows.append(dict(idx=idx, original=sentences[idx], retelling=retelling, score=event['score']))
+    moderation.refuse_blocked(email, 'retelling', [row['retelling'] for row in rows])
     candidate = repository.save_joint(email, channel, video_id, version, lang, coach.level_of(video),
                                       language, rows, events)
     _score_in_background(email, channel, video_id, sentences, lang, language)

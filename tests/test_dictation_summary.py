@@ -206,3 +206,21 @@ def test_recommendation_focus_uses_content_with_full_access_only(env, resource_r
     paid = client.get(url, headers=headers).json['groups']['same']
     assert paid[0]['video_id'] == 'contrast' and paid[0]['focus'] == 'negation'
     assert 'transcript' not in paid[0] and 'focus' not in paid[1]
+
+
+# The safety check of the typed answers (insights/moderation.py)
+
+def test_typed_answers_are_checked_before_the_summary(env, resource_redis, sift, pg, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    calls = []
+    monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
+    url = f'/ai/dictation-summary/{CH}/{VID}'
+    for typed, status, error in (('bad words', 422, 'content_blocked'), ('down', 503, 'content_check_unavailable')):
+        reply = client.post(url, headers=headers, json={'wrong': [{**WRONG[0], 'typed': typed}]})
+        assert (reply.status_code, reply.json['error']) == (status, error)
+    # What an old client calls the correct sentence is its text as well
+    assert client.post(url, headers=headers, json={'wrong': [{**WRONG[0], 'correct': 'bad'}]}).status_code == 422
+    assert not calls and client.get('/ai/dictation-summary-quota', headers=headers).json['used'] == 0
+    assert client.post(url, headers=headers, json={'wrong': WRONG}).status_code == 200 and len(calls) == 1
+    assert pg.execute('select kind from ai.checked_generations').fetchone()['kind'] == 'dictation_summary'

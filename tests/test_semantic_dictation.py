@@ -467,3 +467,42 @@ def test_a_retelling_already_scored_for_the_sentence_is_not_sent_again(env, redi
     for i in range(5):
         _answer(client, english, i, SENTENCES[i])
     assert len(chat.scoring_calls) == 2
+
+
+# The safety check of the retellings (insights/moderation.py)
+
+def test_a_blocked_retelling_is_refused_before_it_is_kept(env, sift, pg, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    reply = _answer(client, headers, 0, 'something bad')
+    assert (reply.status_code, reply.json['error']) == (422, 'content_blocked')
+    assert pg.execute('select count(*) as n from ai.semantic_answers').fetchone()['n'] == 0
+    assert _answer(client, headers, 0, 'something else').status_code == 200 and not chat.calls
+
+
+def test_scoring_waits_for_the_check_and_keeps_its_record(env, sift, pg, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    for i in range(4):
+        _answer(client, headers, i, f'answer {i}')
+    # The check is down: the answer is kept, but the ones it can't clear never reach the model
+    body = _answer(client, headers, 4, 'down now').json
+    sent = [i['retelling'] for call in chat.scoring_calls for i in json.loads(call['user'])['items']]
+    assert 'down now' not in sent and len(sent) == 4
+    assert [a['index'] for a in body['answers'] if a['result'] is None] == [4]
+    row = pg.execute("select * from ai.checked_generations").fetchone()
+    assert row['kind'] == 'semantic_scores' and len(row['request_ids']) == 4
+    cleared = {r['request_id'] for r in pg.execute("select request_id from ai.prompt_checks where action = 'allow'")}
+    assert set(row['request_ids']) <= cleared
+
+
+def test_the_overall_summary_is_checked_too(env, sift, pg, monkeypatch):
+    client, headers = env
+    monkeypatch.setattr(semantic, '_chat', FakeChat())
+    for i in range(5):
+        _answer(client, headers, i, f'answer {i}')
+    assert client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers).json['summary']['status'] == 'ready'
+    kinds = [r['kind'] for r in pg.execute('select kind from ai.checked_generations order by id')]
+    assert kinds == ['semantic_scores', 'semantic_summary']

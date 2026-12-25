@@ -51,6 +51,15 @@ AI_PACK_PRODUCTS = {
     365: ('79.00', '79.00'),
     LIFETIME_DAYS: ('169.00', '229.00'),
 }
+# The same products for payment by Waffo (USD), agreed on 2026-12-25
+USD_MEMBERSHIP_PRODUCTS = {
+    ('Premium', 365): ('39.00', '39.00'),
+    LIFETIME_PLAN: ('59.00', '79.00'),
+}
+USD_AI_PACK_PRODUCTS = {
+    365: ('13.00', '13.00'),
+    LIFETIME_DAYS: ('29.00', '39.00'),
+}
 LIFETIME_PROMO_ENDS_MS = int(datetime(2027, 3, 1, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 
 CALLBACK_REQUIRED_FIELDS = ['pid', 'trade_no', 'out_trade_no', 'type', 'name', 'money', 'trade_status', 'sign', 'sign_type']
@@ -97,13 +106,13 @@ def release_order_lock(order_id: str, token: str):
     repository.release_order_lock(order_id, token)
 
 
-def products_for(user_email, offer=None) -> list:
+def products_for(user_email, offer=None, currency='CNY') -> list:
     """What this user can buy: [{plan, duration, price, kind, regularPrice?, lifetime?, endsAt?, priceAfter?,
     discount?}]. endsAt and priceAfter are set while a lifetime option is at its offer price.
     Lifetime members are sold the AI pack, and nothing once their AI is lifetime too. With an invite
     code applied and nothing paid yet, every price is discounted (on top of any offer price)."""
     offer = offer if offer is not None else referrals.offer_for(user_email)
-    products = _base_products(user_email)
+    products = _base_products(user_email, currency)
     if offer:
         for product in products:
             product.setdefault('regularPrice', product['price'])
@@ -114,19 +123,21 @@ def products_for(user_email, offer=None) -> list:
     return products
 
 
-def _undiscounted_price(user_email, plan_name, duration):
+def _undiscounted_price(user_email, plan_name, duration, currency='CNY'):
     """The price without the invite code discount (an offer price stays)."""
-    return next(p['price'] for p in _base_products(user_email) if p['plan'] == plan_name and p['duration'] == duration)
+    return next(p['price'] for p in _base_products(user_email, currency) if p['plan'] == plan_name and p['duration'] == duration)
 
 
-def _base_products(user_email) -> list:
+def _base_products(user_email, currency='CNY') -> list:
+    memberships, ai_packs = ((USD_MEMBERSHIP_PRODUCTS, USD_AI_PACK_PRODUCTS) if currency == 'USD'
+                             else (MEMBERSHIP_PRODUCTS, AI_PACK_PRODUCTS))
     promo = _now_ms() < LIFETIME_PROMO_ENDS_MS
     if entitlements.is_lifetime(repository.get_plan(user_email)):
         if entitlements.has_lifetime_ai(user_email):
             return []
-        items, kind = [((AI_PACK, duration), prices) for duration, prices in AI_PACK_PRODUCTS.items()], 'ai_pack'
+        items, kind = [((AI_PACK, duration), prices) for duration, prices in ai_packs.items()], 'ai_pack'
     else:
-        items, kind = list(MEMBERSHIP_PRODUCTS.items()), 'membership'
+        items, kind = list(memberships.items()), 'membership'
     products = []
     for (plan, duration), (offer_price, price) in items:
         product = {'plan': plan, 'duration': duration, 'price': price, 'kind': kind}
@@ -150,6 +161,14 @@ def _order_name(plan_name, duration):
     if (plan_name, duration) == LIFETIME_PLAN:
         return "Dictation Studio - Lifetime Membership"
     return f"Dictation Studio - {plan_name} Plan - {duration} Days"
+
+
+def _referral_of(user_email, plan_name, duration, offer, currency='CNY') -> dict:
+    """Order metadata: the invite code discount the order was priced with, granted with it."""
+    if not offer:
+        return {}
+    return {'referral': {'inviter': offer['inviter'], 'code': offer['code'], 'discount': str(offer['discount']),
+                         'regularAmount': _undiscounted_price(user_email, plan_name, duration, currency)}}
 
 
 def create_order(user_email, plan_name, duration, pay_type) -> dict:
@@ -197,11 +216,7 @@ def create_order(user_email, plan_name, duration, pay_type) -> dict:
         'metadata': {
             'zpay_params': zpay_params,
             'signature': signature,
-            # The invite code discount this order was priced with, granted with it
-            **({'referral': {'inviter': offer['inviter'], 'code': offer['code'],
-                             'discount': str(offer['discount']),
-                             'regularAmount': _undiscounted_price(user_email, plan_name, duration)}}
-               if offer else {}),
+            **_referral_of(user_email, plan_name, duration, offer),
         }
     }
     store_order(order_id, order_data)
@@ -213,15 +228,16 @@ def _grant_order(order_id, order_data) -> dict:
     order id and skipped if it's already there, so a retry after a partial failure grants only the rest."""
     email = order_data['user_email']
     plan_name, duration = order_data['plan_name'], int(order_data['duration'])
+    source = f"{order_data.get('provider', 'zpay')}_order"
     granted = {}
     if plan_name != AI_PACK and not repository.plan_granted_by_order(order_id):
         granted.update(update_user_plan(email, plan_name, duration,
-                                        False,  # ZPAY doesn't support recurring payments
-                                        from_order=order_id, source='zpay_order'))
+                                        False,  # Every order is paid once
+                                        from_order=order_id, source=source))
     # A lifetime membership alone has no AI; the lifetime offer includes lifetime AI
     ai_days = duration if plan_name == AI_PACK else LIFETIME_DAYS if (plan_name, duration) == LIFETIME_PLAN else 0
     if ai_days and not repository.entitlement_granted_by_order(order_id):
-        granted['aiPackExpireTime'] = entitlements.grant_ai(email, ai_days, 'zpay_order', order_id=order_id)
+        granted['aiPackExpireTime'] = entitlements.grant_ai(email, ai_days, source, order_id=order_id)
     # Bought with an invite code: the inviter's reward (once, however often this is retried)
     referrals.complete_order(order_id, order_data)
     return granted
@@ -229,10 +245,10 @@ def _grant_order(order_id, order_data) -> dict:
 
 def grant_paid_order(order_id, trade_no, paid_money, source: str) -> dict:
     """
-    Single entry point for turning a paid ZPAY order into a plan.
-    Used by the notify callback, the order-status check and the reconcile job.
+    Single entry point for turning a paid order, of ZPAY or Waffo, into a plan.
+    Used by the notify callback or webhook, the order-status check and the reconcile job.
     The order is only marked paid after the plan update succeeds, so a failure
-    leaves it pending and ZPAY's callback retries (or reconcile) can finish it.
+    leaves it pending and the provider's retries (or reconcile) can finish it.
     """
     token = acquire_order_lock(order_id)
     if not token:
@@ -335,16 +351,18 @@ def query_zpay_order_status(order_id: str) -> dict | None:
         return None
 
 
-def get_order_status(user_email: str, order_id: str) -> dict:
-    """The user's order, granted first if ZPAY reports it paid but the callback hasn't arrived."""
+def get_order_status(user_email: str, order_id: str, query=None) -> dict:
+    """The user's order, granted first if the provider (query, by default ZPAY) reports it paid but the
+    callback hasn't arrived."""
+    query = query or query_zpay_order_status
     order_data = repository.get_order(order_id)
     if not order_data or order_data.get('user_email') != user_email:
         raise PaymentError("Order not found", 404)
 
     if order_data.get('status') == ORDER_STATUS_PENDING:
-        zpay_status = query_zpay_order_status(order_id)
-        if zpay_status and zpay_status.get('status') == 'paid':
-            result = grant_paid_order(order_id, zpay_status.get('trade_no'), zpay_status.get('money'), 'status_check')
+        reported = query(order_id)
+        if reported and reported.get('status') == 'paid':
+            result = grant_paid_order(order_id, reported.get('trade_no'), reported.get('money'), 'status_check')
             if not result['success']:
                 logger.error(f"Failed to grant order {order_id} during status check: {result['error']}")
             order_data = repository.get_order(order_id)
@@ -358,6 +376,7 @@ def get_order_status(user_email: str, order_id: str) -> dict:
         "status": order_data.get('status'),
         "tradeNo": order_data.get('trade_no'),
         "amount": order_data.get('amount'),
+        "currency": order_data.get('currency'),
         "planName": order_data.get('plan_name'),
         "duration": order_data.get('duration'),
         "createdAt": order_data.get('created_at'),
@@ -367,13 +386,14 @@ def get_order_status(user_email: str, order_id: str) -> dict:
 
 
 def list_user_orders(user_email: str) -> list:
-    """Collect a user's ZPAY orders, newest first"""
+    """A user's orders of every provider, newest first"""
     return [{
         "orderId": order_data['order_id'],
         "status": order_data['status'],
         "planName": order_data['plan_name'],
         "duration": order_data['duration'],
         "amount": order_data['amount'],
+        "currency": order_data['currency'],
         "payType": order_data['pay_type'],
         "createdAt": order_data['created_at'],
         "paidAt": order_data['paid_at']
@@ -381,30 +401,34 @@ def list_user_orders(user_email: str) -> list:
 
 
 def reconcile_pending_zpay_orders() -> dict:
+    return reconcile_pending_orders('zpay', query_zpay_order_status)
+
+
+def reconcile_pending_orders(provider: str, query) -> dict:
     """
-    Ask ZPAY about every pending order and grant the ones that were paid.
+    Ask the provider about its pending orders and grant the ones that were paid.
     Covers lost callbacks and failed plan updates. Run periodically from cron,
     see jobs/reconcile_zpay.py.
     """
     checked = granted = 0
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-    for order_data in repository.iter_pending_orders():
+    for order_data in repository.iter_pending_orders(provider):
         order_id = order_data['order_id']
         checked += 1
         try:
-            zpay_status = query_zpay_order_status(order_id)
-            if zpay_status and zpay_status.get('status') == 'paid':
-                result = grant_paid_order(order_id, zpay_status.get('trade_no'), zpay_status.get('money'), 'reconcile')
+            reported = query(order_id)
+            if reported and reported.get('status') == 'paid':
+                result = grant_paid_order(order_id, reported.get('trade_no'), reported.get('money'), 'reconcile')
                 if result['success']:
                     granted += 1
-                    logger.info(f"Reconciled paid ZPAY order {order_id}")
+                    logger.info(f"Reconciled paid {provider} order {order_id}")
                 else:
-                    logger.error(f"Failed to reconcile ZPAY order {order_id}: {result['error']}")
+                    logger.error(f"Failed to reconcile {provider} order {order_id}: {result['error']}")
             elif now_ms - order_data['created_at'] > PENDING_ORDER_EXPIRE_SECONDS * 1000 // 2:
                 # Unpaid for a day: mark expired (kept for the order history)
                 repository.expire_order_if_pending(order_id)
         except Exception as e:
-            logger.error(f"Error reconciling ZPAY order {order_id}: {str(e)}")
+            logger.error(f"Error reconciling {provider} order {order_id}: {str(e)}")
 
     return {"checked": checked, "granted": granted}

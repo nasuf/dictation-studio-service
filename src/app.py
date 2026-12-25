@@ -12,6 +12,7 @@ from core.error_handlers import register_error_handlers
 from auth.routes import auth_ns
 from users.routes import user_ns
 from payments.routes import payment_ns
+from payments.waffo import payment_waffo_ns
 from payments.zpay import payment_zpay_ns
 from content.namespace import ns
 from insights.routes import ai_ns
@@ -51,6 +52,7 @@ api.add_namespace(auth_ns, path='/dictation-studio/auth')
 api.add_namespace(user_ns, path='/dictation-studio/user')
 api.add_namespace(payment_ns, path='/dictation-studio/payment')
 api.add_namespace(payment_zpay_ns, path='/dictation-studio/payment/zpay')
+api.add_namespace(payment_waffo_ns, path='/dictation-studio/payment/waffo')
 api.add_namespace(ai_ns, path='/dictation-studio/ai')
 
 # Each gunicorn worker loads the app after forking, so every worker keeps the voice token renewed

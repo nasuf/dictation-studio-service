@@ -422,3 +422,18 @@ def test_unique_sentence_threshold_not_sum_of_both_modes(demo, redis, pg):
     assert not data['history'] and not data['trialUsed'] and not calls
     record(demo, 1, range(8, 18))
     assert current(demo)[2]['sampleCount'] == 50 and len(calls) == 1
+
+
+def test_a_blocked_retry_is_refused_and_uncleared_ones_are_not_graded(demo, pg, sift, monkeypatch):
+    c, h, r, _ = demo
+    scored(pg, r)
+    _, url, _ = current(demo)
+    task = c.post(url + '/clips', headers=h, json={'day': 1}).json['items'][0]
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', lambda *args, **kw: chat(*args))
+    blocked = submit(demo, url, task, 'something bad')
+    assert (blocked.status_code, blocked.json['error']) == (422, 'content_blocked')
+    assert pg.execute('select count(*) n from ai.listening_retries').fetchone()['n'] == 0
+    down = submit(demo, url, task, 'down now').json
+    assert down['status'] == 'failed' and down['attemptsLeft'] == 2 and not chat.calls
+    assert submit(demo, url, task, 'a good retelling').json['status'] == 'ready' and len(chat.calls) == 1

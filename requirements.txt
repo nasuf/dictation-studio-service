@@ -18,3 +18,4 @@ wordfreq==3.1.1
 opencc==1.4.2
 websockets==15.0.1
 PyJWT==2.10.1
+cryptography==51.0.1
