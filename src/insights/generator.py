@@ -14,7 +14,8 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import requests
 from wordfreq import zipf_frequency
 
-from insights import guide
+from content.errors import ContentError
+from insights import guide, moderation
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,28 @@ def _clean_sentences(items, count, language, texts=None, start=0):
     return sentences
 
 
+def _shown(value, check, required):
+    """moderation.cleared_parts, or None when the required field is refused."""
+    try:
+        return moderation.cleared_parts(value, check, (required,))
+    except ContentError as e:
+        if e.message != moderation.BLOCKED:
+            raise
+        return None
+
+
+def _shown_sentences(sentences, check):
+    written = [s for s in sentences if s]
+    allowed = iter(check(written) if written else ())
+    return [s if s is None or next(allowed) else _shown(s, check, 'translation') for s in sentences]
+
+
+def screened(overview, sentences, check):
+    """A saved guide without what check (see generate) refuses; the overview is None if its summary is."""
+    return _shown(overview, check, 'summary'), [
+        s for start in range(0, len(sentences), BATCH) for s in _shown_sentences(sentences[start:start + BATCH], check)]
+
+
 def _clean_overview(overview, sentences_text):
     if not isinstance(overview, dict) or not guide.text(overview.get('summary')):
         raise GenerationError("Overview has no summary")
@@ -195,10 +218,13 @@ def _clean_overview(overview, sentences_text):
     return result
 
 
-def generate(title, transcript, language, output_language='zh', api_key=None, on_progress=None):
+def generate(title, transcript, language, output_language='zh', api_key=None, on_progress=None, check=None):
     """{overview, sentences, usage, model} for a transcript. sentences has one entry per transcript item.
     on_progress(overview, sentences), if given, is called as the overview and each batch come back (cleaned,
-    with None for sentences still pending), so a caller can show the first results early."""
+    with None for sentences still pending), so a caller can show the first results early.
+    check(items), if given, says which pieces of the output may be shown, before on_progress or the caller gets
+    them. Only the refused parts are left out; a sentence without its translation stays None, and an overview
+    without its summary fails."""
     if language not in SUPPORTED_LANGUAGES:
         raise GenerationError(f"Unsupported language {language}")
     if output_language not in OUTPUT_LANGUAGES:
@@ -210,8 +236,10 @@ def generate(title, transcript, language, output_language='zh', api_key=None, on
     texts = [item.get('transcript', '') for item in transcript]
 
     def overview_call():
-        return _chat(api_key, overview_prompt, json.dumps(
+        content, billed = _chat(api_key, overview_prompt, json.dumps(
             {"title": title, "lines": list(enumerate(texts))}, ensure_ascii=False, separators=(',', ':')))
+        cleaned = _clean_overview(content, texts)
+        return moderation.cleared_parts(cleaned, check, ('summary',)) if check else cleaned, billed
 
     def batch_call(start):
         chunk = [{"i": start + j, "text": t} for j, t in enumerate(texts[start:start + BATCH])]
@@ -219,7 +247,14 @@ def generate(title, transcript, language, output_language='zh', api_key=None, on
             for item in chunk:
                 item["candidates"] = en_candidates(item["text"])
         context = texts[max(0, start - 2):start] + ["…"] + texts[start + BATCH:start + BATCH + 2]
-        return _chat(api_key, sentence_prompt, json.dumps({"context": context, "sentences": chunk}, ensure_ascii=False))
+        content, billed = _chat(api_key, sentence_prompt,
+                                json.dumps({"context": context, "sentences": chunk}, ensure_ascii=False))
+        items = content.get('items') if isinstance(content, dict) else None
+        if not isinstance(items, list):
+            raise GenerationError("Sentence response has no items")
+        # Process each line once. A malformed batch cannot overwrite another batch's rows.
+        cleaned = _clean_sentences(items, len(chunk), language, texts, start)
+        return _shown_sentences(cleaned, check) if check else cleaned, billed
 
     overview = None
     sentences = [None] * len(texts)
@@ -232,14 +267,9 @@ def generate(title, transcript, language, output_language='zh', api_key=None, on
             content, billed = future.result()
             start = futures[future]
             if start is None:
-                overview = _clean_overview(content, texts)
+                overview = content
             else:
-                # Process each line once. A malformed batch cannot overwrite another batch's rows.
-                count = min(BATCH, len(texts) - start)
-                items = content.get('items') if isinstance(content, dict) else None
-                if not isinstance(items, list):
-                    raise GenerationError("Sentence response has no items")
-                sentences[start:start + count] = _clean_sentences(items, count, language, texts, start)
+                sentences[start:start + len(content)] = content
             for key in ('prompt_tokens', 'completion_tokens', 'prompt_cache_hit_tokens'):
                 usage[key] = usage.get(key, 0) + (billed.get(key) or 0)
             if on_progress:

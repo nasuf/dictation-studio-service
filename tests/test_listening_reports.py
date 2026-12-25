@@ -350,3 +350,23 @@ def test_fallback_cannot_claim_free_reports_in_other_languages(client_info,monke
     assert data['trialUsed'] and len(data['history'])==1
     assert data['history'][0]['language']=='en'
     assert data['failed']==['en']
+
+
+@pytest.mark.parametrize('comment', ['bad', 'down'])
+def test_a_report_without_a_cleared_comment_keeps_the_measured_feedback(client_info, sift, monkeypatch, comment):
+    from insights import listening_analysis as analysis, moderation
+    checked = []
+    original = moderation.screen_output
+
+    def screen_output(email, kind, items, reference):
+        checked.append(kind)
+        return original(email, kind, [comment], reference)
+    monkeypatch.setattr(moderation, 'screen_output', screen_output)
+    monkeypatch.setattr(analysis.generator, '_chat', lambda *a, **k: (
+        {'summary': '关注数量。', 'tips': ['重放原句。'],
+         'notes': [{'key': e['key'], 'note': '再听一遍。'} for e in json.loads(a[2])['focus']]}, {}))
+    seed(client_info)
+    client, headers, *_ = client_info
+    report_id = client.get(BASE, headers=headers).json['history'][0]['id']
+    content = client.get(f'{BASE}/{report_id}', headers=headers).json['content']
+    assert checked == ['listening_report'] and content['ai'] is False and '关注数量' not in str(content)

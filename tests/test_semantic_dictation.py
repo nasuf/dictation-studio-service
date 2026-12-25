@@ -554,7 +554,7 @@ def test_scoring_waits_for_the_check_and_keeps_its_record(env, sift, pg, monkeyp
     sent = [i['retelling'] for call in chat.scoring_calls for i in json.loads(call['user'])['items']]
     assert 'down now' not in sent and len(sent) == 4
     assert [a['index'] for a in body['answers'] if a['result'] is None] == [4]
-    row = pg.execute("select * from ai.checked_generations").fetchone()
+    row = pg.execute("select * from ai.checked_generations order by id").fetchone()
     assert row['kind'] == 'semantic_scores' and len(row['request_ids']) == 4
     cleared = {r['request_id'] for r in pg.execute("select request_id from ai.prompt_checks where action = 'allow'")}
     assert set(row['request_ids']) <= cleared
@@ -567,4 +567,74 @@ def test_the_overall_summary_is_checked_too(env, sift, pg, monkeypatch):
         _answer(client, headers, i, f'answer {i}')
     assert client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers).json['summary']['status'] == 'ready'
     kinds = [r['kind'] for r in pg.execute('select kind from ai.checked_generations order by id')]
-    assert kinds == ['semantic_scores', 'semantic_summary']
+    assert kinds == ['semantic_scores', 'semantic_scores_output', 'semantic_summary', 'semantic_summary_output']
+
+
+# The safety check of what the model writes
+
+def _writes(monkeypatch, feedback):
+    """A model whose feedback on a retelling is feedback(retelling)."""
+    chat = FakeChat()
+
+    def wrote(api_key, system, user):
+        parsed, usage = chat(api_key, system, user)
+        if 'items' in parsed:
+            texts = {i['i']: i['retelling'] for i in json.loads(user)['items']}
+            for item in parsed['items']:
+                item['feedback'] = feedback(texts[item['i']])
+        return parsed, usage
+    monkeypatch.setattr(semantic, '_chat', wrote)
+    return chat
+
+
+def test_only_refused_words_are_left_out_of_a_score(env, sift, pg, monkeypatch):
+    client, headers = env
+    _writes(monkeypatch, lambda text: 'bad words' if text == 'answer 2' else 'fine')
+    for i in range(5):
+        body = _answer(client, headers, i, f'answer {i}').json
+    assert [a['result']['feedback'] for a in body['answers']] == ['fine', 'fine', '', 'fine', 'fine']
+    assert body['answers'][2]['result']['score'] and len(body['answers'][2]['result']['points']) == 2
+    assert 'bad words' not in str(pg.execute('select result from ai.semantic_answers').fetchall())
+
+
+def test_incomplete_points_are_not_shared(env, sift, pg, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+
+    def wrote(*args):
+        parsed, usage = chat(*args)
+        parsed['items'][0]['points'][1]['text'] = 'bad'
+        return parsed, usage
+    monkeypatch.setattr(semantic, '_chat', wrote)
+    for i in range(5):
+        body = _answer(client, headers, i, f'answer {i}').json
+    assert [len(a['result']['points']) for a in body['answers']] == [1, 2, 2, 2, 2]
+    rows = pg.execute('select sentence_index from ai.semantic_points order by 1').fetchall()
+    assert [r['sentence_index'] for r in rows] == [1, 2, 3, 4]
+
+
+def test_a_retelling_held_for_review_is_told_too(env, sift):
+    client, headers = env
+    _answer(client, headers, 0, 'maybe')
+    assert _session(client, headers)['blocked'] == [0]
+
+
+def test_feedback_waits_when_its_check_is_down(env, sift, monkeypatch):
+    client, headers = env
+    _writes(monkeypatch, lambda text: 'down')
+    for i in range(5):
+        body = _answer(client, headers, i, f'answer {i}').json
+    assert body['blocked'] == [] and len(body['answers']) == 5
+    assert not any(a['result'] or a['scoring'] for a in body['answers'])
+
+
+def test_a_refused_summary_is_not_kept(env, sift, pg, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', lambda *a: ({'summary': 'bad', 'tips': []}, {})
+                        if a[1].startswith('You are a supportive') else chat(*a))
+    for i in range(5):
+        _answer(client, headers, i, f'answer {i}')
+    body = client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers).json
+    assert body['summary']['status'] == 'failed' and body['summary']['content'] is None
+    assert pg.execute('select count(*) as n from ai.coach_reports').fetchone()['n'] == 0

@@ -223,4 +223,22 @@ def test_typed_answers_are_checked_before_the_summary(env, resource_redis, sift,
     assert client.post(url, headers=headers, json={'wrong': [{**WRONG[0], 'correct': 'bad'}]}).status_code == 422
     assert not calls and client.get('/ai/dictation-summary-quota', headers=headers).json['used'] == 0
     assert client.post(url, headers=headers, json={'wrong': WRONG}).status_code == 200 and len(calls) == 1
-    assert pg.execute('select kind from ai.checked_generations').fetchone()['kind'] == 'dictation_summary'
+    kinds = [r['kind'] for r in pg.execute('select kind from ai.checked_generations order by id')]
+    assert kinds == ['dictation_summary', 'dictation_summary_output']
+
+
+def test_a_refused_tip_is_left_out(env, resource_redis, sift, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    monkeypatch.setattr(summary, '_chat', lambda *a: ({'summary': 'fine', 'tips': ['bad tip', 'good tip']}, {}))
+    reply = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
+    assert reply.json['tips'] == ['good tip'] and reply.json['summary'] == 'fine'
+
+
+def test_a_refused_summary_is_neither_shown_nor_counted(env, resource_redis, sift, monkeypatch):
+    client, headers = env
+    _add_video(resource_redis, CH, VID, level=3)
+    monkeypatch.setattr(summary, '_chat', lambda *a: ({'summary': 'bad', 'tips': []}, {}))
+    reply = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
+    assert (reply.status_code, reply.json['error']) == (422, 'content_blocked')
+    assert client.get('/ai/dictation-summary-quota', headers=headers).json['used'] == 0

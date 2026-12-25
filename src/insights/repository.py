@@ -115,6 +115,31 @@ def fail_generation(claim: Generation):
         conn.execute(f"update ai.video_insights set status = 'failed', updated_at = now() where {_OWNED}", claim)
 
 
+def ready_insights():
+    """Every finished insight, for jobs/check_saved_insights.py."""
+    with db.connection() as conn:
+        return conn.execute("select * from ai.video_insights where status = 'ready' order by channel_id, video_id").fetchall()
+
+
+_UNCHANGED = ("channel_id = %(channel_id)s and video_id = %(video_id)s and output_language = %(output_language)s "
+              "and transcript_hash = %(transcript_hash)s and status = 'ready' and updated_at = %(updated_at)s")
+
+
+def replace_ready(row, overview, sentences):
+    """Change a finished insight, unless it was written again since it was read."""
+    with db.connection() as conn:
+        conn.execute(f"update ai.video_insights set overview = %(new_overview)s, sentences = %(new_sentences)s "
+                     f"where {_UNCHANGED}", {**row, 'new_overview': _json(overview), 'new_sentences': Jsonb(sentences),
+                                             'overview': None, 'sentences': None, 'usage': None})
+
+
+def discard_ready(row):
+    """Hide a finished insight; the next learner to open the video starts a new one."""
+    with db.connection() as conn:
+        conn.execute(f"update ai.video_insights set status = 'failed', overview = null, sentences = '[]', "
+                     f"updated_at = now() where {_UNCHANGED}", {**row, 'overview': None, 'sentences': None, 'usage': None})
+
+
 def count_generations_since(period):
     """Generations started in the last `period` (a timedelta), across every video and language."""
     with db.connection() as conn:

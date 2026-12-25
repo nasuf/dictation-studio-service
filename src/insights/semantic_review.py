@@ -259,7 +259,7 @@ def submit(email: str, report_id: int, data: dict) -> dict:
                 )
                 moderation.require_clear(email, 'retelling', [text], f'retry:{ticket}', patient=True)
                 results, _ = semantic.score_retellings(item, report['language'], language, review=True)
-                grade = results.get(idx)
+                grade = semantic_service.shown_results(email, 'retelling', results, f'retry:{ticket}').get(idx)
             except Exception as exc:
                 log.warning('Semantic practice unavailable: %s', type(exc).__name__)
             finally:

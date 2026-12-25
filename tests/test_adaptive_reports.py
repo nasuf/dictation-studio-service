@@ -437,3 +437,20 @@ def test_a_blocked_retry_is_refused_and_uncleared_ones_are_not_graded(demo, pg, 
     down = submit(demo, url, task, 'down now').json
     assert down['status'] == 'failed' and down['attemptsLeft'] == 2 and not chat.calls
     assert submit(demo, url, task, 'a good retelling').json['status'] == 'ready' and len(chat.calls) == 1
+
+
+def test_a_retry_is_graded_without_refused_feedback(demo, pg, sift, monkeypatch):
+    c, h, r, _ = demo
+    scored(pg, r)
+    _, url, _ = current(demo)
+    task = c.post(url + '/clips', headers=h, json={'day': 1}).json['items'][0]
+    chat = FakeChat()
+
+    def wrote(*args, **kwargs):
+        parsed, usage = chat(*args)
+        for item in parsed['items']:
+            item['feedback'] = 'bad'
+        return parsed, usage
+    monkeypatch.setattr(semantic, '_chat', wrote)
+    reply = submit(demo, url, task, 'a good retelling').json
+    assert reply['status'] == 'ready' and reply['result']['feedback'] == '' and reply['result']['score']

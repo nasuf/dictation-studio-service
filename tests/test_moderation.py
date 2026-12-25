@@ -70,3 +70,33 @@ def test_generations_keep_the_checks_that_cleared_them(sift, pg):
     with pytest.raises(ContentError) as error:
         moderation.require_clear(TEST_EMAIL, 'k', ['bad'], 'ref-2')
     assert (error.value.message, error.value.status) == ('content_blocked', 422)
+
+
+def test_model_output_is_checked_piece_by_piece(sift, pg):
+    pieces = [{'summary': 'one', 'tips': ['two']}, ['bad'], 'three']
+    assert moderation.screen_output('', 'insights', pieces, 'ch/v') == [True, False, True]
+    assert sift[0]['prompt'] == 'one\ntwo\nbad\nthree'
+    row = pg.execute('select * from ai.checked_generations').fetchone()
+    assert (row['kind'], row['reference'], len(row['request_ids'])) == ('insights_output', 'ch/v', 2)
+    with pytest.raises(ContentError) as error:
+        moderation.screen_output('', 'insights', ['fine', 'down'], 'ch/v')
+    assert error.value.message == 'content_check_unavailable'
+
+
+def test_only_the_refused_parts_of_an_output_are_left_out(sift):
+    value = {'summary': 'one', 'tips': ['two', 'bad'], 'words': [{'word': 'bad'}, {'word': 'x', 'n': 1}],
+             'note': 'maybe', 'level': {'reason': 'bad'}, 'count': 3}
+    assert moderation.clear_output(TEST_EMAIL, 'k', value, 'ref', ('summary',)) == {
+        'summary': 'one', 'tips': ['two'], 'words': [{'word': 'x', 'n': 1}], 'note': '', 'count': 3}
+    sift.clear()
+    fine = {'summary': 'fine', 'tips': []}
+    assert moderation.clear_output(TEST_EMAIL, 'k', fine, 'ref') is fine and len(sift) == 1
+    with pytest.raises(ContentError) as error:
+        moderation.clear_output(TEST_EMAIL, 'k', {'summary': 'bad', 'tips': ['two']}, 'ref', ('summary',))
+    assert error.value.message == 'content_blocked'
+
+
+def test_a_verdict_of_review_is_a_refusal(sift):
+    with pytest.raises(ContentError) as error:
+        moderation.refuse_blocked(TEST_EMAIL, 'k', ['fine', 'maybe'])
+    assert (error.value.message, error.value.status) == ('content_blocked', 422)

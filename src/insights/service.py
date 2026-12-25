@@ -62,12 +62,19 @@ def _spawn(work):
     threading.Thread(target=work, daemon=True, name='insight-generation').start()
 
 
+def output_check(row):
+    """The check of the model's output for one version of a video's insights, shared by all learners."""
+    reference = '/'.join(row[key] for key in ('channel_id', 'video_id', 'output_language', 'transcript_hash'))
+    return lambda items: moderation.screen_output('', 'insights', items, reference)
+
+
 def generate_claimed(claim: repository.Generation, title, transcript, language):
     """Run one claimed version, whether requested by a learner or the explicit batch job."""
     try:
         result = generator.generate(
             title, transcript, language, claim.output_language,
-            on_progress=lambda overview, sentences: repository.save_progress(claim, overview, sentences))
+            on_progress=lambda overview, sentences: repository.save_progress(claim, overview, sentences),
+            check=output_check(claim._asdict()))
         saved = repository.finish_generation(claim, result['model'], result['overview'], result['sentences'],
                                              result['usage'])
     except Exception:
@@ -329,6 +336,7 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
             result = summary.generate_dictation_summary(title, coach.level_of(video), wrong, weak_points, ui_language,
                                                         evidence=evidence, **mistakes)
             content = {key: result[key] for key in ('summary', 'tips', 'encouragement', 'coaching')}
+            content = moderation.clear_output(email, SUMMARY_KIND, content, fingerprint, ('summary',))
             if not coach_repository.finish(email, fingerprint, channel_id, video_id, title, ui_language, content, lease):
                 raise ContentError("Report in progress", 409)
             return content

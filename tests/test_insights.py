@@ -41,7 +41,7 @@ def generated(monkeypatch):
     """Generation runs inline with a fake model; returns the (title, sentence count, language, output) calls."""
     calls = []
 
-    def fake_generate(title, transcript, language, output_language='zh', api_key=None, on_progress=None):
+    def fake_generate(title, transcript, language, output_language='zh', api_key=None, on_progress=None, check=None):
         calls.append((title, len(transcript), language, output_language))
         if on_progress:
             on_progress(None, [None] * len(transcript))
@@ -130,6 +130,39 @@ def test_generate_sends_candidates_and_merges_batches(monkeypatch):
     assert len(batch_bodies) == 2
     assert batch_bodies[0]['sentences'][0]['candidates'] == ['photosynthesis']
     assert batch_bodies[1]['context'][:2] == [t['transcript'] for t in TRANSCRIPT[8:10]]
+
+
+def _writing_chat(monkeypatch, overview='概要', bad=()):
+    """A model that writes "bad" about the sentences in bad."""
+    def chat(api_key, system, user):
+        if system is generator.EN_OVERVIEW_PROMPT:
+            return {**_overview(), 'summary': overview}, {}
+        return {'items': [{'i': s['i'], 'translation': 'bad' if s['i'] in bad else f"第 {s['i']} 句", 'words': [],
+                           'note': 'bad' if s['i'] == 4 else 'ok'} for s in json.loads(user)['sentences']]}, {}
+    monkeypatch.setattr(generator, '_chat', chat)
+
+
+def test_refused_output_never_reaches_a_learner(monkeypatch, sift):
+    from insights import moderation
+    from content.errors import ContentError
+
+    def check(items):
+        return moderation.screen_output('', 'insights', items, 'ch/v')
+
+    shown = []
+    _writing_chat(monkeypatch, bad={3, 11})
+    result = generator.generate('V', TRANSCRIPT, 'en', api_key='k', check=check,
+                                on_progress=lambda overview, sentences: shown.append(str(sentences)))
+    assert [i for i, s in enumerate(result['sentences']) if s is None] == [3, 11]
+    assert (result['sentences'][4]['translation'], result['sentences'][4]['note']) == ('第 4 句', '')
+    assert result['sentences'][5]['note'] == 'ok' and not any('bad' in s for s in shown)
+    _writing_chat(monkeypatch, overview='bad')
+    with pytest.raises(ContentError):
+        generator.generate('V', TRANSCRIPT, 'en', api_key='k', check=check)
+    # No verdict: the guide isn't saved with holes, it is generated again later
+    _writing_chat(monkeypatch, overview='down')
+    with pytest.raises(ContentError):
+        generator.generate('V', TRANSCRIPT, 'en', api_key='k', check=check)
 
 
 def test_chat_turns_thinking_off(monkeypatch):
@@ -230,7 +263,7 @@ def test_a_running_generation_is_shared_not_started_again(env, generated, monkey
 def test_generation_shows_partial_results(env, monkeypatch):
     client, user, _ = env
 
-    def partial(title, transcript, language, output_language='zh', api_key=None, on_progress=None):
+    def partial(title, transcript, language, output_language='zh', api_key=None, on_progress=None, check=None):
         on_progress(_overview(), _sentences(4) + [None] * (len(transcript) - 4))
         body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
         assert body['status'] == 'generating' and body['overview'] is None
@@ -636,7 +669,7 @@ def test_glossary_batch_selection_matches_read_only_resolution(env, resource_red
 def test_job_skips_generated_videos_and_regenerates_after_an_edit(env, resource_redis, monkeypatch):
     generated = []
 
-    def fake_generate(title, transcript, language, output_language='zh', on_progress=None):
+    def fake_generate(title, transcript, language, output_language='zh', on_progress=None, check=None):
         generated.append((title, len(transcript), language, output_language))
         return {'overview': _overview(), 'sentences': _sentences(len(transcript)), 'usage': {}, 'model': 'm'}
 
@@ -722,3 +755,30 @@ def test_browsing_never_buys_generation_and_unready_unlock_does_not_spend_trial(
     assert len(generated) == 1
     assert client.post(url + '/unlock-overview', headers=user).json['access']['overview']['used'] == 1
     assert len(generated) == 1
+
+
+def test_saved_insights_are_checked_afterwards(env, sift, pg):
+    from jobs import check_saved_insights
+    version = transcript_hash(json.dumps(TRANSCRIPT))
+    sentences = _sentences(3)
+    repository.save_insight(CH, VID, version, 'en', 'm', _overview(), sentences, {})
+    dirty = [{**sentences[0], 'note': 'bad'}, {**sentences[1], 'translation': 'bad'}, sentences[2], None]
+    repository.save_insight(CH, 'dirty', version, 'en', 'm', _overview(), dirty, {})
+    repository.save_insight(CH, 'refused', version, 'en', 'm', {**_overview(), 'summary': 'bad'}, sentences, {})
+    before = pg.execute('select * from ai.video_insights order by video_id').fetchall()
+    assert check_saved_insights.main([]) == 0
+    assert pg.execute('select * from ai.video_insights order by video_id').fetchall() == before
+    assert check_saved_insights.main(['--apply']) == 0
+    assert repository.get_insight(CH, VID, 'zh', version)['sentences'] == sentences
+    assert repository.get_insight(CH, 'dirty', 'zh', version)['sentences'] == [
+        {**sentences[0], 'note': ''}, None, sentences[2], None]
+    gone = repository.get_insight(CH, 'refused', 'zh', version)
+    assert (gone['status'], gone['overview'], gone['sentences']) == ('failed', None, [])
+
+
+def test_saved_insights_wait_when_the_check_is_down(env, sift):
+    from jobs import check_saved_insights
+    version = transcript_hash(json.dumps(TRANSCRIPT))
+    repository.save_insight(CH, VID, version, 'en', 'm', _overview(), [{'translation': 'down', 'words': []}], {})
+    assert check_saved_insights.main(['--apply']) == 1
+    assert repository.get_insight(CH, VID, 'zh', version)['sentences'][0]['translation'] == 'down'

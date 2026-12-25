@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from content.errors import ContentError
-from insights import coach, listening_analysis as analysis, listening_repository as repo
+from insights import coach, listening_analysis as analysis, listening_repository as repo, moderation
 from insights import listening_history, semantic_skills, semantic_review
 from payments import entitlements
 from users import explanation_language, repository as users
@@ -25,6 +25,22 @@ def _spawn(fn):
     threading.Thread(target=fn, daemon=True, name='listening-review').start()
 
 
+def _written_report(job: dict, measured: dict) -> dict:
+    """The report with the model's comment, or only the measured feedback when the safety check refuses it."""
+    language = job['explanation_language']
+    content = analysis.summarize(measured, language, use_ai=job['use_ai'])
+    if not content['ai']:
+        return content
+    notes = [f.get('note') for view in content['views'].values() for f in view['focus']]
+    try:
+        cleared = all(moderation.screen_output(job['email'], 'listening_report',
+                                               [[content['summary'], content['tips'], notes]], str(job['id'])))
+    except ContentError as exc:
+        log.warning("Listening report %s wasn't checked: %s", job['id'], exc.message)
+        cleared = False
+    return content if cleared else analysis.summarize(measured, language, use_ai=False)
+
+
 def _generate(job: dict) -> None:
     """Network I/O happens outside SQL connections. Only the owner can commit."""
     content = None
@@ -38,7 +54,7 @@ def _generate(job: dict) -> None:
             raise ValueError('Incomplete snapshot')
         if not repo.owns(job):
             return
-        content = analysis.summarize(measured, job['explanation_language'], use_ai=job['use_ai'])
+        content = _written_report(job, measured)
     except Exception as exc:
         log.warning("Failed listening report %s (%s)", job['id'], type(exc).__name__)
     finally:

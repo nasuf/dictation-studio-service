@@ -147,14 +147,29 @@ def _new_points(claimed, known_points, results):
             for c in claimed if c['sentence_index'] in results and c['sentence_index'] not in known_points]
 
 
+def shown_results(email, kind, results, reference):
+    """{sentence_index: result} without the words of the model that the safety check refuses. The grades stay,
+    and so do the quotes of the subtitles, which aren't the model's."""
+    written = {i: {'feedback': r['feedback'], 'points': [p['text'] for p in r['points']]} for i, r in results.items()}
+    allowed = moderation.screen_output(email, kind, list(written.values()), reference) if written else []
+    shown = {}
+    for (i, result), ok in zip(results.items(), allowed):
+        if not ok:
+            kept = moderation.clear_output(email, kind, written[i], reference)
+            result = {**result, 'feedback': kept['feedback'],
+                      'points': [p for p in result['points'] if p['text'] in kept['points']]}
+        shown[i] = result
+    return shown
+
+
 def _grade(email, channel_id, video_id, claimed, sentences, video_language, explanation_language):
-    """{sentence_index: result} from the model for the claimed answers ({} if the call failed). An answer the
-    safety check doesn't clear is left out, so it stays without a score. A sentence
+    """{sentence_index: result} from the model for the claimed answers ({} if the call failed). An answer is
+    left out, so it stays without a score, when the safety check doesn't clear it. A sentence
     already scored for anyone keeps its meaning points, so the model only grades them instead of writing
     them again; the points it works out for a new sentence are stored for the next learner."""
     verdicts = moderation.screen(email, 'retelling', [c['retelling'] for c in claimed], patient=True)
     for c, verdict in zip(claimed, verdicts):
-        if verdict.action == 'block':
+        if verdict.refused:
             repository.finish_check(email, channel_id, video_id, c['sentence_index'], c['retelling'], True)
     claimed = [c for c, verdict in zip(claimed, verdicts) if verdict.allowed]
     if not claimed:
@@ -163,16 +178,19 @@ def _grade(email, channel_id, video_id, claimed, sentences, video_language, expl
     known_points = repository.get_points(channel_id, video_id, explanation_language,
                                          {c['sentence_index']: c['original'] for c in claimed})
     try:
-        results, usage = semantic.score_retellings(_items(claimed, sentences, known_points), video_language,
-                                                   explanation_language)
-    except GenerationError as e:
+        graded, usage = semantic.score_retellings(_items(claimed, sentences, known_points), video_language,
+                                                  explanation_language)
+        results = shown_results(email, 'semantic_scores', graded, f'{channel_id}/{video_id}')
+    except (GenerationError, ContentError) as e:
         logger.error(f"Semantic scoring failed for {channel_id}/{video_id}: {e}")
         return {}
     logger.info(f"Semantic scoring of {channel_id}/{video_id}: {len(results)}/{len(claimed)} scored, "
                 f"{len(known_points)} with known points, usage {usage}")
+    # The next learner is graded on all the points of a sentence or on none
+    complete = {i: r for i, r in results.items() if len(r['points']) == len(graded[i]['points'])}
     try:
         repository.save_points(channel_id, video_id, explanation_language,
-                               _new_points(claimed, known_points, results))
+                               _new_points(claimed, known_points, complete))
     except Exception as e:
         logger.error(f"Saving semantic points failed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
     return results
@@ -263,7 +281,7 @@ def _check_in_background(email, channel_id, video_id, index, retelling):
     def work():
         blocked = False
         try:
-            blocked = moderation.screen(email, 'retelling', [retelling])[0].action == 'block'
+            blocked = moderation.screen(email, 'retelling', [retelling])[0].refused
         except Exception as e:
             logger.error(f"Safety check crashed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
         repository.finish_check(email, channel_id, video_id, index, retelling, blocked)
@@ -346,6 +364,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
                                          patient=True)
                 summary, _ = semantic.generate_summary(title, _level(video), scored, len(sentences),
                                                         video_language, explanation_language)
+                summary = moderation.clear_output(email, 'semantic_summary', summary, fingerprint, ('summary',))
             repository.save_summary(email, channel_id, video_id, started_at, summary, len(scored),
                                     explanation_language, title, fingerprint)
         except Exception as e:
