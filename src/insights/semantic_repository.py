@@ -1,4 +1,5 @@
-"""Postgres access for semantic dictation (ai.semantic_sessions and ai.semantic_answers, migrations 008 and 012).
+"""Postgres access for semantic dictation (ai.semantic_sessions and ai.semantic_answers, migrations 008, 012
+and 019).
 
 Scoring claims the unscored answers first (scoring_since), so two runs never score the same answer; its
 results only land while the answer still holds the retelling it scored. The overall summary is claimed
@@ -15,6 +16,8 @@ from core import db
 # A claim older than this was interrupted (deploy, crash, timeout) and the answer may be claimed again
 STALE_CLAIM = timedelta(minutes=5)
 STALE_SUMMARY = timedelta(minutes=12)
+# A safety check started longer ago won't report anymore (it gives up after five seconds)
+STALE_CHECK = timedelta(seconds=15)
 
 _KEY = "email = %(email)s and channel_id = %(channel)s and video_id = %(video)s"
 
@@ -43,19 +46,23 @@ def get_answers(email, channel_id, video_id):
     """Every answer of the session, in sentence order."""
     with db.connection() as conn:
         return conn.execute(f"""select sentence_index, original, retelling, attempts, result, paired_score, paired_snapshot,
-                                       scoring_since is not null and scoring_since >= now() - %(stale)s as scoring
+                                       scoring_since is not null and scoring_since >= now() - %(stale)s as scoring,
+                                       check_state is not distinct from 'blocked' as blocked,
+                                       check_state is not distinct from 'checking' and result is null
+                                           and answered_at >= now() - %(stale_check)s as checking
                                 from ai.semantic_answers where {_KEY} order by sentence_index""",
-                            _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchall()
+                            _key(email, channel_id, video_id, stale=STALE_CLAIM, stale_check=STALE_CHECK)).fetchall()
 
 
 def save_answer(email, channel_id, video_id, index, original, retelling, max_attempts, language=None, *,
-                transcript_hash: str):
+                transcript_hash: str, check: bool = False):
     """Store (or replace) the retelling of one sentence; a replaced one is scored again.
     Returns the attempt number, or None when a scored sentence was answered max_attempts times already.
     Replacing an answer not yet scored (or claimed for scoring) costs no attempt, and an unchanged
-    retelling keeps its score and attempt count."""
+    retelling keeps its score and attempt count. check: its safety check is about to run (see finish_check)."""
     params = _key(email, channel_id, video_id, index=index, original=original, retelling=retelling,
-                  max=max_attempts, language=language, version=transcript_hash)
+                  max=max_attempts, language=language, version=transcript_hash,
+                  check='checking' if check else None)
     with db.connection() as conn, conn.transaction():
         conn.execute("""insert into ai.semantic_sessions (email, channel_id, video_id, transcript_hash)
                         values (%(email)s, %(channel)s, %(video)s, %(version)s) on conflict do nothing""", params)
@@ -63,12 +70,13 @@ def save_answer(email, channel_id, video_id, index, original, retelling, max_att
         # answer created the session for a different transcript version.
         row = conn.execute(f"""
             insert into ai.semantic_answers (email, channel_id, video_id, sentence_index, original, retelling,
-                                             explanation_language)
-            select email, channel_id, video_id, %(index)s, %(original)s, %(retelling)s, %(language)s
+                                             explanation_language, check_state)
+            select email, channel_id, video_id, %(index)s, %(original)s, %(retelling)s, %(language)s, %(check)s
               from ai.semantic_sessions where {_KEY} and (transcript_hash is null or transcript_hash = %(version)s)
             on conflict (email, channel_id, video_id, sentence_index) do update set
                 retelling = excluded.retelling,
                 explanation_language = excluded.explanation_language,
+                check_state = excluded.check_state,
                 attempts = ai.semantic_answers.attempts
                            + (ai.semantic_answers.result is not null or ai.semantic_answers.scoring_since is not null)::int,
                 paired_snapshot = case when ai.semantic_answers.paired_score is not null
@@ -79,7 +87,8 @@ def save_answer(email, channel_id, video_id, index, original, retelling, max_att
                 paired_score = null, result = null, scoring_since = null, answered_at = now(), scored_at = null
             where ai.semantic_answers.retelling is distinct from excluded.retelling
               and ai.semantic_answers.original = excluded.original
-              and (ai.semantic_answers.paired_score is null or ai.semantic_answers.result is not null)
+              and (ai.semantic_answers.paired_score is null or ai.semantic_answers.result is not null
+                   or ai.semantic_answers.check_state = 'blocked')
               and (ai.semantic_answers.attempts < %(max)s
                    or (ai.semantic_answers.result is null and ai.semantic_answers.scoring_since is null))
             returning attempts""", params).fetchone()
@@ -96,11 +105,20 @@ def save_answer(email, channel_id, video_id, index, original, retelling, max_att
         return current['attempts'] if current['retelling'] == retelling else None
 
 
+def finish_check(email, channel_id, video_id, index, retelling, blocked):
+    """Keep what the safety check said of this retelling, unless it was replaced since."""
+    with db.connection() as conn:
+        conn.execute(f"""update ai.semantic_answers set check_state = case when %(blocked)s then 'blocked' end
+                         where {_KEY} and sentence_index = %(index)s and retelling = %(retelling)s
+                           and result is null and (%(blocked)s or check_state = 'checking')""",
+                     _key(email, channel_id, video_id, index=index, retelling=retelling, blocked=blocked))
+
+
 def count_pending(email, channel_id, video_id):
-    """Unscored answers no live run has claimed."""
+    """Unscored answers no live run has claimed, without those the safety check blocked."""
     with db.connection() as conn:
         row = conn.execute(f"""select count(*) as n from ai.semantic_answers
-                                where {_KEY} and result is null
+                                where {_KEY} and result is null and check_state is distinct from 'blocked'
                                   and (scoring_since is null or scoring_since < now() - %(stale)s)""",
                             _key(email, channel_id, video_id, stale=STALE_CLAIM)).fetchone()
         assert row is not None
@@ -108,17 +126,18 @@ def count_pending(email, channel_id, video_id):
 
 
 def claim_pending(email, channel_id, video_id, limit):
-    """Claim up to `limit` unscored answers (the earliest sentences first) that no live request holds."""
+    """Claim up to `limit` unscored answers (the earliest sentences first) that no live request holds.
+    The scoring checks them itself, so a check still running needn't be waited for."""
     with db.connection() as conn:
         # Materialized, so the limit holds: a subquery in the where clause may be run more than once
         return conn.execute(f"""
             with picked as materialized (
                 select sentence_index from ai.semantic_answers
-                where {_KEY} and result is null
+                where {_KEY} and result is null and check_state is distinct from 'blocked'
                   and (scoring_since is null or scoring_since < now() - %(stale)s)
                 order by paired_score is null, sentence_index limit %(limit)s
                 for update skip locked)
-            update ai.semantic_answers a set scoring_since = now() from picked
+            update ai.semantic_answers a set scoring_since = now(), check_state = null from picked
             where a.email = %(email)s and a.channel_id = %(channel)s and a.video_id = %(video)s
               and a.sentence_index = picked.sentence_index
             returning a.sentence_index, a.original, a.retelling, a.attempts, a.scoring_since, a.paired_score""",
@@ -297,6 +316,7 @@ def allow_retry(email: str, channel: str, video: str) -> bool:
             update ai.semantic_sessions set joint_retry_at=now() where {_KEY}
             and (joint_retry_at is null or joint_retry_at < now()-interval '1 minute')
             and exists(select 1 from ai.semantic_answers where {_KEY} and paired_score is not null
-                       and result is null and (scoring_since is null or scoring_since < now() - %(stale)s))
+                       and result is null and check_state is distinct from 'blocked'
+                       and (scoring_since is null or scoring_since < now() - %(stale)s))
             returning 1""", _key(email, channel, video, stale=STALE_CLAIM)).fetchone()
     return row is not None

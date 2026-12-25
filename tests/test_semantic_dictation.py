@@ -471,14 +471,76 @@ def test_a_retelling_already_scored_for_the_sentence_is_not_sent_again(env, redi
 
 # The safety check of the retellings (insights/moderation.py)
 
-def test_a_blocked_retelling_is_refused_before_it_is_kept(env, sift, pg, monkeypatch):
+def _session(client, headers):
+    return client.get(f'/ai/semantic/{CH}/v1', headers=headers).json
+
+
+def test_saving_does_not_wait_for_the_check(env, sift, monkeypatch):
+    client, headers = env
+    jobs = []
+    monkeypatch.setattr(semantic_service, '_spawn', jobs.append)
+    reply = _answer(client, headers, 0, 'something bad')
+    assert reply.status_code == 200 and not sift
+    assert reply.json['answers'][0]['checking'] and reply.json['blocked'] == []
+    jobs.pop()()
+    body = _session(client, headers)
+    assert body['answers'] == [] and body['blocked'] == [0]
+    # Rewritten: an answer again, with no attempt spent
+    body = _answer(client, headers, 0, 'something else').json
+    assert body['blocked'] == [] and (body['answers'][0]['checking'], body['answers'][0]['attempts']) == (True, 1)
+    jobs.pop()()
+    assert _session(client, headers)['answers'][0]['checking'] is False
+
+
+def test_a_late_verdict_does_not_touch_a_newer_retelling(env, sift, monkeypatch):
+    client, headers = env
+    jobs = []
+    monkeypatch.setattr(semantic_service, '_spawn', jobs.append)
+    _answer(client, headers, 0, 'something bad')
+    _answer(client, headers, 0, 'something else')
+    jobs[0]()
+    body = _session(client, headers)
+    assert body['blocked'] == [] and body['answers'][0]['checking']
+
+
+def test_a_check_that_is_down_leaves_the_answer_to_the_scoring(env, sift):
+    client, headers = env
+    _answer(client, headers, 0, 'down now')
+    body = _session(client, headers)
+    assert body['blocked'] == [] and body['answers'][0]['checking'] is False
+
+
+def test_a_lost_check_is_not_waited_for(env, sift, pg, monkeypatch):
+    client, headers = env
+    monkeypatch.setattr(semantic_service, '_spawn', lambda work: None)
+    assert _answer(client, headers, 0).json['answers'][0]['checking']
+    pg.execute("update ai.semantic_answers set answered_at = now() - interval '16 seconds'")
+    assert _session(client, headers)['answers'][0]['checking'] is False
+
+
+def test_blocked_answers_are_never_scored_nor_in_the_way(env, sift, monkeypatch):
     client, headers = env
     chat = FakeChat()
     monkeypatch.setattr(semantic, '_chat', chat)
-    reply = _answer(client, headers, 0, 'something bad')
-    assert (reply.status_code, reply.json['error']) == (422, 'content_blocked')
-    assert pg.execute('select count(*) as n from ai.semantic_answers').fetchone()['n'] == 0
-    assert _answer(client, headers, 0, 'something else').status_code == 200 and not chat.calls
+    # The first is blocked after it was saved, the last by the scoring that claimed it at once
+    for i, text in enumerate(['bad one', 'a', 'b', 'c', 'd', 'bad two', 'e']):
+        _answer(client, headers, i, text)
+    body = _session(client, headers)
+    assert body['blocked'] == [0, 5]
+    body = client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers).json
+    assert body['summary']['status'] == 'ready' and body['summary']['scored'] == 5
+    assert not any('bad' in call['user'] for call in chat.calls)
+
+
+def test_a_retelling_blocked_by_the_scoring_is_told_too(env, sift, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    for i in range(4):
+        _answer(client, headers, i, f'answer {i}')
+    body = _answer(client, headers, 4, 'bad now').json
+    assert body['blocked'] == [4] and all(a['result'] for a in body['answers'])
+    assert not any('bad' in call['user'] for call in chat.calls)
 
 
 def test_scoring_waits_for_the_check_and_keeps_its_record(env, sift, pg, monkeypatch):

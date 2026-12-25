@@ -17,6 +17,7 @@ from content import repository as content_repository
 from content.errors import ContentError
 from content.transcript_versions import for_learner
 from content.difficulty import transcript_hash
+from core import waffo
 from insights import coach, coach_repository, moderation, semantic, semantic_repository as repository
 from users import explanation_language as explanations
 from insights.generator import GenerationError
@@ -74,6 +75,11 @@ def _checked_answers(email, channel_id, video_id, sentences):
     return answers
 
 
+def _usable_answers(email, channel_id, video_id):
+    """The answers without those the safety check blocked."""
+    return [a for a in repository.get_answers(email, channel_id, video_id) if not a['blocked']]
+
+
 def _level(video):
     try:
         grade = json.loads(video.get('difficulty') or 'null')
@@ -94,7 +100,8 @@ def _summary_needed(total):
 
 
 def get_session(email, channel_id, video_id, *, joint_view=False):
-    """{answers: [{index, retelling, attempts, result, scoring}], summary, quota, total, summaryFrom}."""
+    """{answers: [{index, retelling, attempts, result, scoring, checking}], blocked, summary, quota, total,
+    summaryFrom}. blocked: the sentences whose retelling the safety check refused; they count as not answered."""
     video, sentences, _, session = _video(email, channel_id, video_id)
     answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
     summary = None
@@ -108,8 +115,9 @@ def get_session(email, channel_id, video_id, *, joint_view=False):
         'transcriptVersion': transcript_hash(video.get('transcript') or '[]'),
         'answers': [{'index': a['sentence_index'], 'retelling': a['retelling'], 'attempts': a['attempts'],
                      'result': a['result'], 'pairedScore': a['paired_score'],
-                     'scoring': bool(a['scoring']) and a['result'] is None,
-                     **((a['paired_snapshot'] or {}) if joint_view else {})} for a in answers],
+                     'scoring': bool(a['scoring']) and a['result'] is None, 'checking': a['checking'],
+                     **((a['paired_snapshot'] or {}) if joint_view else {})} for a in answers if not a['blocked']],
+        'blocked': [a['sentence_index'] for a in answers if a['blocked']],
         'summary': summary,
         'quota': _quota(email, session),
         'total': len(sentences),
@@ -145,6 +153,9 @@ def _grade(email, channel_id, video_id, claimed, sentences, video_language, expl
     already scored for anyone keeps its meaning points, so the model only grades them instead of writing
     them again; the points it works out for a new sentence are stored for the next learner."""
     verdicts = moderation.screen(email, 'retelling', [c['retelling'] for c in claimed], patient=True)
+    for c, verdict in zip(claimed, verdicts):
+        if verdict.action == 'block':
+            repository.finish_check(email, channel_id, video_id, c['sentence_index'], c['retelling'], True)
     claimed = [c for c, verdict in zip(claimed, verdicts) if verdict.allowed]
     if not claimed:
         return {}
@@ -246,8 +257,22 @@ def _score_in_background(email, channel_id, video_id, sentences, video_language,
     _spawn(work)
 
 
+def _check_in_background(email, channel_id, video_id, index, retelling):
+    """Off the request, as the check takes a second or more. One that is down is left to the scoring, which
+    never sends the model a text that isn't cleared."""
+    def work():
+        blocked = False
+        try:
+            blocked = moderation.screen(email, 'retelling', [retelling])[0].action == 'block'
+        except Exception as e:
+            logger.error(f"Safety check crashed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
+        repository.finish_check(email, channel_id, video_id, index, retelling, blocked)
+    _spawn(work)
+
+
 def save_answer(email, channel_id, video_id, index, retelling, explanation_language, expected=None):
-    """Store one retelling; once BATCH are waiting they are scored in the background. Returns the session."""
+    """Store one retelling; its safety check follows in the background, and once BATCH are waiting they are
+    scored there too. Returns the session."""
     video, sentences, video_language, session = _video(email, channel_id, video_id, expected=expected, saving=True)
     retelling = (retelling or '').strip()[:MAX_RETELLING]
     if not retelling:
@@ -259,13 +284,17 @@ def save_answer(email, channel_id, video_id, index, retelling, explanation_langu
     quota = _quota(email, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
-    moderation.refuse_blocked(email, 'retelling', [retelling])
     if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS,
-                              explanation_language, transcript_hash=transcript_hash(video['transcript'])) is None:
+                              explanation_language, transcript_hash=transcript_hash(video['transcript']),
+                              check=waffo.configured()) is None:
         raise SemanticInputError("This sentence was answered too many times")
     if repository.count_pending(email, channel_id, video_id) >= BATCH:
         _score_in_background(email, channel_id, video_id, sentences, video_language, explanation_language)
-    return get_session(email, channel_id, video_id)
+    result = get_session(email, channel_id, video_id)
+    # Not when it was claimed for scoring just now: that checks it
+    if any(a['index'] == index and a['checking'] for a in result['answers']):
+        _check_in_background(email, channel_id, video_id, index, retelling)
+    return result
 
 
 def request_summary(email, channel_id, video_id, explanation_language):
@@ -273,6 +302,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
     sentences were retold. A summary already written from the same scored sentences is kept."""
     video, sentences, video_language, session = _video(email, channel_id, video_id)
     answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
+    answers = [a for a in answers if not a['blocked']]
     if len(answers) < _summary_needed(len(sentences)):
         raise SemanticInputError("Retell at least half the sentences first")
     quota = _quota(email, session)
@@ -292,7 +322,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
             # summarize a partial set or send the same answers for a second round of grading.
             deadline = time.monotonic() + 55
             while True:
-                current = repository.get_answers(email, channel_id, video_id)
+                current = _usable_answers(email, channel_id, video_id)
                 if not any(a['scoring'] for a in current):
                     break
                 if time.monotonic() >= deadline:
@@ -300,7 +330,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
                 time.sleep(1.5)
             if any(a['result'] is None for a in current):
                 _score(email, channel_id, video_id, sentences, video_language, explanation_language, False)
-                current = repository.get_answers(email, channel_id, video_id)
+                current = _usable_answers(email, channel_id, video_id)
             if (not current or any(not a['result'] for a in current)
                     or (repository.get_session(email, channel_id, video_id) or {}).get('summary_started_at') != started_at):
                 raise GenerationError('Scoring incomplete or answers changed')
