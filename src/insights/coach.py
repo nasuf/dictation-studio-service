@@ -137,7 +137,7 @@ def clean_events(events: list, sentences: list[str]) -> list:
 def filters(args) -> tuple[str | None, int | None]:
     lang = args.get('language') or None
     level = args.get('level') or None
-    if (lang and lang not in ('en', 'zh', 'ja', 'ko')) or (level and level not in ('1','2','3','4','5')):
+    if (lang and lang not in ('en', 'zh', 'ja', 'ko', 'de', 'es', 'fr')) or (level and level not in ('1','2','3','4','5')):
         raise ContentError('Invalid practice filter', 400)
     return lang, int(level) if level else None
 

@@ -282,6 +282,9 @@ def test_review_uses_single_explicit_call_and_checks_categories(monkeypatch):
         ('ja', '雨の場合はバスが出ません。', '場合'),
         ('ko', '만약 비가 오면 못 가요.', '만약'),
         ('zh', '如果下雨就不去了。', '如果'),
+        ('de', 'Wenn es regnet, gehen wir nicht.', 'Wenn'),
+        ('es', 'Si llueve, no vamos.', 'Si'),
+        ('fr', "S'il pleut, on n'y va pas.", "S'il"),
     ],
 )
 @pytest.mark.parametrize('language', ['en', 'zh', 'zhTraditional', 'ko', 'ja'])

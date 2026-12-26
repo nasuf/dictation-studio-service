@@ -12,7 +12,8 @@ from insights.guide import occurrence
 from insights.summary import OUTPUT_LANGUAGES, _wording
 from insights.semantic_skills import point_category
 
-VIDEO_LANGUAGES = {'en': 'English', 'ja': 'Japanese', 'ko': 'Korean', 'zh': 'Chinese'}
+VIDEO_LANGUAGES = {'en': 'English', 'ja': 'Japanese', 'ko': 'Korean', 'zh': 'Chinese',
+                   'de': 'German', 'es': 'Spanish', 'fr': 'French'}
 POINT_STATUSES = ('covered', 'partial', 'missed', 'wrong')
 MAX_POINTS = 5
 # The 0-100 score: main idea weighs most; a misunderstanding caps it however much else was right

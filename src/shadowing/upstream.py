@@ -12,7 +12,7 @@ import uuid
 MODEL = 'qwen3-asr-flash-realtime'
 URL = f'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={MODEL}'
 SAMPLE_RATE = 16000
-LANGUAGES = ('en', 'ja', 'zh', 'ko')
+LANGUAGES = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 SETUP_TIMEOUT_S = 10
 # The route from the VPS to Beijing sometimes stalls a TCP/TLS handshake for 10 s or more while
 # a fresh attempt connects in under a second, so give up on a slow handshake early and retry.
