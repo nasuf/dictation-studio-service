@@ -154,13 +154,8 @@ class YouTubeVideoListByChannel(Resource):
         """Get video IDs and links for a specific channel. Signed-out visitors may browse the public ones."""
         email = get_jwt_identity()
         visibility = request.args.get('visibility', VISIBILITY_ALL) if email else VISIBILITY_PUBLIC
-        videos = video_service.list_channel_videos(channel_id, visibility)
         # Transcripts are for the admin pages; users get each one through the quota-checked transcript route
-        if not (email and is_admin(email)):
-            for video in videos:
-                video.pop('transcript', None)
-                video.pop('original_transcript', None)
-                video.pop('review_count', None)
+        videos = video_service.list_channel_videos(channel_id, visibility, transcripts=bool(email and is_admin(email)))
         return {"channel_id": channel_id, "videos": videos}, 200
 
 def _user_progress(email):

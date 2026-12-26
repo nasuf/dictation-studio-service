@@ -33,8 +33,8 @@ def parse_user_data(user_data):
 
 
 def _signup_explanation_language(value):
-    """The explanation language picked at sign-up, if it is a valid one."""
-    return {explanation_language.FIELD: value} if explanation_language.is_valid(value) else {}
+    """What a new account stores: the explanation language picked at sign-up, else the default."""
+    return {explanation_language.FIELD: value if explanation_language.is_valid(value) else explanation_language.DEFAULT}
 
 
 def resolve_login_email(data):

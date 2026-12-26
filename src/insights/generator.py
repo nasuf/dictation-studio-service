@@ -1,5 +1,5 @@
 """Generate a video's AI insights with DeepSeek: an overview plus translation, words and a note per sentence,
-explained in Chinese, English, Japanese or Korean.
+explained in the language the learner reads.
 
 Sentences go in batches of BATCH with two sentences of context on each side, in parallel.
 Candidates in the languages with a frequency list are picked by it to leave room for useful senses and phrases.
@@ -32,7 +32,7 @@ NOISE_ZIPF = 1.5
 MAX_WORDS_PER_SENTENCE = 4
 SUPPORTED_LANGUAGES = ('en', 'ja', 'ko', 'de', 'es', 'fr')
 # Languages the explanations are written in
-OUTPUT_LANGUAGES = ('zh', 'en', 'ja', 'ko')
+OUTPUT_LANGUAGES = ('zh', 'en', 'ja', 'ko', 'es', 'fr', 'de')
 
 _LANGUAGES = {'en': 'English', 'zh': 'Simplified Chinese', 'ja': 'Japanese', 'ko': 'Korean',
               'de': 'German', 'es': 'Spanish', 'fr': 'French'}
@@ -142,14 +142,18 @@ def _chat(api_key, system, user, *, retries=None, max_tokens=6144):
 # then explains in Spanish.
 _WRITTEN_IN = {'zh': re.compile(r'[\u4e00-\u9fff]'), 'ja': re.compile(r'[\u3040-\u30ff]'),
                'ko': re.compile(r'[\uac00-\ud7a3]'),
-               'en': re.compile(r"\b(?:the|a|an|of|to|and|is|are|in|for|with|you|i|it|this|that|he|she|we|they)\b", re.I)}
+               'en': re.compile(r"\b(?:the|a|an|of|to|and|is|are|in|for|with|you|i|it|this|that|he|she|we|they)\b", re.I),
+               'es': re.compile(r"\b(?:el|la|los|las|un|una|de|del|que|y|en|con|por|para|es|son|se|no|lo|su|al)\b", re.I),
+               'fr': re.compile(r"\b(?:le|la|les|un|une|des|du|de|et|est|sont|en|dans|que|qui|pour|ce|il|elle|je|vous|on|ne)\b|[ldjcnsqu]['\u2019]", re.I),
+               'de': re.compile(r"\b(?:der|die|das|den|dem|ein|eine|einen|und|ist|sind|im|in|zu|mit|von|auf|für|es|ich|du|er|sie|wir|nicht)\b", re.I)}
 
 
 def _wrong_language(texts, language, output):
     """True when most of the explanations are not written in the language asked for. English and Japanese
-    videos are left as they are: their prompts have not shown it."""
+    videos explained in Chinese, English, Japanese or Korean are left as they are: they have not shown it."""
     texts = [t for t in texts if len(t) > 12]
-    if language in ('en', 'ja') or language == output or not texts:
+    proven = language in ('en', 'ja') and output in ('zh', 'en', 'ja', 'ko')
+    if proven or language == output or not texts:
         return False
     return sum(not _WRITTEN_IN[output].search(t) for t in texts) * 2 > len(texts)
 

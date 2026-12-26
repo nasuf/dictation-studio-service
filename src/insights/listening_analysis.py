@@ -12,7 +12,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from insights import generator
+from insights import generator, listening_texts
 from insights.semantic import DIMENSIONS, POINT_STATUSES
 from insights.semantic_skills import POINT_CATEGORIES, point_category
 from insights.summary import OUTPUT_LANGUAGES, WEAK_POINTS
@@ -478,7 +478,7 @@ def preliminary(rows: list[dict], language: str) -> dict:
 
 
 # Deterministic prose uses the saved explanation language, even if the UI language changes later.
-_LANGS = ('en', 'zh', 'zhTraditional', 'ja', 'ko')
+_LANGS = ('en', 'zh', 'zhTraditional', 'ja', 'ko', 'es', 'fr', 'de')
 _LABELS = {
     'functionWords': ('function words', '功能词', '功能詞', '機能語', '기능어'),
     'wordEndings': ('word endings', '词尾变化', '詞尾變化', '語尾変化', '어미 변화'),
@@ -632,6 +632,9 @@ _COPY.update({
         '후반 {current}점({sentences}문장)이었습니다.'),
 })
 
+_LABELS = {key: texts + listening_texts.LABELS[key] for key, texts in _LABELS.items()}
+_COPY = {key: texts + listening_texts.COPY[key] for key, texts in _COPY.items()}
+
 
 def _strengths(report: dict, view: dict, mode: str, locale: int) -> list[str]:
     results = []
@@ -724,6 +727,12 @@ _OUTPUT_RULE = {
     'ja': '評価、ヒント、各項目のアドバイスはすべて自然な日本語で書いてください。数字や割合を繰り返さず、具体的な練習を提案してください。JSON のキーと分類コードだけ英語のままにしてください。',
     'ko': '모든 평가와 연습 조언은 한국어로만 작성하세요. 점수나 수치를 반복하지 말고 구체적인 연습 방법을 알려주세요. JSON 키와 분류 코드만 그대로 유지하세요.',
     'en': 'Write all feedback in plain English. Leave out scores and counts, including spelled-out numbers.',
+    'es': 'Escribe toda la valoración y los consejos en español, de tú. No repitas puntuaciones, cantidades ni porcentajes. '
+          'Propón ejercicios concretos. Deja en inglés solo las claves JSON y los códigos de categoría.',
+    'fr': 'Rédige tout le bilan et les conseils en français, avec « vous ». Ne répète ni scores, ni nombres, ni '
+          'pourcentages. Propose des exercices concrets. Seules les clés JSON et les codes de catégorie restent en anglais.',
+    'de': 'Schreibe die gesamte Auswertung und alle Tipps auf Deutsch, mit „du“. Wiederhole keine Punktzahlen, Anzahlen '
+          'oder Prozentwerte. Schlage konkrete Übungen vor. Nur JSON-Schlüssel und Kategoriecodes bleiben englisch.',
 }
 
 
@@ -749,8 +758,11 @@ def _message(report: dict, language: str = 'en') -> str:
 _BAD_CLAIM = re.compile(
     r'\d|[%<>#`]|https?://|\b(?:misheard|heard|pronunciation|accent|fluency|CEFR|JLPT)\b'
     r'|漏[听聽]|[听聽](?:成|错|錯|反|不清|不懂)|[没沒]有?[听聽]|口音|发音|發音'
-    r'|聞き(?:間違|逃)|聞こえな|잘못\s*들|듣지\s*못|발음', re.I)
-_SCRIPTS = {'zh': r'[一-龥]', 'zhTraditional': r'[一-龥]', 'ja': r'[ぁ-ヿ]', 'ko': r'[가-힣]', 'en': r'[a-zA-Z]'}
+    r'|聞き(?:間違|逃)|聞こえな|잘못\s*들|듣지\s*못|발음'
+    r'|\b(?:pronunciación|acento|fluidez|prononciation|accent|aisance|aussprache|akzent)\b'
+    r'|\b(?:o[ií]ste|escuchaste) mal\b|\bmal entendu\b|\bverhört\b', re.I)
+_SCRIPTS = {'zh': r'[一-龥]', 'zhTraditional': r'[一-龥]', 'ja': r'[ぁ-ヿ]', 'ko': r'[가-힣]', 'en': r'[a-zA-Z]',
+            'es': r'[a-zA-Z]', 'fr': r'[a-zA-Z]', 'de': r'[a-zA-Z]'}
 
 
 def _prose(value: object, language: str, limit: int) -> str:

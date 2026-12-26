@@ -81,10 +81,21 @@ def test_new_user_keeps_the_explanation_language_picked_at_sign_up(auth_client, 
     assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') == 'zhTraditional'
 
 
-def test_invalid_sign_up_pick_falls_back_to_the_interface_language(auth_client, redis):
+def test_a_new_account_without_a_valid_pick_reads_english_whatever_the_interface(auth_client, redis):
     flask_app, client = auth_client
     resp = client.post('/auth/userinfo', json={'username': 'u', 'avatar': 'a', 'explanation_language': 'xx',
                                                'supabase_access_token': VALID_SUPABASE_TOKEN})
     assert resp.status_code == 200, resp.json
     assert resp.json['user']['explanation_language'] == 'en'
-    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') is None
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'explanation_language') == 'en'
+    from users import explanation_language
+    redis.hset(f'user:{VERIFIED_EMAIL}', 'language', 'zh')
+    assert explanation_language.for_email(VERIFIED_EMAIL) == 'en'
+
+
+@pytest.mark.parametrize('language', ['es', 'fr', 'de'])
+def test_spanish_french_and_german_can_be_picked(auth_client, redis, language):
+    flask_app, client = auth_client
+    resp = client.post('/auth/login', json={'username': 'u', 'avatar': 'a', 'explanation_language': language,
+                                            'supabase_access_token': VALID_SUPABASE_TOKEN})
+    assert resp.json['user']['explanation_language'] == language

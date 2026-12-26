@@ -25,7 +25,7 @@ login_model = auth_ns.model('Login', {
     'email': fields.String(required=True, description='Email'),
     'username': fields.String(required=True, description='Username'),
     'avatar': fields.String(required=True, description='User avatar URL'),
-    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en'),
+    'explanation_language': fields.String(description='For a new user: en (the default), zh, zhTraditional, ja, ko, es, fr or de'),
     'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 
@@ -56,7 +56,7 @@ user_info_model = auth_ns.model('UserInfo', {
     'email': fields.String(required=True, description='User email'),
     'avatar': fields.String(required=True, description='User avatar URL'),
     'username': fields.String(required=True, description='Username'),
-    'explanation_language': fields.String(description='For a new user: zh, zhTraditional or en'),
+    'explanation_language': fields.String(description='For a new user: en (the default), zh, zhTraditional, ja, ko, es, fr or de'),
     'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 

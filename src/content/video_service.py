@@ -353,8 +353,12 @@ def _decode_video(video_data):
     return video_data
 
 
-def list_channel_videos(channel_id, visibility=VISIBILITY_ALL):
+def list_channel_videos(channel_id, visibility=VISIBILITY_ALL, *, transcripts=True):
     language = repository.get_channel(channel_id).get('language')
+    if not transcripts:
+        return [_listed(channel_id, video_id, video, language)
+                for _, video_id, video in repository.iter_video_fields((channel_id,), LIST_FIELDS)
+                if visibility in (VISIBILITY_ALL, video.get('visibility'))]
     videos = []
     for video_id, video_data in repository.iter_channel_videos(channel_id):
         if not video_data:
@@ -389,6 +393,14 @@ def _grade(channel_id, video_id, video_data, language):
     return grade
 
 
+def _listed(channel_id, video_id, video, language):
+    """A video as the lists show it, from its LIST_FIELDS."""
+    grade = _grade(channel_id, video_id, video, language)
+    video = _decode_video(video)
+    video.update(video_id=video_id, difficulty=grade)
+    return video
+
+
 def _public_videos(channels, extra=()):
     """Yield (channel, video) for every public video of the channels, graded, without transcripts
     (unless 'transcript' is in `extra`)."""
@@ -396,10 +408,7 @@ def _public_videos(channels, extra=()):
     for channel_id, video_id, video in repository.iter_video_fields(by_id, LIST_FIELDS + tuple(extra)):
         if video.get('visibility') != VISIBILITY_PUBLIC:
             continue
-        grade = _grade(channel_id, video_id, video, by_id[channel_id].get('language'))
-        video = _decode_video(video)
-        video.update(video_id=video_id, difficulty=grade)
-        yield by_id[channel_id], video
+        yield by_id[channel_id], _listed(channel_id, video_id, video, by_id[channel_id].get('language'))
 
 
 LIBRARY_SORTS = ('recent', 'channel', 'difficulty', 'progress')

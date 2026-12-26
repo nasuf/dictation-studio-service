@@ -79,3 +79,25 @@ def test_explanations_in_the_wrong_language_are_asked_for_again(monkeypatch):
     replies[:] = [{'summary': 'Mica va a la biblioteca con su amigo.'}] * 2
     with pytest.raises(generator.GenerationError):
         generator.generate('Mica', [{'transcript': 'Mica va a la biblioteca.'}], 'es', 'zh', api_key='k')
+
+
+def test_report_sentences_exist_in_every_explanation_language():
+    import string
+    from insights import listening_analysis as analysis
+    from users.explanation_language import EXPLANATION_LANGUAGES
+    from insights.summary import OUTPUT_LANGUAGES
+    assert set(analysis._LANGS) == set(EXPLANATION_LANGUAGES) == set(OUTPUT_LANGUAGES) == set(analysis._OUTPUT_RULE)
+    assert set(EXPLANATION_LANGUAGES) - {'zhTraditional'} == set(generator.OUTPUT_LANGUAGES)
+
+    def fields(text):
+        return {name for _, name, _, _ in string.Formatter().parse(text) if name}
+    for texts in (*analysis._LABELS.values(), *analysis._COPY.values()):
+        assert len(texts) == len(analysis._LANGS) and all(text.strip() for text in texts)
+        assert all(fields(text) == fields(texts[0]) for text in texts)
+
+
+@pytest.mark.parametrize('language', ['es', 'fr', 'de'])
+def test_insights_can_be_stored_in_the_new_explanation_languages(pg, language):
+    from insights import repository
+    claim = repository.claim_generation('c', 'v', language, 'hash', 'en')
+    assert claim and repository.get_insight('c', 'v', language, 'hash')['status'] == 'generating'

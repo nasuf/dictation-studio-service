@@ -19,6 +19,9 @@ OUTPUT_LANGUAGES = {
     'zhTraditional': 'Traditional Chinese (繁體中文)',
     'ja': 'Japanese (日本語)',
     'ko': 'Korean (한국어)',
+    'es': 'Spanish (español)',
+    'fr': 'French (français)',
+    'de': 'German (Deutsch)',
 }
 
 # Weak-point keys the client may send, with a short gloss so the model knows what each means

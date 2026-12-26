@@ -1,11 +1,12 @@
 """The language a user reads AI explanations in (sentence analysis, overviews, word meanings, dictation
 summaries). The user picks it at sign-up or in their profile, and it doesn't follow the interface
-language, so switching the interface doesn't regenerate anything. Users who never picked one get it
-from their interface language."""
+language, so switching the interface doesn't regenerate anything. A new account starts with DEFAULT.
+Accounts from before the choice existed have none stored and get it from their interface language."""
 from users import repository
 
 FIELD = 'explanation_language'
-EXPLANATION_LANGUAGES = ('zh', 'zhTraditional', 'en', 'ja', 'ko')
+EXPLANATION_LANGUAGES = ('en', 'zh', 'zhTraditional', 'ja', 'ko', 'es', 'fr', 'de')
+DEFAULT = 'en'
 
 
 def is_valid(value):
@@ -14,7 +15,7 @@ def is_valid(value):
 
 def from_ui_language(ui_language):
     """Chinese interfaces read Chinese explanations, the rest English."""
-    return ui_language if ui_language in ('zh', 'zhTraditional') else 'en'
+    return ui_language if ui_language in ('zh', 'zhTraditional') else DEFAULT
 
 
 def of_user(user_data):
