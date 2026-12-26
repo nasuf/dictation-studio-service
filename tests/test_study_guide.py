@@ -197,7 +197,7 @@ def test_unspaced_japanese_saved_under_video_language(env, redis, resource_redis
 
 def test_unsupported_video_language_never_uses_english_prompt(env, resource_redis):
     client, user, _ = env
-    resource_redis.hset(f'channel:{CH}', 'language', 'ko')
+    resource_redis.hset(f'channel:{CH}', 'language', 'pt')
     assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json == {'status': 'unavailable'}
 
 

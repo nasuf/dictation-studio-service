@@ -112,7 +112,7 @@ def test_summary_works_without_the_left_out_counts(env, resource_redis, monkeypa
     resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
                        json={'wrong': WRONG, 'weakPoints': {'wordEndings': 2}, 'leftOut': 'x'})
     assert resp.status_code == 200, resp.json
-    assert 'Words left out' not in calls[0]['user'] and '- word endings such as -s, -ed, -ing: 2' in calls[0]['user']
+    assert 'Words left out' not in calls[0]['user'] and '- word endings (such as plural, tense, gender or case endings): 2' in calls[0]['user']
 
 
 def test_trial_gets_three_summaries_per_30_days_and_ai_users_a_hundred(env, resource_redis, monkeypatch):

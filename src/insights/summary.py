@@ -24,8 +24,8 @@ OUTPUT_LANGUAGES = {
 # Weak-point keys the client may send, with a short gloss so the model knows what each means
 WEAK_POINTS = {
     'functionWords': 'small function words (articles, prepositions, auxiliaries)',
-    'wordEndings': 'word endings such as -s, -ed, -ing',
-    'contractions': "contractions (it's, they're, would've)",
+    'wordEndings': 'word endings (such as plural, tense, gender or case endings)',
+    'contractions': "contractions and words run together (it's, would've, j'ai)",
     'numbers': 'numbers, dates and quantities',
     'nearMisses': 'similar spellings',
     'longWords': 'long or uncommon words',

@@ -9,7 +9,7 @@ from content import repository as videos
 from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner
-from insights import coach_repository as repo, guide
+from insights import coach_repository as repo, european_cues, guide
 from payments import entitlements
 from users import repository as users
 
@@ -30,7 +30,7 @@ PATTERNS = {k: re.compile(v, re.I) for k, v in CUES.items()}
 SKILLS = set(CUES) | {'nearMisses', 'fastSentences'}
 
 
-def matches(row: dict, skill: str) -> bool:
+def matches(row: dict, skill: str, language: str | None = None) -> bool:
     text = str(row.get('transcript') or '')
     if skill == 'fastSentences':
         try:
@@ -38,6 +38,8 @@ def matches(row: dict, skill: str) -> bool:
         except (KeyError, TypeError, ValueError):
             return False
         return 0 < seconds <= len(text.split()) / 3
+    if language in european_cues.LANGUAGES:
+        return european_cues.matches(text, skill, language)
     return skill in PATTERNS and bool(PATTERNS[skill].search(text))
 
 
@@ -162,7 +164,8 @@ def profile(email: str, args) -> dict:
     return result
 
 
-def _card(ch: str, vid: str, video: dict, index: int, row: dict, key: str | None, fresh: bool) -> dict | None:
+def _card(ch: str, vid: str, video: dict, index: int, row: dict, key: str | None, fresh: bool,
+          language: str | None = None) -> dict | None:
     try:
         start, end = float(row['start']), float(row['end'])
     except (TypeError, ValueError, KeyError):
@@ -171,7 +174,7 @@ def _card(ch: str, vid: str, video: dict, index: int, row: dict, key: str | None
         return None
     return dict(channelId=ch, videoId=vid, title=video.get('title', ''), index=index, start=start, end=end,
                 transcript=row['transcript'], transcriptVersion=transcript_hash(video['transcript']),
-                skill=key, fresh=fresh)
+                skill=key, fresh=fresh, language=language)
 
 
 def _alternatives(email: str, channel: str, video: str, language: str, skill: str, level: int | None,
@@ -200,9 +203,9 @@ def _alternatives(email: str, channel: str, video: str, language: str, skill: st
             if (ch, vid) in seen:
                 continue
             for idx, row in enumerate(json.loads(item['transcript'])[:180]):
-                if row.get('transcript') in excluded or not matches(row, skill):
+                if row.get('transcript') in excluded or not matches(row, skill, language):
                     continue
-                card = _card(ch, vid, item, idx, row, skill, True)
+                card = _card(ch, vid, item, idx, row, skill, True, language)
                 if card:
                     result.append(card)
                     excluded.add(card['transcript'])
@@ -239,7 +242,7 @@ def drills(email: str, args) -> dict:
                 continue
             idx = event['sentence_index']
             key = skill or next(iter(event['errors']), None)
-            item = _card(ch, vid, video, idx, rows[idx], key, False)
+            item = _card(ch, vid, video, idx, rows[idx], key, False, event['language'])
             if item and item['transcript'] not in excluded:
                 excluded.add(item['transcript'])
                 items.append(item)

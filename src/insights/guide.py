@@ -5,21 +5,26 @@ import re
 from content import difficulty
 
 
+# Letters of the Latin script, with their accents, and figures
+_LATIN = re.compile(r'[a-zA-Z0-9\u00aa\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f]')
+
+
 def text(value: object, limit: int = 300) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ''
 
 
 def occurrence(sentence: str, word: str) -> str:
-    """Match whole English words and phrases, including contractions, and unspaced Japanese."""
+    """Match whole words and phrases, including contractions, in Latin script; anywhere in unspaced Japanese
+    or before a Korean particle."""
     word = text(word, 120)
     if not word or not any(c.isalnum() for c in word):
         return ''
     pattern = r'\s+'.join(re.escape(part) for part in word.replace('’', "'").split())
-    # A Japanese particle can directly follow a word, an English letter cannot.
-    if word[0].isascii() and word[0].isalnum():
-        pattern = r'(?<![a-z0-9])' + pattern
-    if word[-1].isascii() and word[-1].isalnum():
-        pattern += r'(?![a-z0-9])'
+    # A particle can directly follow a Japanese or Korean word, a letter cannot follow a Latin one.
+    if _LATIN.match(word[0]):
+        pattern = f'(?<!{_LATIN.pattern})' + pattern
+    if _LATIN.match(word[-1]):
+        pattern += f'(?!{_LATIN.pattern})'
     match = re.search(pattern, sentence.replace('’', "'"), re.IGNORECASE)
     return sentence[match.start():match.end()] if match else ''
 

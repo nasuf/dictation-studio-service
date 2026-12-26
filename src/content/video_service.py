@@ -493,7 +493,7 @@ def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_P
         if focus:
             # Rank by share, with a small sample discount for very short videos.
             sample = (video.get('transcript') or [])[:80]
-            hits = sum(matches(row, focus) for row in sample if isinstance(row, dict))
+            hits = sum(matches(row, focus, language) for row in sample if isinstance(row, dict))
             if hits:
                 feature = {'focus': focus, '_priority': hits / (len(sample) + 8)}
         candidates.append({

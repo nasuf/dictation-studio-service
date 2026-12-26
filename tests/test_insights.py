@@ -184,7 +184,7 @@ def test_chat_turns_thinking_off(monkeypatch):
 
 def test_generate_rejects_unsupported_languages():
     with pytest.raises(generator.GenerationError):
-        generator.generate('V', TRANSCRIPT, 'ko', api_key='k')
+        generator.generate('V', TRANSCRIPT, 'pt', api_key='k')
 
 
 # Access gating
@@ -476,7 +476,7 @@ def test_private_videos_generate_for_admins_only(env, generated, resource_redis)
 
 def test_unsupported_channel_language_generates_nothing(env, generated, resource_redis):
     client, user, _ = env
-    resource_redis.hset(f'channel:{CH}', 'language', 'ko')
+    resource_redis.hset(f'channel:{CH}', 'language', 'pt')
     assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json == {'status': 'unavailable'}
     assert generated == []
 

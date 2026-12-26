@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 INTERVAL = 5
 MIN_SENTENCES = 50
 MIN_PER_VIDEO = 5
-LANGUAGES = ('en', 'ja', 'zh', 'ko')
+LANGUAGES = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 _slots = threading.BoundedSemaphore(2)
 
 
@@ -366,7 +366,7 @@ def _targets(
         if not source or not 0 <= key[3] < len(source[1]):
             return
         video, rows = source
-        item = coach._card(key[0], key[1], video, key[3], rows[key[3]], skill, fresh)
+        item = coach._card(key[0], key[1], video, key[3], rows[key[3]], skill, fresh, report['language'])
         if item and item['transcript'] not in seen:
             selected.append(item)
             seen.add(item['transcript'])
@@ -388,7 +388,7 @@ def _targets(
             if not source:
                 continue
             for idx, row in enumerate(source[1]):
-                if (*key, idx) in visited or (skill and not coach.matches(row, skill)):
+                if (*key, idx) in visited or (skill and not coach.matches(row, skill, report['language'])):
                     continue
                 add((*key, idx), True)
                 if len(selected) >= limit:
@@ -466,7 +466,7 @@ def _semantic_clips(email: str, report: dict, skill, example, step) -> list[dict
         if not source or key[3] >= len(source[1]):
             continue
         video, lines = source
-        clip = coach._card(key[0], key[1], video, key[3], lines[key[3]], skill, False)
+        clip = coach._card(key[0], key[1], video, key[3], lines[key[3]], skill, False, report['language'])
         if not clip or clip['transcript'] in seen:
             continue
         seen.add(clip['transcript'])

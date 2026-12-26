@@ -21,7 +21,7 @@ from users import repository as users
 log = logging.getLogger(__name__)
 _GRADER = Path(__file__).with_name('history_grader.cjs')
 _slots = threading.BoundedSemaphore(1)
-_LANGS = ('en', 'ja', 'zh', 'ko')
+_LANGS = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 
 
 def _state(email: str) -> dict | None:
@@ -260,6 +260,7 @@ def _import(email: str, token, snapshots: dict, graded: list) -> None:
                         userInput=text,
                         start=line.get('start', 0),
                         end=line.get('end', 0),
+                        language=base['lang'],
                     )
                 )
                 pending.append(dict(**base, mode='words', idx=i, stamp=stamp))

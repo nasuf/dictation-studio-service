@@ -7,6 +7,8 @@ from an unrelated number elsewhere in the same sentence.
 import re
 import unicodedata
 
+from insights import european_cues
+
 POINT_CATEGORIES = (
     'main_idea',
     'numbers',
@@ -51,12 +53,14 @@ _PATTERNS = {
 _CUES = {key: re.compile(pattern, re.I) for key, pattern in _PATTERNS.items()}
 
 
-def matches(text: str, key: str) -> bool:
+def matches(text: str, key: str, language: str | None = None) -> bool:
     """Find suitable new practice material, never use this to infer how a learner answered."""
     if not isinstance(text, str) or not text.strip():
         return False
     if key in ('main_idea', 'details', 'accuracy'):
         return True
+    if language in european_cues.LANGUAGES:
+        return european_cues.matches(text, key, language)
     if key == 'roles' and re.search(
         r'\b(?:gave|sent|told|asked|lent|borrowed|hired)\b|赠给|交给|交給|渡した|에게', text, re.I
     ):

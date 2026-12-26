@@ -127,13 +127,13 @@ def _target(content: dict, mode: str, baseline: int | None) -> int | None:
     return level
 
 
-def _matches(lines: list[dict], mode: str, skill: str | None) -> bool:
+def _matches(lines: list[dict], mode: str, skill: str | None, language: str) -> bool:
     if not skill:
         return False
     if mode == 'semantic':
-        return any(semantic_skills.matches(row['transcript'], skill) for row in lines)
+        return any(semantic_skills.matches(row['transcript'], skill, language) for row in lines)
     # An observed spelling near miss cannot be asserted about an unseen clip.
-    return skill in coach.SKILLS and any(coach.matches(row, skill) for row in lines)
+    return skill in coach.SKILLS and any(coach.matches(row, skill, language) for row in lines)
 
 
 def recommend(email: str, report: dict, view: str) -> dict:
@@ -162,7 +162,7 @@ def recommend(email: str, report: dict, view: str) -> dict:
             distance = abs(level - goal) if goal and level else 1 if goal else 0
             if distance > 1:
                 continue
-            hit = _matches(item['lines'], mode, skill)
+            hit = _matches(item['lines'], mode, skill, report['language'])
             rank = (not hit, distance, item['channelId'] in used_channels, level is None, item['videoId'])
             ranked.append((rank, item, hit))
         if not ranked:

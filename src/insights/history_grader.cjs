@@ -242,6 +242,204 @@ function changesMeaning(words, i) {
   return numericWord(key);
 }
 
+// src/utils/europeanLanguages.ts
+var isEuropean = (language) => language === "de" || language === "es" || language === "fr";
+var fold = (word) => word.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/ß/g, "ss").replace(/œ/g, "oe").replace(/æ/g, "ae");
+var list = (words) => words.split(" ");
+var DE_ONES = list("null eins zwei drei vier funf sechs sieben acht neun zehn elf zwolf dreizehn vierzehn funfzehn sechzehn siebzehn achtzehn neunzehn");
+var DE_TENS = list("- - zwanzig dreissig vierzig funfzig sechzig siebzig achtzig neunzig");
+var ES_ONES = list("cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete dieciocho diecinueve veinte veintiuno veintidos veintitres veinticuatro veinticinco veintiseis veintisiete veintiocho veintinueve");
+var ES_TENS = list("- - - treinta cuarenta cincuenta sesenta setenta ochenta noventa");
+var ES_HUNDREDS = list("- ciento doscientos trescientos cuatrocientos quinientos seiscientos setecientos ochocientos novecientos");
+var FR_ONES = list("zero un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize");
+var FR_TENS = list("- - vingt trente quarante cinquante soixante");
+function deBelowThousand(n) {
+  if (n < 20) return DE_ONES[n];
+  if (n < 100) return (n % 10 ? (n % 10 === 1 ? "ein" : DE_ONES[n % 10]) + "und" : "") + DE_TENS[Math.floor(n / 10)];
+  const head = Math.floor(n / 100);
+  return (head === 1 ? "" : DE_ONES[head]) + "hundert" + (n % 100 ? deBelowThousand(n % 100) : "");
+}
+function esBelowThousand(n) {
+  if (n < 30) return [ES_ONES[n]];
+  if (n < 100) return [ES_TENS[Math.floor(n / 10)], ...n % 10 ? ["y", ES_ONES[n % 10]] : []];
+  if (n === 100) return ["cien"];
+  return [ES_HUNDREDS[Math.floor(n / 100)], ...n % 100 ? esBelowThousand(n % 100) : []];
+}
+function frBelowThousand(n) {
+  if (n < 17) return [FR_ONES[n]];
+  if (n < 20) return ["dix", FR_ONES[n - 10]];
+  if (n < 70) return [FR_TENS[Math.floor(n / 10)], ...n % 10 === 1 ? ["et", "un"] : n % 10 ? [FR_ONES[n % 10]] : []];
+  if (n < 80) return ["soixante", ...n === 71 ? ["et"] : [], ...frBelowThousand(n - 60)];
+  if (n < 100) return ["quatre", "vingt", ...n > 80 ? frBelowThousand(n - 80) : []];
+  return [...n < 200 ? [] : [FR_ONES[Math.floor(n / 100)]], "cent", ...n % 100 ? frBelowThousand(n % 100) : []];
+}
+function spokenNumber(n, language) {
+  const millions = Math.floor(n / 1e6), thousands = Math.floor(n / 1e3) % 1e3, rest = n % 1e3;
+  if (language === "de") {
+    const words = millions ? [millions === 1 ? "eine" : deBelowThousand(millions), "million"] : [];
+    if (thousands || rest || !millions) {
+      words.push((thousands ? (thousands === 1 ? "" : deBelowThousand(thousands).replace(/eins$/, "ein")) + "tausend" : "") + (rest || !thousands ? deBelowThousand(rest) : ""));
+    }
+    return words;
+  }
+  const below = language === "es" ? esBelowThousand : frBelowThousand;
+  return [
+    ...millions ? [...millions === 1 ? ["un"] : below(millions), "million"] : [],
+    ...thousands ? [...thousands === 1 ? [] : below(thousands), language === "es" ? "mil" : "mille"] : [],
+    ...rest || !n ? below(rest) : []
+  ];
+}
+function canonical(word, language) {
+  if (/^(?:euros?|dollars?|dolar(?:es)?)$/.test(word)) return word.startsWith("e") ? "euro" : "dollar";
+  if (/^(?:millionen|millions|millon|millones)$/.test(word)) return "million";
+  if (language === "de") return word.replace(/^ein(?=hundert|tausend)/, "").replace(/(hundert|tausend)und(?=[a-z])/, "$1");
+  if (language === "fr") return /^(?:cents|vingts|heures)$/.test(word) ? word.slice(0, -1) : word;
+  if (/^veintiuna?$/.test(word)) return "veintiuno";
+  return word.replace(/^((?:dosc|tresc|cuatroc|seisc|setec|ochoc|novec)ient|quinient)as$/, "$1os");
+}
+var ONE = "@1";
+var ONE_WORDS = {
+  de: new Set(list("eins ein eine einen einem einer")),
+  es: new Set(list("un uno una")),
+  fr: new Set(list("un une"))
+};
+var sameNumber = (a, b, language) => a === ONE && ONE_WORDS[language].has(b) || b === ONE && ONE_WORDS[language].has(a);
+var POINT = { de: "komma", es: "coma", fr: "virgule" };
+var PERCENT = { de: ["prozent"], es: ["por", "ciento"], fr: ["pour", "cent"] };
+var MONEY = { "€": "euro", $: "dollar" };
+var spoken = (digits, language) => Number(digits) === 1 ? [ONE] : spokenNumber(Number(digits), language);
+function frenchOrdinal(n, suffix) {
+  if (n === 1) return [/^r?e$/.test(suffix) ? "premiere" : "premier"];
+  const words = frBelowThousand(n), last = words.pop();
+  return [...words, last === "cinq" ? "cinquieme" : last === "neuf" ? "neuvieme" : last.replace(/e$/, "") + "ieme"];
+}
+function figureKeys(token, language) {
+  const symbol = /^([%€$])[.,!?;:…"'”“»)\]]*$/.exec(token)?.[1];
+  if (symbol) return symbol === "%" ? PERCENT[language] : [MONEY[symbol]];
+  if (!/\d/.test(token)) return;
+  const text = token.toLowerCase().replace(/^["'“„«¿¡([]+|[.,!?;:…"'”“»)\]]+$/g, "");
+  const time = /^(\d{1,2})(h|:)(\d{2})?$/.exec(text);
+  if (time && +time[1] < 25 && (time[3] || time[2] === "h")) {
+    const minutes = +(time[3] ?? 0) ? spokenNumber(+time[3], language) : [];
+    if (language === "de") return [...spoken(time[1], language), "uhr", ...minutes];
+    if (language === "fr") return [...spoken(time[1], language), "heure", ...minutes];
+    return [...spoken(time[1], language), ...minutes.length ? ["y", ...minutes] : []];
+  }
+  const rank = language === "fr" && /^(\d{1,3})(er|re|ere|ère|e|eme|ème)$/.exec(text);
+  if (rank && +rank[1]) return frenchOrdinal(+rank[1], rank[2]);
+  const amount = /^([+−-]?)([€$]?)(\d+(?:[.,]\d{3})*)(?:[.,](\d{1,6}))?(%|€|\$)?$/.exec(text);
+  if (!amount || amount[3].replace(/\D/g, "").length > 9) return /^[\d.,:/%€$+−-]+$/.test(text) ? [text] : void 0;
+  const [, sign, before, whole, decimals, after] = amount;
+  const digits = whole.replace(/\D/g, "");
+  if (/^0\d/.test(digits)) return [text];
+  const year = language === "de" && /^1[1-9]\d\d$/.test(whole);
+  const words = year ? [deBelowThousand(+whole.slice(0, 2)) + "hundert" + (+whole.slice(2) ? deBelowThousand(+whole.slice(2)) : "")] : spoken(digits, language);
+  if (sign) words.unshift(sign === "+" ? "plus" : language === "fr" ? "moins" : language === "es" ? "menos" : "minus");
+  if (decimals) {
+    words.push(POINT[language], ...language === "de" || decimals.startsWith("0") || decimals.length > 2 ? Array.from(decimals).flatMap((d) => spokenNumber(+d, language)) : spokenNumber(+decimals, language));
+  }
+  if (after === "%") words.push(...PERCENT[language]);
+  const money = MONEY[before] ?? MONEY[after ?? ""];
+  if (money) words.push(money);
+  return words;
+}
+function europeanKeys(token, language) {
+  const whole = figureKeys(token, language);
+  if (whole) return whole;
+  return token.split(/[-‐‑–—/]+/).flatMap((part) => {
+    const word = fold(part).replace(/[^\p{L}\p{N}]/gu, "");
+    return figureKeys(part, language) ?? (word ? [canonical(word, language)] : []);
+  });
+}
+function groupedFigures(tokens, language) {
+  const groups = /* @__PURE__ */ new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    if (!/^[€$]?[1-9]\d{0,2}$/.test(tokens[i]) || !/^\d{3}(?!\d)/.test(tokens[i + 1] ?? "")) continue;
+    let j = i + 1, text = tokens[i];
+    while (/^\d{3}(?!\d)/.test(tokens[j] ?? "")) {
+      text += tokens[j];
+      groups.set(j, "");
+      if (!/^\d{3}$/.test(tokens[j++])) break;
+    }
+    if (figureKeys(text, language)) groups.set(i, text);
+    i = j - 1;
+  }
+  return groups;
+}
+var NUMBERS = Object.fromEntries(["de", "es", "fr"].map((language) => {
+  const words = new Set(Array.from({ length: 101 }, (_, n) => spokenNumber(n, language)).flat());
+  ["y", "et", "un", "eins", "uno"].forEach((word) => words.delete(word));
+  list("million milliarde milliard mil mille cien ciento hundert tausend " + ES_HUNDREDS.slice(1).join(" ")).forEach((word) => words.add(word));
+  return [language, words];
+}));
+var isNumberWord = (word, language) => /\d|^@1$/.test(word) || NUMBERS[language].has(canonical(word, language)) || language === "de" && /^[a-z]*(?:hundert|tausend)[a-z]*$/.test(word) && !/^(?:jahr|hunderte|tausende)/.test(word);
+var WORDS = {
+  de: {
+    functionWords: "der die das den dem des ein eine einen einem einer eines und oder aber denn dass zu zum zur in im ins an am ans auf aus bei beim mit von vom nach für um über unter vor durch gegen als wie so ist sind war waren bin bist seid sein wird werden wurde wurden hat haben habe hast habt hatte hatten ich du er sie es wir ihr mich dich sich uns euch ihm ihn ihnen mein meine dein deine seine unser da doch mal ja auch",
+    roles: "ich du er sie wir ihr mich dich ihn uns euch mir dir ihm ihnen mein dein sein unser",
+    modals: "kann kannst können könnt könnte könnten muss musst müssen müsst musste soll sollst sollen sollte sollten darf darfst dürfen dürfte will willst wollen wollte möchte möchten mag",
+    negation: "nicht nichts nie niemals kein keine keinen keinem keiner keines niemand weder ohne kaum",
+    time: "montag dienstag mittwoch donnerstag freitag samstag sonnabend sonntag januar februar märz april mai juni juli august september oktober november dezember heute gestern morgen vorgestern übermorgen jetzt bald später früher früh spät abend abends nacht nachts mittag nachmittag vormittag mitternacht wochenende täglich wöchentlich jährlich",
+    direction: "mehr weniger höher niedriger größer kleiner steigen steigt stieg gestiegen sinken sinkt sank gesunken fallen fällt fiel gefallen zunehmen abnehmen links rechts oben unten norden süden osten westen gewinnen gewonnen verlieren verloren erlaubt verboten",
+    degree: "nur alle alles jeder jede jedes immer fast ganz genau ungefähr etwa oft selten manchmal viele wenige sehr ziemlich vielleicht wahrscheinlich",
+    relations: "weil deshalb deswegen obwohl trotzdem wenn falls bevor nachdem während sondern außer seit zwischen damit sonst ob",
+    contrast: "aber jedoch obwohl trotzdem sondern dagegen allerdings",
+    cause: "weil deshalb deswegen darum denn daher",
+    condition: "wenn falls sofern"
+  },
+  es: {
+    functionWords: "el la los las un una unos unas y o u e de del a al en con por para que se lo le les me te nos os es son era eran fue fueron ser está están estar ha han he hay había mi mis tu tus su sus este esta esto ese esa eso como pero si muy ya",
+    roles: "yo tú él ella usted ustedes nosotros nosotras vosotros ellos ellas me te le les nos os mi tu su nuestro nuestra",
+    modals: "puedo puedes puede podemos pueden podría podrían debo debes debe debemos deben debería quiero quieres quiere quieren quisiera",
+    negation: "no nunca jamás nada nadie ningún ninguno ninguna tampoco sin ni apenas",
+    time: "lunes martes miércoles jueves viernes sábado domingo enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre hoy ayer mañana anoche anteayer ahora luego pronto tarde temprano noche mediodía medianoche madrugada",
+    direction: "más menos sube suben subir subió baja bajan bajar bajó aumenta aumentar aumentó disminuye disminuir disminuyó arriba abajo izquierda derecha norte sur oeste mayor menor mejor peor gana ganar ganó pierde perder perdió permitido prohibido",
+    degree: "solo solamente todo toda todos todas cada siempre casi exactamente aproximadamente muchos muchas pocos pocas algunos algunas demasiado bastante quizás quizá probablemente",
+    relations: "porque aunque entonces embargo mientras cuando hasta desde antes después entre excepto salvo sino además según",
+    contrast: "pero aunque embargo sino mientras",
+    cause: "porque entonces causa razón",
+    condition: "si salvo siempre"
+  },
+  fr: {
+    functionWords: "le la les l un une des du de d au aux et ou à en dans sur sous avec pour par que qu qui se s ce cette ces est sont était être a ont ai as avait je j tu il elle on nous vous ils elles me m te t lui leur y mon ton son ma ta sa mes tes ses notre votre ne n mais si comme très c",
+    roles: "je tu il elle on nous vous ils elles me te lui leur leurs mon ton son ma ta sa notre votre nos vos",
+    modals: "peux peut pouvons pouvez peuvent pourrait pourrais dois doit devons devez doivent devrait devrais faut faudrait veux veut voulez veulent voudrais voudrait",
+    negation: "pas jamais rien aucun aucune sans ni non",
+    time: "lundi mardi mercredi jeudi vendredi samedi dimanche janvier février mars avril mai juin juillet août septembre octobre novembre décembre aujourd'hui hier demain maintenant bientôt tard tôt soir matin nuit midi minuit après-midi week-end",
+    direction: "plus moins monte monter monté descend descendre baisse baisser baissé augmente augmenter augmenté diminue diminuer haut bas gauche droite nord sud ouest meilleur pire gagne gagner gagné perd perdre perdu permis interdit",
+    degree: "seulement tout tous toute toutes chaque toujours presque exactement environ beaucoup peu plusieurs quelques trop assez peut-être probablement souvent",
+    relations: "parce car donc quoique malgré pourtant cependant quand lorsque pendant avant après depuis jusqu entre sauf sinon tandis",
+    contrast: "mais pourtant cependant malgré quoique tandis",
+    cause: "parce car donc puisque",
+    condition: "si sinon sauf"
+  }
+};
+var ENDINGS = {
+  de: /* @__PURE__ */ new Set(["", ...list("e en er es em n s t st te ten test tet et r m ens est")]),
+  es: /* @__PURE__ */ new Set(["", ...list("s es o a os as e en an on ar er ir ado ada ados adas ido ida idos idas aba aban ia ian ando iendo i amos emos imos")]),
+  fr: /* @__PURE__ */ new Set(["", ...list("s e es x nt ent er ez ees ais ait aient ant ons r t is it ir")])
+};
+var INFLECTED = {
+  de: /(?:en|er|es|em|te|st|t|e)$/,
+  es: /(?:s|n|o|a)$/,
+  fr: /(?:s|x|nt|er|ez|ee|ait)$/
+};
+var folded = (text) => new Set(list(text).map(fold));
+var EUROPEAN = Object.fromEntries(Object.keys(WORDS).map((language) => [
+  language,
+  Object.fromEntries(Object.entries(WORDS[language]).map(([cue, words]) => [cue, folded(words)]))
+]));
+var isInflected = (word, language) => word.length >= 4 && INFLECTED[language].test(word);
+function sameEuropeanStem(a, b, language) {
+  let shared = 0;
+  while (shared < a.length && a[shared] === b[shared]) shared++;
+  for (let stem = shared; a !== b && stem >= Math.max(2, shared - 2); stem--) {
+    if (ENDINGS[language].has(a.slice(stem)) && ENDINGS[language].has(b.slice(stem))) return true;
+  }
+  return false;
+}
+var isElided = (word, language) => language === "fr" && /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu)'\p{L}/u.test(word);
+
 // src/utils/grading.ts
 var CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 var SYLLABIC = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -298,7 +496,7 @@ function resolveAuxiliaries(units, tokens) {
   return resolved;
 }
 var alternative = (key, other) => key === "@is/has" && (other === "is" || other === "has") || key === "@had/would" && (other === "had" || other === "would");
-var sameUnit = (a, b) => a === b || alternative(a, b) || alternative(b, a);
+var sameUnit = (a, b, european) => a === b || (european ? sameNumber(a, b, european) : alternative(a, b) || alternative(b, a));
 var unitKeys = (token, english) => {
   if (english) {
     const number = numericKeys(token.toLowerCase());
@@ -330,7 +528,7 @@ var unitKeys = (token, english) => {
   }
   return keys;
 };
-var tokenize = (text) => {
+var tokenize = (text, european) => {
   const english = !SYLLABIC.test(text);
   const tokens = [];
   const units = [];
@@ -339,6 +537,14 @@ var tokenize = (text) => {
     for (const key of unitKeys(token, english)) units.push({ key, token: index });
   };
   const prepared = text.normalize("NFKC").replace(/[’‘`´ʼ]/g, "'");
+  if (european) {
+    const words = prepared.split(/\s+/).filter(Boolean);
+    const grouped = groupedFigures(words, european);
+    words.forEach((word, token) => {
+      for (const key of europeanKeys(grouped.get(token) ?? word, european)) units.push({ key, token });
+    });
+    return { tokens: words, units };
+  }
   for (const chunk of prepared.split(/\s+/).filter(Boolean)) {
     if (CJK.test(chunk)) chunk.match(/[\p{Script=Latin}\p{N}'-]+|./gsu).forEach(add);
     else add(chunk);
@@ -358,8 +564,9 @@ var editDistance = (a, b) => {
   return previous[b.length];
 };
 var CALENDAR = new Set("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december yesterday today tomorrow".split(" "));
-var isNear = (a, b) => {
-  if (a === b || numericWord(a) && numericWord(b) || CALENDAR.has(a) && CALENDAR.has(b)) return false;
+var isNear = (a, b, european) => {
+  const number = (word) => european ? isNumberWord(word, european) : numericWord(word);
+  if (a === b || number(a) && number(b) || CALENDAR.has(a) && CALENDAR.has(b)) return false;
   if (a.startsWith("increas") && b.startsWith("decreas") || a.startsWith("decreas") && b.startsWith("increas")) return false;
   if (SYLLABIC.test(a) || SYLLABIC.test(b)) return false;
   const x = Array.from(a);
@@ -370,7 +577,7 @@ var isNear = (a, b) => {
   return 1 - editDistance(x, y) / longest >= 0.6;
 };
 var NEAR_COST = 0.5;
-var align = (expected, actual) => {
+var align = (expected, actual, european) => {
   const n = expected.length;
   const m = actual.length;
   const cost = Array.from({ length: n + 1 }, (_, i2) => {
@@ -379,7 +586,7 @@ var align = (expected, actual) => {
     return row;
   });
   for (let j2 = 0; j2 <= m; j2++) cost[0][j2] = j2;
-  const substitution = (i2, j2) => sameUnit(expected[i2], actual[j2]) ? 0 : isNear(expected[i2], actual[j2]) ? NEAR_COST : 1;
+  const substitution = (i2, j2) => sameUnit(expected[i2], actual[j2], european) ? 0 : isNear(expected[i2], actual[j2], european) ? NEAR_COST : 1;
   for (let i2 = 1; i2 <= n; i2++) {
     for (let j2 = 1; j2 <= m; j2++) {
       cost[i2][j2] = Math.min(
@@ -414,7 +621,7 @@ var align = (expected, actual) => {
   }
   return { expectedStatus, actualStatus, pairs: pairs.reverse() };
 };
-function collectEdits(expected, actual, pairs) {
+function collectEdits(expected, actual, pairs, european) {
   const edits = [];
   const actualKeys = actual.units.map((unit) => unit.key);
   let insertions = 0;
@@ -432,7 +639,8 @@ function collectEdits(expected, actual, pairs) {
     if (pair.kind === "extra" && pair.actual !== void 0) {
       const i = pair.actual;
       const repeated = actualKeys[i] === actualKeys[i - 1] || actualKeys[i] === actualKeys[i + 1];
-      if (repeated && !changesMeaning(actualKeys, i)) continue;
+      const matters = european ? isNumberWord(actualKeys[i], european) || EUROPEAN[european].negation.has(actualKeys[i]) : changesMeaning(actualKeys, i);
+      if (repeated && !matters) continue;
       insertions++;
     }
     if (!group || (a === void 0 || !group.expected.includes(a)) && (b === void 0 || !group.actual.includes(b))) {
@@ -454,19 +662,21 @@ var tokenResults = (tokens, units, statuses, wrong) => {
   const perToken = tokens.map(() => []);
   units.forEach((unit, index) => perToken[unit.token].push(statuses[index]));
   return tokens.map((word, index) => {
-    const list = perToken[index];
-    const status = list.every((s) => s === "correct") ? "correct" : list.every((s) => s === wrong) ? wrong : "near";
+    const list2 = perToken[index];
+    const status = list2.every((s) => s === "correct") ? "correct" : list2.every((s) => s === wrong) ? wrong : "near";
     return { word, status, isCorrect: status === "correct" };
   });
 };
-var gradeAnswer = (input, transcript) => {
-  const expected = tokenize(transcript);
-  const actual = tokenize(input);
+var gradeAnswer = (input, transcript, language) => {
+  const european = isEuropean(language) ? language : void 0;
+  const expected = tokenize(transcript, european);
+  const actual = tokenize(input, european);
   const { expectedStatus, actualStatus, pairs } = align(
     expected.units.map((u) => u.key),
-    actual.units.map((u) => u.key)
+    actual.units.map((u) => u.key),
+    european
   );
-  const { edits, insertions } = collectEdits(expected, actual, pairs);
+  const { edits, insertions } = collectEdits(expected, actual, pairs, european);
   const credit = expectedStatus.reduce((sum, s) => sum + (s === "correct" ? 1 : s === "near" ? 0.5 : 0), 0);
   return {
     edits,
@@ -484,6 +694,7 @@ var CONTRACTION = /(?:n't|'re|'ve|'ll|'m|'d|'s)$/;
 var ROLE_WORDS = new Set("i me my we us our they them their you your he him his she her it its".split(" "));
 var MODALS = new Set("may might must could should would can will shall".split(" "));
 var FAST_WPM = 180;
+var LONG = { de: 11, es: 9, fr: 9 };
 var clean = (word) => word.normalize("NFKC").toLowerCase().replace(/[’‘`´ʼ]/g, "'").replace(/^[^\p{L}\p{N}$€£¥%+−-]+|[^\p{L}\p{N}\p{M}%°]+$/gu, "");
 var latin = (word) => /^[a-z][a-z'-]*$/.test(word);
 var CUES = [
@@ -501,7 +712,20 @@ var EAST_ASIAN_CUES = [
   ["degree", /只有|仅仅|僅僅|非常|大約|大约|ほとんど|だけ|すべて|少し|모두|거의|매우/gu],
   ["relations", /但是|因为|因為|所以|如果|除非|然而|之前|之后|之後|しかし|だから|けれど|ながら|하지만|그래서|때문/gu]
 ];
-function meaningCues(tokens) {
+var EUROPEAN_CUES = ["negation", "time", "direction", "degree", "relations"];
+function europeanCues(tokens, language) {
+  const tags = /* @__PURE__ */ new Map();
+  tokens.forEach(({ word }, i) => {
+    const form = fold(clean(word));
+    if (/[%$£€¥°]/.test(form) || form.split("-").some((part) => isNumberWord(part, language))) return tags.set(i, "numbers");
+    const cue = EUROPEAN_CUES.find((key) => EUROPEAN[language][key].has(form));
+    if (cue) tags.set(i, cue);
+    else if (language !== "de" && i > 0 && !/[.!?…]$/.test(tokens[i - 1].word) && /^\p{Lu}\p{L}+$/u.test(word.replace(/[.,!?]+$/, "")) && !EUROPEAN[language].functionWords.has(form)) tags.set(i, "entities");
+  });
+  return tags;
+}
+function meaningCues(tokens, language) {
+  if (isEuropean(language)) return europeanCues(tokens, language);
   const tags = /* @__PURE__ */ new Map();
   tokens.forEach(({ word }, i) => {
     const form = clean(word);
@@ -535,7 +759,16 @@ function sameStem(a, b) {
   const [long, short] = a.length > b.length ? [a, b] : [b, a];
   return short.length >= 2 && (long.replace(ENDING, "") === short || long.replace(/(?:d|s)$/, "") === short || long.replace(/ies$/, "y") === short || long.replace(/ing$/, "e") === short || long.replace(/([a-z])\1(?:ing|ed)$/, "$1") === short);
 }
-function category(word, typed, kind) {
+function europeanCategory(word, typed, kind, language) {
+  const form = fold(word);
+  if (isElided(word, language)) return "contractions";
+  if (EUROPEAN[language].functionWords.has(form)) return "functionWords";
+  if (typed && sameEuropeanStem(form, fold(typed), language)) return "wordEndings";
+  if (kind === "near") return "nearMisses";
+  return !form.includes(" ") && form.replace(/['-]/g, "").length >= LONG[language] ? "longWords" : null;
+}
+function category(word, typed, kind, language) {
+  if (isEuropean(language)) return europeanCategory(word, typed, kind, language);
   if (!latin(word)) return null;
   if (CONTRACTION.test(word)) return "contractions";
   if (FUNCTION_WORDS.has(word)) return "functionWords";
@@ -545,15 +778,31 @@ function category(word, typed, kind) {
 }
 function fastSpeech(sentence) {
   const seconds = sentence.end - sentence.start;
-  const size = sentence.transcript.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g)?.length ?? 0;
+  const size = (isEuropean(sentence.language) ? sentence.transcript.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) : sentence.transcript.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g))?.length ?? 0;
   return seconds >= 0.5 && size >= 4 && size / seconds * 60 >= FAST_WPM;
 }
 function inspect(sentence, grade, answered) {
-  const reference = meaningCues(grade.transcriptResult);
-  const response = meaningCues(grade.originalInputResult);
+  const european = isEuropean(sentence.language) ? sentence.language : void 0;
+  const roles = european ? EUROPEAN[european].roles : ROLE_WORDS;
+  const modals = european ? EUROPEAN[european].modals : MODALS;
+  const listed = (words2, form) => words2.has(european ? fold(form) : form);
+  const reference = meaningCues(grade.transcriptResult, european);
+  const response = meaningCues(grade.originalInputResult, european);
   const opportunities = new Set(reference.values());
   grade.transcriptResult.forEach(({ word }) => {
     const form = clean(word);
+    if (european) {
+      const bare = fold(form);
+      if (!/^\p{Script=Latin}/u.test(bare) || isNumberWord(bare, european)) return;
+      if (EUROPEAN[european].functionWords.has(bare)) opportunities.add("functionWords");
+      if (roles.has(bare)) opportunities.add("relations");
+      if (modals.has(bare)) opportunities.add("degree");
+      if (isElided(form, european)) opportunities.add("contractions");
+      if (bare.length >= 4) opportunities.add("nearMisses");
+      if (bare.length >= LONG[european]) opportunities.add("longWords");
+      if (isInflected(bare, european)) opportunities.add("wordEndings");
+      return;
+    }
     if (!latin(form)) return;
     if (FUNCTION_WORDS.has(form)) opportunities.add("functionWords");
     if (ROLE_WORDS.has(form)) opportunities.add("relations");
@@ -578,9 +827,9 @@ function inspect(sentence, grade, answered) {
         ...edit.expected.map((index) => reference.get(index)),
         ...edit.actual.map((index) => response.get(index))
       ];
-      const contrast = typed && expected !== typed && ROLE_WORDS.has(expected) && ROLE_WORDS.has(typed) ? "relations" : typed && expected !== typed && MODALS.has(expected) && MODALS.has(typed) ? "degree" : null;
+      const contrast = typed && expected !== typed && listed(roles, expected) && listed(roles, typed) ? "relations" : typed && expected !== typed && listed(modals, expected) && listed(modals, typed) ? "degree" : null;
       const cue = cues.find((key2) => key2 === "negation") ?? cues.find(Boolean) ?? contrast;
-      const key = cue ?? category(word, typed, edit.kind);
+      const key = cue ?? category(word, typed, edit.kind, european);
       const kind = cue && edit.kind === "near" ? "replacement" : edit.kind;
       words.push({ word, typed, key, kind, missed: kind === "missing", impact: !!cue });
       if (key) errors.add(key);
@@ -597,7 +846,7 @@ function inspect(sentence, grade, answered) {
 }
 var sentenceSkills = (sentence) => {
   const typed = sentence.userInput?.trim();
-  return inspect(sentence, gradeAnswer(typed || "", sentence.transcript), !!typed).skills;
+  return inspect(sentence, gradeAnswer(typed || "", sentence.transcript, sentence.language), !!typed).skills;
 };
 
 // src/utils/coach.ts
@@ -624,7 +873,7 @@ function wordContrasts(grade) {
   return [...words.values()];
 }
 var coachEvent = (index, sentence, review) => {
-  const grade = gradeAnswer(sentence.userInput ?? "", sentence.transcript);
+  const grade = gradeAnswer(sentence.userInput ?? "", sentence.transcript, sentence.language);
   return {
     id: measurementId(),
     index,
@@ -638,8 +887,8 @@ var coachEvent = (index, sentence, review) => {
 
 // <stdin>
 var entries = JSON.parse((0, import_node_fs.readFileSync)(0, "utf8"));
-var graded = entries.map(({ index, transcript, userInput, start, end }) => {
-  const { score, units, keys, errors, impact, wrongWords } = coachEvent(index, { transcript, userInput, start, end }, false);
+var graded = entries.map(({ index, transcript, userInput, start, end, language }) => {
+  const { score, units, keys, errors, impact, wrongWords } = coachEvent(index, { transcript, userInput, start, end, language }, false);
   return { score, units, skills: keys, errors, impact, wrong_words: wrongWords };
 });
 process.stdout.write(JSON.stringify(graded));
