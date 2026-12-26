@@ -373,6 +373,35 @@ def list_channel_videos(channel_id, visibility=VISIBILITY_ALL):
     return videos
 
 
+# What the lists across channels need of a video: everything but its transcripts
+LIST_FIELDS = ('video_id', 'title', 'link', 'visibility', 'created_at', 'updated_at', 'transcript_source',
+               'is_refined', 'refined_at', 'refine_version', 'refine_method', 'tags', 'difficulty', 'audio_metrics')
+
+
+def _grade(channel_id, video_id, video_data, language):
+    """The difficulty grade, from the video hash when it holds one, else graded from the transcript and stored."""
+    grade, usable = difficulty.stored_grade(video_data, language)
+    if usable:
+        return grade
+    grade, new_value = difficulty.cached_grade(repository.get_video(channel_id, video_id), language)
+    if new_value:
+        repository.set_video_field(channel_id, video_id, 'difficulty', new_value)
+    return grade
+
+
+def _public_videos(channels, extra=()):
+    """Yield (channel, video) for every public video of the channels, graded, without transcripts
+    (unless 'transcript' is in `extra`)."""
+    by_id = {channel['id']: channel for channel in channels if channel.get('id')}
+    for channel_id, video_id, video in repository.iter_video_fields(by_id, LIST_FIELDS + tuple(extra)):
+        if video.get('visibility') != VISIBILITY_PUBLIC:
+            continue
+        grade = _grade(channel_id, video_id, video, by_id[channel_id].get('language'))
+        video = _decode_video(video)
+        video.update(video_id=video_id, difficulty=grade)
+        yield by_id[channel_id], video
+
+
 LIBRARY_SORTS = ('recent', 'channel', 'difficulty', 'progress')
 LIBRARY_PAGE_MAX = 60
 
@@ -395,22 +424,16 @@ def list_library_videos(progress, language=LANGUAGE_ALL, sort='recent', offset=0
     offset = max(0, int(offset))
 
     videos = []
-    for channel in list_channels(VISIBILITY_PUBLIC, language):
-        channel_id = channel.get('id')
-        if not channel_id:
-            continue
-        for video in list_channel_videos(channel_id, VISIBILITY_PUBLIC):
-            video.pop('transcript', None)
-            video.pop('original_transcript', None)
-            video.pop('review_count', None)
-            video['channel_id'] = channel_id
-            video['channel_name'] = channel.get('name', channel_id)
-            video['channel_image_url'] = avatar_url(channel.get('image_url') or '')
-            key = f"{channel_id}:{video['video_id']}"
-            video['progress'] = progress.get(key, 0)
-            video['started'] = key in progress
-            video['locked'] = opened is not None and key not in opened
-            videos.append(video)
+    for channel, video in _public_videos(list_channels(VISIBILITY_PUBLIC, language)):
+        channel_id = channel['id']
+        video['channel_id'] = channel_id
+        video['channel_name'] = channel.get('name', channel_id)
+        video['channel_image_url'] = avatar_url(channel.get('image_url') or '')
+        key = f"{channel_id}:{video['video_id']}"
+        video['progress'] = progress.get(key, 0)
+        video['started'] = key in progress
+        video['locked'] = opened is not None and key not in opened
+        videos.append(video)
 
     tag_counts = {}
     for video in videos:
@@ -455,35 +478,32 @@ def recommend_videos(progress, channel_id, video_id, per_group=RECOMMENDATIONS_P
     language = channel.get('language') or LANGUAGE_ALL
 
     level = None
+    if channel.get('visibility') == VISIBILITY_PUBLIC:
+        stored = {'difficulty': repository.get_video_field(channel_id, video_id, 'difficulty')}
+        level = (_grade(channel_id, video_id, stored, channel.get('language')) or {}).get('level')
     candidates = []
-    for other in list_channels(VISIBILITY_PUBLIC, language):
-        other_id = other.get('id')
-        if not other_id:
+    for other, video in _public_videos(list_channels(VISIBILITY_PUBLIC, language), ('transcript',) if focus else ()):
+        other_id = other['id']
+        if other_id == channel_id and video['video_id'] == video_id:
             continue
-        for video in list_channel_videos(other_id, VISIBILITY_PUBLIC if other_id != channel_id else VISIBILITY_ALL):
-            if other_id == channel_id and video['video_id'] == video_id:
-                level = (video.get('difficulty') or {}).get('level')
-                continue
-            if video.get('visibility') != VISIBILITY_PUBLIC:
-                continue
-            done = progress.get(f"{other_id}:{video['video_id']}", 0)
-            if done >= 100:
-                continue
-            feature = {}
-            if focus:
-                # Rank by share, with a small sample discount for very short videos.
-                sample = (video.get('transcript') or [])[:80]
-                hits = sum(matches(row, focus) for row in sample if isinstance(row, dict))
-                if hits:
-                    feature = {'focus': focus, '_priority': hits / (len(sample) + 8)}
-            candidates.append({
-                **feature,
-                'video_id': video['video_id'], 'title': video.get('title', ''), 'link': video.get('link', ''),
-                'channel_id': other_id, 'channel_name': other.get('name', other_id),
-                'channel_image_url': other.get('image_url', ''), 'difficulty': video.get('difficulty'),
-                'progress': done,
-                '_added': video.get('updated_at') or video.get('created_at') or 0,
-            })
+        done = progress.get(f"{other_id}:{video['video_id']}", 0)
+        if done >= 100:
+            continue
+        feature = {}
+        if focus:
+            # Rank by share, with a small sample discount for very short videos.
+            sample = (video.get('transcript') or [])[:80]
+            hits = sum(matches(row, focus) for row in sample if isinstance(row, dict))
+            if hits:
+                feature = {'focus': focus, '_priority': hits / (len(sample) + 8)}
+        candidates.append({
+            **feature,
+            'video_id': video['video_id'], 'title': video.get('title', ''), 'link': video.get('link', ''),
+            'channel_id': other_id, 'channel_name': other.get('name', other_id),
+            'channel_image_url': other.get('image_url', ''), 'difficulty': video.get('difficulty'),
+            'progress': done,
+            '_added': video.get('updated_at') or video.get('created_at') or 0,
+        })
 
     candidates.sort(key=lambda v: v['_added'], reverse=True)
     candidates.sort(key=lambda v: (v['progress'] > 0, v['channel_id'] != channel_id))
@@ -587,47 +607,24 @@ def batch_update_visibility(channel_id, new_visibility):
 # Random video
 
 def pick_random_video():
-    """Pick a channel weighted by its number of public videos, then a public video from it.
-    Returns (video, total public videos)."""
-    public_channels = []
-    for channel_id, channel_data in repository.iter_channels():
-        if not channel_data or channel_data.get('visibility', '').lower() != 'public':
-            continue
-        channel_videos = [
-            {'video_id': video_id, 'video_data': video_data}
-            for video_id, video_data in repository.iter_channel_videos(channel_id)
-            if video_data and video_data.get('visibility', '').lower() == 'public'
-        ]
-        if channel_videos:
-            public_channels.append({
-                'channel_id': channel_id,
-                'channel_data': channel_data,
-                'video_count': len(channel_videos),
-                'videos': channel_videos
-            })
-
-    if not public_channels:
+    """Pick a channel weighted by its number of public videos, then a public video from it: every public
+    video is as likely as any other. Returns (video, total public videos)."""
+    found = list(_public_videos(list_channels(VISIBILITY_PUBLIC)))
+    if not found:
         logger.warning("No public channels with videos found for random selection")
         raise ContentError("No public videos available for random selection", 404)
-
-    total_videos = sum(ch['video_count'] for ch in public_channels)
-    weights = [ch['video_count'] for ch in public_channels]
-    selected_channel = random.choices(public_channels, weights=weights, k=1)[0]
-    selected_video_info = random.choice(selected_channel['videos'])
-    video_data = selected_video_info['video_data']
-    grade, new_value = difficulty.cached_grade(video_data, selected_channel['channel_data'].get('language'))
-    if new_value:
-        repository.set_video_field(selected_channel['channel_id'], selected_video_info['video_id'], 'difficulty', new_value)
+    total_videos = len(found)
+    channel, video = random.choice(found)
 
     random_video = {
-        'channel_id': selected_channel['channel_id'],
-        'video_id': selected_video_info['video_id'],
-        'video_title': selected_video_info['video_data'].get('title', 'Unknown Title'),
-        'video_link': selected_video_info['video_data'].get('link', ''),
-        'channel_name': selected_channel['channel_data'].get('name', 'Unknown Channel'),
-        'channel_image_url': avatar_url(selected_channel['channel_data'].get('image_url') or ''),
-        'language': selected_channel['channel_data'].get('language', 'en'),
-        'difficulty': grade,
+        'channel_id': channel['id'],
+        'video_id': video['video_id'],
+        'video_title': video.get('title', 'Unknown Title'),
+        'video_link': video.get('link', ''),
+        'channel_name': channel.get('name', 'Unknown Channel'),
+        'channel_image_url': channel['image_url'],
+        'language': channel.get('language', 'en'),
+        'difficulty': video['difficulty'],
     }
     logger.info(f"Selected random video: {random_video['video_id']} from channel {random_video['channel_id']} (total available: {total_videos})")
     return random_video, total_videos

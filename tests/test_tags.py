@@ -134,3 +134,33 @@ def test_an_admin_sets_a_videos_tags(env, resource_redis):
     assert client.put(url, headers=admin, json={'tags': []}).status_code == 200
     video = resource_redis.hgetall(f'video:{CH}:v3')
     assert tags.stored(video) == [] and video['title'] == 'Untagged'
+
+
+def test_the_library_grades_without_reading_transcripts_again(env, resource_redis, monkeypatch):
+    from content import repository, transcript_versions
+    client, _ = env
+    first = client.get('/service/videos?language=en').json['videos']
+    graded = resource_redis.hget(f'video:{CH}:v1', 'difficulty')
+    assert graded and not any('transcript' in v or 'original_transcript' in v for v in first)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, 'get_video', lambda *_: pytest.fail('a graded video needs no transcript'))
+        assert client.get('/service/videos?language=en').json['videos'] == first
+
+    # A changed transcript drops the grade, so the next list grades the new text
+    video = repository.get_video(CH, 'v1')
+    transcript_versions.publish(CH, 'v1', json.dumps([{'start': 0.0, 'end': 1.0, 'transcript': 'Bats too.'}]),
+                                previous=video['transcript'], source='admin')
+    assert resource_redis.hget(f'video:{CH}:v1', 'difficulty') is None
+    client.get('/service/videos?language=en')
+    assert resource_redis.hget(f'video:{CH}:v1', 'difficulty') not in (None, graded)
+
+
+def test_the_library_keeps_to_public_videos_of_public_channels(env, resource_redis):
+    client, _ = env
+    resource_redis.hset(f'video:{CH}:v2', 'visibility', 'private')
+    resource_redis.hset('channel:ch2', mapping={'id': 'ch2', 'name': 'Two', 'image_url': 'i', 'visibility': 'private',
+                                                 'language': 'en', 'videos': json.dumps(['v9'])})
+    resource_redis.hset('video:ch2:v9', mapping={'video_id': 'v9', 'title': 'Hidden', 'visibility': 'public',
+                                                  'transcript': json.dumps(TRANSCRIPT), 'created_at': 1})
+    assert {v['video_id'] for v in client.get('/service/videos').json['videos']} == {'v1', 'v3'}

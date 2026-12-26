@@ -1,6 +1,7 @@
 """Redis access for the content package: channel and video hashes, the channel's video
 list, transcript filters, and the user progress entries that reference videos."""
 import json
+from itertools import batched
 
 from config import CHANNEL_PREFIX, TRANSCRIPT_FILTERS_PREFIX, USER_PREFIX, VIDEO_PREFIX
 from core.redis_manager import RedisManager
@@ -9,6 +10,20 @@ from content.errors import ContentError
 redis_manager = RedisManager()
 redis_resource_client = redis_manager.get_resource_client()
 redis_user_client = redis_manager.get_user_client()
+
+
+def _scan(pattern):
+    """Matching keys. SCAN walks every key in the database, so take big steps."""
+    return redis_resource_client.scan_iter(pattern, count=1000)
+
+
+def _read(keys, size, command):
+    """(key, reply) for every key, `size` commands to a round trip. `command` queues one on a pipeline."""
+    for batch in batched(keys, size):
+        with redis_resource_client.pipeline(transaction=False) as pipe:
+            for key in batch:
+                command(pipe, key)
+            yield from zip(batch, pipe.execute(), strict=True)
 
 
 def _channel_key(channel_id):
@@ -35,8 +50,8 @@ def save_channel(channel_id, channel_info):
 
 def iter_channels():
     """Yield (channel_id, channel hash) for every channel."""
-    for key in redis_resource_client.scan_iter(f"{CHANNEL_PREFIX}*"):
-        yield key.replace(CHANNEL_PREFIX, ''), redis_resource_client.hgetall(key)
+    for key, channel in _read(_scan(f"{CHANNEL_PREFIX}*"), 100, lambda pipe, key: pipe.hgetall(key)):
+        yield key.replace(CHANNEL_PREFIX, ''), channel
 
 
 def _update_channel_video_list(channel_id, update):
@@ -123,8 +138,21 @@ def delete_video(channel_id, video_id):
 
 def iter_channel_videos(channel_id):
     """Yield (video_id, video hash) for every video in the channel."""
-    for key in redis_resource_client.scan_iter(f"{VIDEO_PREFIX}{channel_id}:*"):
-        yield key.split(':')[-1], redis_resource_client.hgetall(key)
+    for key, video in _read(_scan(f"{VIDEO_PREFIX}{channel_id}:*"), 10, lambda pipe, key: pipe.hgetall(key)):
+        yield key.split(':')[-1], video
+
+
+def iter_video_fields(channel_ids, fields):
+    """Yield (channel_id, video_id, {field: value}) for every video of the channels, absent fields left out.
+
+    One pass over the database whatever the number of channels: reading them one by one with
+    iter_channel_videos walks every key once per channel and loads every transcript.
+    """
+    wanted = set(channel_ids)
+    keys = (key for key in _scan(f"{VIDEO_PREFIX}*") if key.split(':')[1] in wanted)
+    for key, values in _read(keys, 200, lambda pipe, key: pipe.hmget(key, fields)):
+        _, channel_id, video_id = key.split(':')
+        yield channel_id, video_id, {f: v for f, v in zip(fields, values, strict=True) if v is not None}
 
 
 def iter_all_videos():

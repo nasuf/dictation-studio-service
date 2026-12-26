@@ -144,7 +144,7 @@ def publish(channel_id: str, video_id: str, raw: str, *, previous: str, source: 
         pipe.hsetnx(history, 'meta:' + new, json.dumps({'source': source, 'time': str(now)}))
         pipe.hset(vk, mapping=fields)
         if changed:
-            pipe.hdel(vk, 'refined_at')
+            pipe.hdel(vk, 'refined_at', 'difficulty')  # graded again when a list next needs it
         if restore:
             pipe.hdel(vk, 'original_transcript')
 

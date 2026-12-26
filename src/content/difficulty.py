@@ -86,6 +86,20 @@ def grade(transcript, language, audio=None):
             'clarity': round(measures['clarity'], 3) if from_audio else None, 'from_audio': from_audio}
 
 
+def stored_grade(video_data, language):
+    """(grade or None, whether it can be used) from the 'difficulty' field alone, without the transcript.
+
+    Safe because publishing a changed transcript removes the field (content/transcript_versions.py).
+    """
+    try:
+        stored = json.loads(video_data.get('difficulty') or 'null')
+    except json.JSONDecodeError:
+        return None, False
+    if isinstance(stored, dict) and str(stored.get('key')).startswith(f"{VERSION}:{language}:"):
+        return stored.get('grade'), True
+    return None, False
+
+
 def cached_grade(video_data, language):
     """(grade or None, new 'difficulty' field value or None if the stored one is still current).
 
