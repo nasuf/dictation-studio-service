@@ -164,3 +164,23 @@ def test_the_library_keeps_to_public_videos_of_public_channels(env, resource_red
     resource_redis.hset('video:ch2:v9', mapping={'video_id': 'v9', 'title': 'Hidden', 'visibility': 'public',
                                                   'transcript': json.dumps(TRANSCRIPT), 'created_at': 1})
     assert {v['video_id'] for v in client.get('/service/videos').json['videos']} == {'v1', 'v3'}
+
+
+def test_other_languages_show_the_estimated_level_and_keep_it_when_the_text_changes(env, resource_redis):
+    from content import difficulty, repository, transcript_versions
+    client, _ = env
+    resource_redis.hset(f'channel:{CH}', 'language', 'ko')
+    level = lambda: {v['video_id']: v['difficulty'] for v in client.get('/service/videos?language=ko').json['videos']}
+    assert level() == {'v1': None, 'v2': None, 'v3': None}
+
+    resource_redis.hset(f'video:{CH}:v1', difficulty.ESTIMATE, '3')
+    resource_redis.hdel(f'video:{CH}:v1', 'difficulty')
+    assert level()['v1'] == {'level': 3, 'estimated': True}
+    assert [v['video_id'] for v in client.get('/service/videos?language=ko&sort=difficulty').json['videos']][0] == 'v1'
+    transcript_versions.publish(CH, 'v1', json.dumps([{'start': 0.0, 'end': 1.0, 'transcript': '안녕하세요.'}]),
+                                previous=repository.get_video(CH, 'v1')['transcript'], source='admin')
+    assert level()['v1'] == {'level': 3, 'estimated': True}
+
+    # English is measured, whatever a model thinks; nonsense is no level
+    assert 'estimated' not in (difficulty.grade(TRANSCRIPT * 30, 'en', estimate='1') or {})
+    assert difficulty.grade(TRANSCRIPT, 'ko', estimate='9') is None

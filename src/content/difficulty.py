@@ -1,4 +1,5 @@
-"""Video difficulty level (1 easiest - 5 hardest), no AI involved.
+"""Video difficulty level (1 easiest - 5 hardest). English videos are measured, with no AI involved; for the others
+a level a model estimated from the title and subtitles is used, when the video has one (ESTIMATE).
 
 Four measures, each scaled to [0, 1] over the range seen in our English videos (5th-95th percentile,
 December 2026), weighted by how much they lowered our users' dictation accuracy:
@@ -8,7 +9,7 @@ December 2026), weighted by how much they lowered our users' dictation accuracy:
   of the sentences' rates, scaled to the audio measure, so one pause or song doesn't slow a whole video
 - rare_ratio: share of rare words, names left out
 - clarity: share of the words Whisper heard (accent, noise, overlapping voices, music); unknown is typical
-The level cutoffs split our videos' scores into fifths. Only English for now.
+The level cutoffs split our videos' scores into fifths.
 """
 import hashlib
 import json
@@ -18,6 +19,8 @@ import statistics
 from wordfreq import zipf_frequency
 
 VERSION = 2
+# The video hash field with the estimated level of a video that is not in English: "1" to "5"
+ESTIMATE = 'level_estimate'
 WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 # Below this Zipf frequency a word is rare for a learner (vocabulary=3.8, syllable=3.3)
 RARE_ZIPF = 3.5
@@ -66,11 +69,12 @@ def _scaled(value, low, high):
     return min(1.0, max(0.0, (value - low) / (high - low)))
 
 
-def grade(transcript, language, audio=None):
-    """{level, score, wpm, words_per_sentence, rare_ratio, clarity, from_audio} or None if the video
-    can't be graded. audio: {wpm, clarity} measured on the video's audio, if known."""
+def grade(transcript, language, audio=None, estimate=None):
+    """{level, score, wpm, words_per_sentence, rare_ratio, clarity, from_audio}, for other languages than
+    English {level, estimated}, or None if the video can't be graded. audio: {wpm, clarity} measured on the
+    video's audio, if known. estimate: the ESTIMATE field."""
     if language != 'en':
-        return None
+        return {'level': int(estimate), 'estimated': True} if estimate in ('1', '2', '3', '4', '5') else None
     features = _features(transcript)
     if not features:
         return None
@@ -110,7 +114,10 @@ def cached_grade(video_data, language):
     if not transcript_json:
         return None, None
     audio_json = video_data.get('audio_metrics') or ''
+    estimate = video_data.get(ESTIMATE) if language != 'en' else None
     key = f"{VERSION}:{language}:{transcript_hash(transcript_json)}:{transcript_hash(audio_json) if audio_json else '-'}"
+    if estimate:
+        key += f':{estimate}'
     try:
         stored = json.loads(video_data.get('difficulty') or 'null')
     except json.JSONDecodeError:
@@ -121,5 +128,5 @@ def cached_grade(video_data, language):
         audio = json.loads(audio_json) if audio_json else None
     except json.JSONDecodeError:
         audio = None
-    result = grade(json.loads(transcript_json), language, audio if isinstance(audio, dict) else None)
+    result = grade(json.loads(transcript_json), language, audio if isinstance(audio, dict) else None, estimate)
     return result, json.dumps({'key': key, 'grade': result})
