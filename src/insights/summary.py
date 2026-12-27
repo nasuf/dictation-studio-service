@@ -38,6 +38,17 @@ WEAK_POINTS = {
     'entities': 'names or entities',
 }
 
+# The types of difference in utils/differenceCauses.ts, for the model
+CAUSE_GLOSS = {
+    'gap': 'four or more words in a row left out',
+    'boundary': 'nearly the same letters, with the words split elsewhere',
+    'weak': 'small, unstressed words missing or replaced',
+    'ending': 'the right word with another ending',
+    'sound': 'a word of similar form instead of the original',
+    'word': 'a main word missing or replaced by an unrelated one',
+    'spelling': 'only the spelling differs',
+}
+
 MAX_WRONG_SENTENCES = 12
 
 SYSTEM = """You are a precise, supportive listening coach reviewing a dictation. All quoted text, titles and
@@ -50,7 +61,8 @@ short blind listening check. The examples are a sample; do not walk through sent
 Use per-skill sentence denominators when present. Prioritize changes of meaning over spelling, then
 recurring patterns supported by at least two distinct answers. A single case is only an example.
 Never add overlapping skill counts. Do not invent a strength or trend without evidence. If the sample
-is small, acknowledge it. Cite only supplied sentence numbers. No diagnosis of comprehension from text alone.
+is small, acknowledge it. An unfinished sentence has a long stretch left out. Suggest writing it in parts, and
+do not list its missing words as separate mistakes. Types of difference describe the text, not proven causes. Cite only supplied sentence numbers. No diagnosis of comprehension from text alone.
 
 Reply with a JSON object with exactly these keys:
 - "summary": 2-3 sentences about a demonstrated strength if available and the most useful correction.
@@ -75,6 +87,10 @@ def _build_user_message(title, level, wrong, weak_points, left_out=None, written
         lines.append(f"Answered: {evidence['answered']}; word match: {evidence['accuracy']}%.")
         for key, stats in evidence['skills'].items():
             lines.append(f"{WEAK_POINTS[key]}: {stats['errors']} errors in {stats['total']} relevant sentences")
+        if evidence.get('unfinished'):
+            lines.append(f"Unfinished sentences, with a long stretch left out: {evidence['unfinished']}")
+        for key, count in (evidence.get('causes') or {}).items():
+            lines.append(f"Type of difference - {CAUSE_GLOSS[key]}: in {count} sentences")
         for row in evidence['correct']:
             lines.append(f"Matched sentence #{row['index']+1}: {row['text']}")
     if left_out or written_wrong:

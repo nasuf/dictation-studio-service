@@ -70,3 +70,9 @@ def video_analytics():
         "unrefined_videos": total_videos - refined_videos
     }
     return summary, channel_analytics
+
+
+def listening_analytics():
+    """Whether the second listen is used and helps, and what follows the practice of a type of difference."""
+    return {'weeks': repository.listening_weeks(12), 'drills': repository.listening_drills(28),
+            'reports': repository.listening_report_counts()}

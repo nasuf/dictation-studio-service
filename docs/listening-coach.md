@@ -156,3 +156,18 @@ review, and only feeds the diagnosis. Voice answers in auto mode are revealed at
 
 listening_imports.version records which grader measured an account's saved answers. After raising _VERSION in
 listening_history.py each account is measured again on its next visit. Lines reviewed since then are left as they were.
+
+The 40% line for an unfinished answer was checked on the same answers: anywhere from 30% to 60%, 380 to 416 of 485 count
+as complete. Stretches were left out in 3% of the sentences up to 8 words and in 45% of those from 19 words.
+
+## Where learners see the rules
+
+- "How reports work" (ReportGuide.tsx) opens from the reports page and the review of one video. It lists the three kinds
+  of review with their conditions, and the stages at 50 and 150 complete answers. GET /ai/listening-reports returns the
+  limits as minSentences, minPerVideo, interval and stages.
+- GET /ai/listening-reports/progress/{channel}/{video} feeds the hint beside a dictation. It never starts a report.
+- The review of one video counts as the reports do: words inside a stretch left out are no single mistakes, and the types
+  of difference come first. One attempt, named by the digest of its answers, is charged once even if it is measured in a
+  new way later.
+- GET /service/admin/analytics/listening, shown at /admin/listening, holds totals only: second listens per week, and how
+  often new sentences had a type of difference in the 28 days before and after the first finished day on it.

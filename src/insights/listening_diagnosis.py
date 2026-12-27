@@ -8,7 +8,9 @@ from math import sqrt
 from statistics import median
 
 CAUSES = ('gap', 'boundary', 'weak', 'ending', 'sound', 'word', 'spelling')
-# Complete answers before a report names anything (early, marked as such) and before it does so without reservation
+# Complete answers before a report names anything (early, marked as such) and before it does so without reservation.
+# On the 485 saved answers of all accounts in December 2026 they put the match rate within 9 and 5 points. No account
+# had 150 answers yet, so how well named skills hold up on real learners is still to be checked.
 EARLY, FULL = 50, 150
 # Sentences with words of a skill: to show its rate, to name it early, to name it, and to compare two periods
 MIN_SHOWN, MIN_EARLY, MIN_FULL, MIN_COMPARED = 10, 15, 30, 40

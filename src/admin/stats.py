@@ -43,3 +43,17 @@ class AdminAnalytics(Resource):
         except Exception as e:
             logger.error(f"Error retrieving analytics data: {str(e)}")
             return {"error": "Error retrieving analytics data"}, 500
+
+
+@ns.route('/admin/analytics/listening')
+class ListeningAnalytics(Resource):
+    @jwt_required()
+    @admin_required()
+    @ns.doc(responses={200: 'Success', 401: 'Unauthorized Access', 500: 'Server Error'})
+    def get(self):
+        """Get totals on dictation practice: the second listen, drills and listening reports. No personal data"""
+        try:
+            return {**stats_service.listening_analytics(), "timestamp": _now_ms()}, 200
+        except Exception as e:
+            logger.error(f"Error retrieving listening analytics: {type(e).__name__}")
+            return {"error": "Error retrieving analytics data"}, 500

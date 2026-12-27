@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from itertools import islice, zip_longest
 
+from content import repository as videos
 from content.errors import ContentError
 from insights import coach, listening_analysis as analysis, listening_repository as repo, moderation
 from insights import listening_history, semantic_skills, semantic_review
@@ -199,13 +200,33 @@ def _snapshot(records: list[dict]) -> list[dict]:
                  video_rank=i) for i, s in enumerate(records, 1)]
 
 
+def _next(last: dict | None) -> int:
+    """How many qualifying videos the next report needs."""
+    return last['milestone'] + (INTERVAL if last['visible'] else 0) if last else INTERVAL
+
+
+def progress(email: str, channel: str, video: str) -> dict:
+    """How far the language of this video is from its next report. It only reads: a learner who is still
+    practising must not set off a report by looking at the counter."""
+    language = (videos.get_channel(channel) or {}).get('language')
+    if language not in LANGUAGES:
+        raise ContentError('No reports for this video', 404)
+    sources, history = repo.overview(email)
+    records = _by_language(sources).get(language, [])
+    qualified, last = _qualified(records), _last(history, language)
+    return dict(language=language, videos=len(qualified), next=_next(last), first=last is None,
+                complete=sum(r['complete'] for r in qualified), minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO,
+                here=next((r['sentences'] for r in records if r['video_id'] == video), 0),
+                locked=not entitlements.has_ai(email) and _trial_taken(history))
+
+
 def _progress(email: str, language: str, records: list, durations: dict, history: list, ready: bool) -> dict:
     eligible = _qualified(records)
     units = sum(r['units'] for r in records)
     times = [(durations.get(s['channel_id'], {}).get('videos') or {}).get(s['video_id']) for s in records]
     seconds = [v for v in times if isinstance(v, (float, int)) and not isinstance(v, bool) and v >= 0]
     last = _last(history, language)
-    target = last['milestone'] + (INTERVAL if last['visible'] else 0) if last else INTERVAL
+    target = _next(last)
     retold = [r for r in eligible if r['semantic'] >= MIN_PER_VIDEO]
     semantic_count = sum(r['semantic'] for r in retold)
     preview = None
@@ -249,7 +270,8 @@ def overview(email: str, retry_language: str | None = None) -> dict:
                 languages=[_progress(email, lang, rows, durations, history, importing == 'done') for lang, rows in grouped.items()],
                 pending=sorted(pending), failed=sorted(failed - pending),
                 exhausted=exhausted, retryAfterSeconds=countdown,
-                minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO, interval=INTERVAL)
+                minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO, interval=INTERVAL,
+                stages=dict(early=analysis.measures.EARLY, full=analysis.measures.FULL))
 
 
 def get(email: str, report_id: int) -> dict:

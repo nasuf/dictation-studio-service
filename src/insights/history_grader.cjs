@@ -973,8 +973,9 @@ function inspect(sentence, grade, answered) {
       const cue = cues.find((key2) => key2 === "negation") ?? cues.find(Boolean) ?? contrast;
       const key = cue ?? category(word, typed, edit.kind, european);
       const kind = cue && edit.kind === "near" ? "replacement" : edit.kind;
-      words.push({ word, typed, key, kind, missed: kind === "missing", impact: !!cue });
-      if (edit.expected.length && edit.expected.every((index) => gaps.has(index))) continue;
+      const gap = edit.expected.length > 0 && edit.expected.every((index) => gaps.has(index));
+      words.push({ word, typed, key, kind, missed: kind === "missing", impact: !!cue, ...gap && { gap } });
+      if (gap) continue;
       if (key) errors.add(key);
       edit.expected.forEach((index) => {
         if (contrast) contrasts.set(index, contrast);

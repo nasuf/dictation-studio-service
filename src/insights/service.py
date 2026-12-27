@@ -23,6 +23,7 @@ from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner, learner_hashes
 from insights import coach, coach_repository, generator, guide, moderation, repository, summary, word_contexts
+from insights.listening_diagnosis import CAUSES
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
@@ -291,7 +292,14 @@ def _evidence(data, transcript, wrong):
     correct = [{'index': i, 'text': original(i)} for i in data.get('correctIndexes', [])[:2]]
     if len(seen) > answered:
         raise ContentError("Invalid sample size", 400)
-    return dict(answered=answered, accuracy=accuracy, skills=stats, correct=correct)
+    result = dict(answered=answered, accuracy=accuracy, skills=stats, correct=correct)
+    causes, unfinished = data.get('causes'), data.get('unfinished')
+    if isinstance(causes, dict):
+        result['causes'] = {key: causes[key] for key in CAUSES
+                            if type(causes.get(key)) is int and 0 < causes[key] <= answered}
+    if type(unfinished) is int and 0 < unfinished <= answered:
+        result['unfinished'] = unfinished
+    return result
 
 
 def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_language, mistakes=None,
@@ -308,8 +316,10 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
     if not wrong or (evidence and evidence['answered'] < 2):
         return {'skipped': True, 'summary': '', 'tips': [], 'encouragement': '',
                 'quota': entitlements.ai_quota(email, SUMMARY_KIND)}
-    signature = [channel_id, video_id, transcript_hash(raw), ui_language, wrong, weak_points, mistakes, evidence,
-                 str(data.get('answerId', ''))[:80]]
+    answers = str(data.get('answerId', ''))
+    # The digest of all answers names the attempt. Measuring it in another way must not cost a second report.
+    signature = [channel_id, video_id, transcript_hash(raw), ui_language, *(
+        [answers] if re.fullmatch(r'[0-9a-f]{64}', answers) else [wrong, weak_points, mistakes, evidence, answers[:80]])]
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     cached = coach_repository.report(email, fingerprint)
     if cached or data.get('lookupOnly') is True or (data.get('automatic') is True and not entitlements.has_ai(email)):

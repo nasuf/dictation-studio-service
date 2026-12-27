@@ -123,8 +123,14 @@ def test_admin_sets_role(env, redis):
 
 # Admin statistics
 
-def test_admin_stats_and_analytics(env, resource_redis):
+def test_admin_stats_and_analytics(env, resource_redis, redis):
     client, admin, _ = env
+    redis.hset('user:learner@example.test', 'role', 'User')
+    listening = client.get('/service/admin/analytics/listening', headers=admin).json
+    assert (listening['weeks'], listening['drills'], listening['reports']) == ([], [], [])
+    with client.application.app_context():
+        learner = {'Authorization': 'Bearer ' + create_access_token(identity='learner@example.test')}
+    assert client.get('/service/admin/analytics/listening', headers=learner).status_code == 403
     resource_redis.hset('channel:c1', mapping={'name': 'One'})
     resource_redis.hset('channel:c2', mapping={'name': 'Two'})
     resource_redis.hset('video:c1:v1', mapping={'visibility': 'public', 'is_refined': 'true'})

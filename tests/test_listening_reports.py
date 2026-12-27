@@ -484,3 +484,49 @@ def test_counts_that_do_not_add_up_are_dropped_and_the_score_kept(client_info, p
     e['details'].update(change)
     assert c.post('/ai/coach/attempts/ch-en/v1', headers=h, json={'events': [e], 'transcriptVersion': version}).status_code == 200
     assert pg.execute('select score,details from ai.coach_attempts').fetchone() == {'score': 78, 'details': None}
+
+
+def test_progress_is_shown_without_setting_off_a_report(client_info, monkeypatch):
+    c, h, _, calls = client_info
+    monkeypatch.setattr(reports, 'IDLE_MINUTES', 10)
+    seed(client_info, 4)
+    record(client_info, 5, range(3))
+    url = BASE + '/progress/ch-en/v5'
+    data = c.get(url, headers=h).json
+    assert data == dict(language='en', videos=4, next=5, first=True, complete=40, minSentences=50, minPerVideo=5,
+                        here=3, locked=False)
+    record(client_info, 5, range(3, 10))
+    data = c.get(url, headers=h).json
+    assert (data['videos'], data['complete'], data['here']) == (5, 50, 10) and not calls
+    c.get(BASE, headers=h)
+    data = c.get(url, headers=h).json
+    assert len(calls) == 1 and data['locked'] and not data['first'] and data['next'] == 10
+    assert c.get(BASE + '/progress/unknown/v1', headers=h).status_code == 404
+    assert c.get(url).status_code == 401
+    assert c.get(BASE, headers=h).json['stages'] == {'early': 50, 'full': 150}
+
+
+def test_admin_totals_follow_second_listens_and_finished_drills(client_info, pg):
+    from admin import stats_service
+    c, h, r, _ = client_info
+    seed(client_info)
+    version = transcript_hash(r.hget('video:ch-en:v1', 'transcript'))
+    again = event(0)
+    again.update(score=100, errors=[])
+    again['details'].update(second=True, causes=[], ok=8, skills={'numbers': [1, 1]})
+    c.post('/ai/coach/attempts/ch-en/v1', headers=h, json={'events': [again], 'transcriptVersion': version})
+    url = BASE + '/' + str(c.get(BASE, headers=h).json['history'][0]['id'])
+    # Five sentences of the ten in each video had it before; finish the day on it, then answer ten more lines
+    pg.execute("update ai.listening_reports set content=jsonb_set(content,'{views,words,plan,0,cause}','\"sound\"')")
+    clips = c.post(url + '/clips', headers=h, json={'day': 1}).json['items']
+    for clip in clips:
+        record(client_info, int(clip['videoId'][1:]), [clip['index']], review=True)
+    assert c.post(url + '/complete', headers=h, json={'day': 1}).status_code == 200
+    record(client_info, 6, range(1, 11))
+    data = stats_service.listening_analytics()
+    week = data['weeks'][0]
+    assert (week['learners'], week['answers'], week['seconds'], week['solved'], week['improved']) == (1, 60, 1, 1, 0)
+    assert week['secondLearners'] == 1 and week['plays'] == 1.0 and week['unfinished'] == 0
+    assert data['drills'] == [dict(cause='sound', learners=1, before=50, beforeWith=5, after=10, afterWith=0)]
+    assert data['reports'] == [{'stage': 'early', 'reports': 1, 'withAi': 1}]
+    assert EMAIL not in json.dumps(data)
