@@ -103,10 +103,11 @@ def test_test_mode_is_for_admins_only(client, auth_headers, api, redis, monkeypa
     assert not api['sent']
 
 
-def test_real_payments_are_for_admins_until_opened(client, auth_headers, api, redis, monkeypatch):
+def test_real_payments_can_be_closed_to_all_but_admins(client, auth_headers, api, redis, monkeypatch):
     def enabled():
         return client.get('/waffo/products', headers=auth_headers).json['enabled']
     monkeypatch.setattr(config, 'WAFFO_ENVIRONMENT', 'prod')
+    monkeypatch.setattr(config, 'WAFFO_OPEN', False)
     redis.hset(f'user:{TEST_EMAIL}', mapping={'email': TEST_EMAIL})
     assert enabled() is False and _create(client, auth_headers).status_code == 503
     redis.hset(f'user:{TEST_EMAIL}', mapping={'role': 'admin'})

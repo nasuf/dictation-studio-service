@@ -51,7 +51,7 @@ _PAID_QUERY = """query($ref: String!) {
 
 def available_to(email) -> bool:
     """In test mode anyone could "pay" with Waffo's public test cards, so it is for admins only, and so are
-    real payments until WAFFO_OPEN is set."""
+    real payments while WAFFO_OPEN is off."""
     if not (waffo.configured() and config.WAFFO_STORE_ID):
         return False
     if config.WAFFO_ENVIRONMENT == 'prod':
