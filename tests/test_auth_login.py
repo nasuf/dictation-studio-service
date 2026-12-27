@@ -99,3 +99,19 @@ def test_spanish_french_and_german_can_be_picked(auth_client, redis, language):
     resp = client.post('/auth/login', json={'username': 'u', 'avatar': 'a', 'explanation_language': language,
                                             'supabase_access_token': VALID_SUPABASE_TOKEN})
     assert resp.json['user']['explanation_language'] == language
+
+
+@pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
+@pytest.mark.parametrize('picked, stored', [('zh', 'zh'), ('de', 'de'), ('xx', 'en'), (None, 'en')])
+def test_a_new_account_keeps_the_interface_language_chosen_before(auth_client, redis, path, picked, stored):
+    flask_app, client = auth_client
+    body = {'username': 'u', 'avatar': 'a', 'supabase_access_token': VALID_SUPABASE_TOKEN}
+    resp = client.post(path, json={**body, 'language': picked})
+    assert resp.status_code == 200, resp.json
+    assert resp.json['user']['language'] == stored
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'language') == stored
+    # Explanations are a choice of their own
+    assert resp.json['user']['explanation_language'] == 'en'
+    # A later sign-in, on a device set to something else, leaves the account as it is
+    client.post(path, json={**body, 'language': 'ko'})
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'language') == stored

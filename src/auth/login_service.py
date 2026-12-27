@@ -32,6 +32,12 @@ def parse_user_data(user_data):
     return user_info
 
 
+def _signup_language(value):
+    """The interface language of a new account: the one chosen before signing up, else the default.
+    The interface comes in the languages explanations do."""
+    return value if explanation_language.is_valid(value) else USER_LANGUAGE_DEFAULT
+
+
 def _signup_explanation_language(value):
     """What a new account stores: the explanation language picked at sign-up, else the default."""
     return {explanation_language.FIELD: value if explanation_language.is_valid(value) else explanation_language.DEFAULT}
@@ -79,7 +85,7 @@ def save_userinfo(email, data):
         'plan': json.loads(USER_PLAN_DEFAULT),
         'role': USER_ROLE_DEFAULT,
         'dictation_config': json.loads(USER_DICTATION_CONFIG_DEFAULT),
-        'language': USER_LANGUAGE_DEFAULT,
+        'language': _signup_language(data.get('language')),
         **_signup_explanation_language(data.get(explanation_language.FIELD)),
         'updated_at': now,
         'created_at': now
@@ -94,7 +100,7 @@ def save_userinfo(email, data):
                         is_new=True)
 
 
-def login(email, username, avatar, picked_explanation_language=None, invite_code=None):
+def login(email, username, avatar, picked_explanation_language=None, invite_code=None, picked_language=None):
     """/auth/login: create the user with defaults, or update name and avatar keeping every other field.
     Returns the stored user info."""
     if not all([email, username, avatar]):
@@ -107,7 +113,7 @@ def login(email, username, avatar, picked_explanation_language=None, invite_code
         user_data["plan"] = USER_PLAN_DEFAULT
         user_data["role"] = USER_ROLE_DEFAULT
         user_data["dictation_config"] = USER_DICTATION_CONFIG_DEFAULT
-        user_data["language"] = USER_LANGUAGE_DEFAULT
+        user_data["language"] = _signup_language(picked_language)
         user_data.update(_signup_explanation_language(picked_explanation_language))
         user_data["created_at"] = _now_ms()
         logger.info(f"Creating new user: {email}")
