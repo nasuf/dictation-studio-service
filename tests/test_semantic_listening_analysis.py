@@ -42,6 +42,9 @@ def row(rank, index, mode='semantic', **changes):
                 {'text': 'fifteen percent', 'cue': 'fifteen', 'status': 'wrong'},
             ],
         )
+    if mode == 'words':
+        # One of twenty words differs in every sentence, always the same skill
+        record['details'] = dict(words=20, gap=0, ok=19, done=True, skills={'numbers': [0, 1]}, causes=['word'])
     return {**record, **changes}
 
 
@@ -163,7 +166,9 @@ def test_cross_period_semantic_comparison_only_pairs_the_same_difficulty():
         r['score'] = 70 if r['video_rank'] <= 45 else 90
     report = reports.summarize(reports.aggregate(rows, 50), 'zh', use_ai=False)
     assert report['comparison'] is None
+    assert report['semantic']['comparison'].pop('margin') > 0
     assert report['semantic']['comparison'] == {
+        'changed': True,
         'previous': 70,
         'current': 90,
         'level': 3,

@@ -22,7 +22,7 @@ def overview(email: str) -> tuple[list[dict], list[dict]]:
                          (email, STALE, MAX_ATTEMPTS))
             sources = conn.execute("""
                 select distinct on (language,video_id) language,channel_id,video_id,transcript_hash,
-                    sentences,credit,units,qualified_at,words,semantic,saved
+                    sentences,credit,units,qualified_at,words,semantic,saved,complete
                 from ai.listening_coverage where email=%s
                 order by language,video_id,qualified_at nulls last,sentences desc,channel_id,transcript_hash
                 """, (email,))
@@ -38,7 +38,7 @@ def overview(email: str) -> tuple[list[dict], list[dict]]:
         return sources.fetchall(), history.fetchall()
 
 
-def badge(email: str) -> dict:
+def badge(email: str, idle_minutes: int = 0) -> dict:
     with db.connection() as conn:
         result = conn.execute("""
             select exists(select from ai.listening_reports where email=%(email)s and content is not null
@@ -47,14 +47,16 @@ def badge(email: str) -> dict:
                           and claimed_at>=now()-%(stale)s) as pending,
                    exists(select from ai.listening_reports where email=%(email)s and state='pending'
                           and claimed_at<now()-%(stale)s) as stale,
+                   not exists(select from ai.coach_attempts where email=%(email)s
+                              and recorded_at>now()-%(idle)s*interval '1 minute') as idle,
                    exists(select from (
-                              select distinct on (language,video_id) language,video_id,sentences
+                              select distinct on (language,video_id) language,video_id,complete
                               from ai.listening_coverage where email=%(email)s and qualified_at is not null
                               order by language,video_id,qualified_at,sentences desc,channel_id,transcript_hash
-                          ) s group by s.language having sum(sentences)>=50 and count(*) >= 5 + coalesce(
+                          ) s group by s.language having sum(complete)>=50 and count(*) >= 5 + coalesce(
                               (select max(milestone) from ai.listening_reports r
                                where r.email=%(email)s and r.language=s.language),0)) as due
-            """, {'email': email, 'stale': STALE}).fetchone()
+            """, {'email': email, 'stale': STALE, 'idle': idle_minutes}).fetchone()
         assert result is not None
         return result
 
@@ -154,8 +156,9 @@ def measurements(job: dict) -> list[dict]:
             ), observed as (
                 select a.channel_id,a.video_id,a.transcript_hash,a.sentence_index,a.mode,a.level,
                        a.first_try,a.score,a.units,a.skills,a.errors,a.impact,a.dimensions,
-                       a.recorded_at,a.wrong_words,s.video_rank,case when a.first_try then 'first' else 'review' end as source,
-                       a.meaning_points as points,a.paired_score
+                       a.recorded_at,a.wrong_words,s.video_rank,case when a.first_try then 'first'
+                            when (a.details->>'second')::boolean then 'second' else 'review' end as source,
+                       a.meaning_points as points,a.paired_score,a.details
                 from ai.coach_attempts a join cohort s using(channel_id,video_id,transcript_hash)
                 where a.email=%(email)s and a.language=%(language)s and a.recorded_at<=%(cutoff)s
                 union all
@@ -163,7 +166,7 @@ def measurements(job: dict) -> list[dict]:
                 select h.channel_id,h.video_id,h.transcript_hash,h.sentence_index,h.mode,h.level,
                        false,h.score,h.units,h.skills,h.errors,h.impact,h.dimensions,
                        coalesce(h.practiced_at,i.completed_at),h.wrong_words,s.video_rank,'saved',
-                       h.meaning_points,null::smallint
+                       h.meaning_points,null::smallint,h.details
                 from ai.listening_saved h join ai.listening_imports i using(email)
                 join cohort s using(channel_id,video_id,transcript_hash)
                 where h.email=%(email)s and h.language=%(language)s and i.state='done'
@@ -185,7 +188,8 @@ def measurements(job: dict) -> list[dict]:
                    o.source,coalesce(o.points,case when p.attempts=1 and p.answered_at<=%(cutoff)s
                            then p.result->'points' else p.paired_snapshot->'result'->'points' end) as points,
                    coalesce(o.paired_score,case when p.attempts=1 and p.answered_at<=%(cutoff)s
-                           then p.paired_score else (p.paired_snapshot->>'pairedScore')::int end) as paired_score
+                           then p.paired_score else (p.paired_snapshot->>'pairedScore')::int end) as paired_score,
+                   o.details,%(language)s::text as language
             from observed o left join pairs p on o.video_rank=p.video_rank and o.sentence_index=p.sentence_index
                 and o.mode='semantic' and o.first_try
             union all
@@ -193,7 +197,7 @@ def measurements(job: dict) -> list[dict]:
                    true,(p.result->>'score')::integer,0,'{}','{}',false,
                    jsonb_build_object('main_idea',p.result->'main_idea','details',p.result->'details',
                                       'accuracy',p.result->'accuracy'),p.answered_at,null,p.video_rank,'first',
-                   p.result->'points',p.paired_score
+                   p.result->'points',p.paired_score,null::jsonb,%(language)s::text
             from pairs p
             where p.answered_at<=%(cutoff)s and p.paired_score is not null and p.attempts=1 and p.result is not null
               and not exists(select from observed o where o.mode='semantic' and o.first_try
@@ -206,7 +210,8 @@ def measurements(job: dict) -> list[dict]:
 def recent(email: str, language: str, days: int, level: int | None) -> list[dict]:
     with db.connection() as conn:
         return conn.execute("""
-            select recorded_at,mode,first_try,units,score,dimensions
+            select recorded_at,mode,first_try,units,score,dimensions,details,
+                   case when (details->>'second')::boolean then 'second' end as source
             from ai.coach_attempts
             where email=%s and language=%s and recorded_at>=now()-%s
               and (%s::int is null or level=%s)

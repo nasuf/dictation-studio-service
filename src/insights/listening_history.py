@@ -21,6 +21,8 @@ from users import repository as users
 log = logging.getLogger(__name__)
 _GRADER = Path(__file__).with_name('history_grader.cjs')
 _slots = threading.BoundedSemaphore(1)
+# Raise it when the grader measures something new. Saved answers are then measured again.
+_VERSION = 2
 _LANGS = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 
 
@@ -28,10 +30,10 @@ def _state(email: str) -> dict | None:
     with db.connection() as conn:
         return conn.execute(
             """
-            select state, touched_at < now() - case when state='failed' then interval '1 minute'
+            select case when state='done' and version<%s then 'outdated' else state end as state, touched_at < now() - case when state='failed' then interval '1 minute'
                                                 else interval '5 minutes' end as stale
             from ai.listening_imports where email=%s""",
-            (email,),
+            (_VERSION, email),
         ).fetchone()
 
 
@@ -40,14 +42,16 @@ def _claim(email: str, token, empty: bool) -> bool:
         return (
             conn.execute(
                 """
-            insert into ai.listening_imports as i(email,state,token,completed_at)
-            values (%s,%s,%s,case when %s then now() end)
-            on conflict(email) do update set token=excluded.token,state=excluded.state,touched_at=now(),
-                                          completed_at=excluded.completed_at
+            insert into ai.listening_imports as i(email,state,token,completed_at,version)
+            values (%s,%s,%s,case when %s then now() end,%s)
+            on conflict(email) do update set version=excluded.version,token=excluded.token,state=excluded.state,touched_at=now(),
+                                          -- Reports made after the first import keep reading these answers
+                                          completed_at=coalesce(i.completed_at,excluded.completed_at)
             where (i.state='pending' and i.touched_at<now()-interval '5 minutes')
                or (i.state='failed' and i.touched_at<now()-interval '1 minute')
+               or (i.state='done' and i.version<excluded.version)
             """,
-                (email, 'done' if empty else 'pending', token, empty),
+                (email, 'done' if empty else 'pending', token, empty, _VERSION),
             ).rowcount
             == 1
         )
@@ -83,18 +87,42 @@ def _save(email: str, token, rows: list[dict]) -> None:
                 """
                 insert into ai.listening_saved
                     (email,channel_id,video_id,transcript_hash,language,level,sentence_index,mode,score,units,
-                     skills,errors,impact,dimensions,wrong_words,meaning_points,practiced_at)
+                     skills,errors,impact,dimensions,wrong_words,meaning_points,practiced_at,details)
                 select %s,channel_id,video_id,version,lang,level,idx,mode,score,units,skills,errors,
-                    impact,dimensions,wrong_words,points,stamp
+                    impact,dimensions,wrong_words,points,stamp,details
                 from jsonb_to_recordset(%s) r(channel_id text, video_id text, version text, lang text,
                     level int,idx int,mode text,score int,units int,skills text[],errors text[],impact boolean,
-                    dimensions jsonb,wrong_words jsonb,points jsonb,stamp timestamptz)
+                    dimensions jsonb,wrong_words jsonb,points jsonb,stamp timestamptz,details jsonb)
                 where not exists(select 1 from ai.coach_attempts a where a.email=%s and a.mode=r.mode
                     and a.channel_id=r.channel_id and a.video_id=r.video_id and a.transcript_hash=r.version
                     and a.sentence_index=r.idx and a.first_try)
-                on conflict do nothing
+                on conflict(email,channel_id,video_id,transcript_hash,sentence_index,mode) do update
+                set score=excluded.score,units=excluded.units,skills=excluded.skills,errors=excluded.errors,
+                    impact=excluded.impact,wrong_words=excluded.wrong_words,details=excluded.details
+                -- A review since then may have replaced the saved answer. Keep what was measured before it.
+                where excluded.mode='words' and not exists(select from ai.coach_attempts a
+                    where a.email=excluded.email and a.mode='words' and a.channel_id=excluded.channel_id
+                      and a.video_id=excluded.video_id and a.transcript_hash=excluded.transcript_hash
+                      and a.sentence_index=excluded.sentence_index)
                 """,
                 (email, Jsonb(rows), email),
+            )
+            # First answers recorded before the details existed, when the saved text is still that answer
+            conn.execute(
+                """
+                update ai.coach_attempts a set details=r.details,errors=r.errors,skills=r.skills,
+                                               wrong_words=r.wrong_words,impact=r.impact
+                from jsonb_to_recordset(%s) r(channel_id text,video_id text,version text,idx int,mode text,score int,
+                    skills text[],errors text[],impact boolean,wrong_words jsonb,details jsonb)
+                where a.email=%s and a.first_try and a.mode='words' and r.mode='words' and a.details is null
+                  and a.channel_id=r.channel_id and a.video_id=r.video_id and a.transcript_hash=r.version
+                  and a.sentence_index=r.idx and r.details is not null
+                  and (a.score=r.score or not exists(select from ai.coach_attempts b
+                      where b.email=a.email and b.mode='words' and not b.first_try and b.channel_id=a.channel_id
+                        and b.video_id=a.video_id and b.transcript_hash=a.transcript_hash
+                        and b.sentence_index=a.sentence_index))
+                """,
+                (Jsonb(rows), email),
             )
 
 
@@ -103,7 +131,7 @@ def _finish(email: str, token, success: bool) -> bool:
         return (
             conn.execute(
                 """update ai.listening_imports set state=%s,touched_at=now(),
-                                   completed_at=case when %s then now() end
+                                   completed_at=coalesce(completed_at,case when %s then now() end)
                                where email=%s and token=%s and state='pending'""",
                 ('done' if success else 'failed', success, email, token),
             ).rowcount
@@ -276,7 +304,7 @@ def _spawn(fn):
 def ensure(email: str) -> str:
     """A login badge and a visit to the page can race. Only the database claim owner imports."""
     state = _state(email)
-    if state and (state['state'] == 'done' or not state['stale']):
+    if state and state['state'] != 'outdated' and (state['state'] == 'done' or not state['stale']):
         return state['state']
     raw = users.redis_user_client.hget(users._user_key(email), 'dictation_progress')
     try:

@@ -30,6 +30,20 @@ def event(rank=1, index=0, score=100, **kwargs):
     return {**row, **kwargs}
 
 
+def measured(row, **changes):
+    """The word counts a client sends along: one word per skill, in a sentence of forty."""
+    if row['mode'] != 'words':
+        return row
+    errors = [k for k in row['skills'] if k in row['errors']]
+    details = dict(words=40, gap=0, ok=40 - len(errors), done=True, causes=['weak'] if errors else [],
+                   skills={k: [int(k not in errors), 1] for k in row['skills']})
+    return {**row, 'details': {**details, **row.get('extra', {}), **changes}}
+
+
+def aggregate(rows, milestone, **options):
+    return analysis.aggregate([measured(r) for r in rows], milestone, **options)
+
+
 def cohort(count):
     return [event(rank, i, 80 if i == 0 else 100) for rank in range(1, count + 1) for i in range(10)]
 
@@ -48,12 +62,14 @@ def test_first_review_and_semantic_denominators_are_separate():
                event(2, 2, 0, first_try=False, units=5)]
     semantic = [event(i, 2, 35, mode='semantic', units=0,
                       dimensions={'main_idea': 1, 'details': 2, 'accuracy': 3}) for i in range(1, 6)]
-    result = analysis.aggregate(ordered(first + reviews + semantic + [
+    result = aggregate(ordered(first + reviews + semantic + [
         event(mode='semantic', units=0, first_try=False, dimensions={'main_idea': 0})]), 5)
-    assert result['accuracy'] == 75 and result['reviewAccuracy'] == 44
+    # Three reviews are too few for a score of their own
+    assert result['accuracy'] == 75 and result['reviewAccuracy'] is None and result['reviewCount'] == 3
     assert result['sentences'] == 2 and result['semanticCount'] == 5
     assert result['repeated'] == result['recovered'] == 1
-    assert ability(result, 'numbers') == dict(key='numbers', mode='words', total=2, errors=1, score=None, previous=None, videos=2)
+    assert ability(result, 'numbers') == dict(
+        key='numbers', mode='words', total=2, errors=1, sentences=2, score=None, low=None, high=None, previous=None, videos=2)
     assert ability(result, 'main_idea')['score'] == 33
     assert ability(result, 'details')['score'] == 67
     assert ability(result, 'accuracy')['errors'] == 0
@@ -72,7 +88,7 @@ def test_focus_requires_recurrence_across_videos_and_matches_exact_evidence():
             row['errors'].append('degree')
         if row['video_rank'] == 1:
             row['errors'].append('functionWords')
-    report = analysis.aggregate(rows, 5)
+    report = aggregate(rows, 5)
     assert len(report['focus']) == 3
     assert all(f['key'] not in ('functionWords', 'degree') for f in report['focus'])
     assert ability(report, 'degree')['score'] is None
@@ -80,11 +96,16 @@ def test_focus_requires_recurrence_across_videos_and_matches_exact_evidence():
     assert ability(report, 'numbers')['score'] == 90
     for item in report['focus']:
         assert (item['errors'], item['total'], item['videos']) == (5, 50, 5)
-        assert item['evidence'] == [
-            {'channelId': 'ch', 'videoId': f'vid{i}', 'transcriptVersion': f'edition{i}', 'index': 0, 'mode': 'words'}
-            for i in (5, 4)]
+        assert item['tentative'] and item['sentences'] == 50
+    # Each sentence illustrates one skill while there are others left
+    assert [[e['videoId'] for e in item['evidence']] for item in report['focus']] == [
+        ['vid5', 'vid4'], ['vid3', 'vid2'], ['vid1', 'vid5']]
+    assert report['focus'][0]['evidence'][0] == {
+        'channelId': 'ch', 'videoId': 'vid5', 'transcriptVersion': 'edition5', 'index': 0, 'mode': 'words'}
     assert [entry['day'] for entry in report['plan']] == list(range(1, 8))
-    assert report['plan'][-1]['skill'] == report['focus'][0]['key']
+    # The common type of difference and the weak skill take turns
+    assert report['plan'][0]['cause'] == report['plan'][-1]['cause'] == 'weak'
+    assert report['plan'][1]['skill'] == report['focus'][0]['key']
     assert report['plan'][-1]['kind'] == 'test'
     assert all(entry['minutes'] in {5, 10, 15} for entry in report['plan'])
 
@@ -98,7 +119,7 @@ def test_frequent_words_count_distinct_sentences_and_use_latest_same_edition_rev
     rows[40]['wrong_words'] = [{'word': '??'}]
 
     def check(state, repeated, fixed):
-        report = analysis.aggregate(ordered(rows), 5)
+        report = aggregate(ordered(rows), 5)
         assert len(report['words']) == 1
         word = report['words'][0]
         assert word['status'] == state and word['errors'] == 2 and word['videos'] == 2
@@ -118,7 +139,7 @@ def test_frequent_words_count_distinct_sentences_and_use_latest_same_edition_rev
 
 def test_recovered_targets_are_not_promoted_as_unresolved_weaknesses():
     rows = cohort(5) + [event(i, first_try=False, recorded_at=START + timedelta(days=8)) for i in range(1, 6)]
-    result = analysis.aggregate(rows, 5)
+    result = aggregate(rows, 5)
     assert result['focus'] == []
     assert result['repeated'] == result['recovered'] == 5
     assert ability(result, 'numbers')['errors'] == 5
@@ -128,23 +149,29 @@ def test_recovered_targets_are_not_promoted_as_unresolved_weaknesses():
 def test_last_five_comparison_excludes_unknown_difficulty_and_avoids_cherry_picking():
     rows = []
     for rank in range(1, 12):
-        level = {1: 3, 2: 3, 6: 3, 7: 3, 3: 2, 8: 2}.get(rank)
-        rows += [event(rank, i, 60 if rank <= 5 else 80, level=level) for i in range(5)]
-    report = analysis.aggregate(rows, 10)
-    assert report['videos'] == 10 and report['sentences'] == 50
-    assert report['comparison'] == {'sentences': 10, 'previousSentences': 10, 'current': 80, 'previous': 60, 'level': 3}
+        level = {1: 3, 2: 3, 3: 3, 6: 3, 7: 3, 8: 3, 4: 2, 9: 2}.get(rank)
+        rows += [event(rank, i, 60 if rank <= 5 else 80, level=level) for i in range(15)]
+    report = aggregate(rows, 10)
+    assert report['videos'] == 10 and report['sentences'] == 150 and report['stage'] == 'full'
+    margin = report['comparison'].pop('margin')
+    assert 0 < margin < 20
+    assert report['comparison'] == {'sentences': 45, 'previousSentences': 45, 'current': 80, 'previous': 60, 'level': 3,
+                                    'changed': True}
+    # A few points are within what other sentences would give
+    close = aggregate([dict(r, score=62) if r['video_rank'] > 5 else r for r in rows], 10)['comparison']
+    assert (close['current'], close['previous'], close['changed']) == (62, 60, False)
     assert report['accuracy'] == 70
     assert ability(report, 'numbers')['previous'] == 0
-    assert analysis.aggregate(rows, 5)['comparison'] is None
-    assert analysis.aggregate(rows[1:], 10)['comparison'] is None
+    assert aggregate(rows, 5)['comparison'] is None
+    assert aggregate(rows[6:], 10)['comparison'] is None
     one_video = [dict(row, video_id='same') if row['video_rank'] <= 5 else row for row in rows]
-    assert analysis.aggregate(one_video, 10)['comparison'] is None
-    assert analysis.aggregate([dict(r, level=None) for r in rows], 10)['comparison'] is None
+    assert aggregate(one_video, 10)['comparison'] is None
+    assert aggregate([dict(r, level=None) for r in rows], 10)['comparison'] is None
 
 
 def test_long_term_comparison_uses_disjoint_windows_and_localized_measurements():
     rows = [event(i, j, 60 if i <= 25 else 80 if i <= 40 else 90) for i in range(1, 51) for j in range(5)]
-    report = analysis.aggregate(rows, 50)
+    report = aggregate(rows, 50)
     assert report['_longTerm'][50]['previous'] == 60
     assert report['_longTerm'][20]['previous'] == 80
     assert report['_longTerm'][20]['current'] == 90
@@ -152,7 +179,7 @@ def test_long_term_comparison_uses_disjoint_windows_and_localized_measurements()
     assert '_longTerm' not in complete and not complete['ai']
     assert '最近 20 个视频' in complete['summary'] and '最近 50 个视频' in complete['summary']
     assert '60%' in complete['summary'] and '90%' in complete['summary']
-    unknown = analysis.aggregate([dict(r, level=None) for r in rows], 20)
+    unknown = aggregate([dict(r, level=None) for r in rows], 20)
     assert '样本不足' in analysis.summarize(unknown, 'zh')['summary']
 
 
@@ -168,7 +195,7 @@ def test_trends_use_utc_calendar_days_and_do_not_fill_gaps_or_blend_attempts():
         {'date': (today - timedelta(days=1)).date().isoformat(), 'accuracy': 77, 'review': 93, 'sentences': 1,
          'semantic': None, 'semanticReview': None, 'semanticCount': 0},
         {'date': today.date().isoformat(), 'accuracy': None, 'review': None, 'sentences': 0, 'semantic': 80, 'semanticReview': None, 'semanticCount': 1}]
-    stage = analysis.aggregate(rows, 5)
+    stage = aggregate(rows, 5)
     assert len(stage['trends']) == 3 and stage['trends'][0]['accuracy'] == 60
     assert analysis.trend([], 30) == []
 
@@ -176,16 +203,16 @@ def test_trends_use_utc_calendar_days_and_do_not_fill_gaps_or_blend_attempts():
 @pytest.mark.parametrize(('language', 'token'), [('zh', '视频'), ('zhTraditional', '影片'), ('en', 'videos'),
                                                 ('ja', '動画'), ('ko', '동영상')])
 def test_rule_only_report_supports_all_explanation_languages(language, token):
-    report = analysis.aggregate(cohort(5), 5)
+    report = aggregate(cohort(5), 5)
     for result in (analysis.summarize(report, language, api_key='unused', use_ai=False),
                    analysis.summarize(report, language)):
         assert result['ai'] is False and token in result['summary']
         assert result['tips'] and result['strengths'] and len(result['plan']) == 7
         assert '_longTerm' not in result and 'summary' not in report
-    assert not analysis.summarize(analysis.aggregate([], 5), language, api_key='unused')['ai']
+    assert not analysis.summarize(aggregate([], 5), language, api_key='unused')['ai']
 
 
-@pytest.mark.parametrize('failure', ['overload', 'timeout', 'json', 'unverified', 'keys', 'language', 'number'])
+@pytest.mark.parametrize('failure', ['overload', 'timeout', 'json', 'unverified', 'tips', 'language', 'number'])
 def test_failed_or_unverified_commentary_never_retries_or_changes_facts(monkeypatch, failure):
     calls = []
 
@@ -197,8 +224,8 @@ def test_failed_or_unverified_commentary_never_retries_or_changes_facts(monkeypa
                        notes=[dict(key='numbers', note='Write the quantity separately.')])
         if failure == 'unverified':
             payload['summary'] = 'You misheard the speaker.'
-        if failure == 'keys':
-            payload['notes'][0]['key'] = 'invented'
+        if failure == 'tips':
+            payload['tips'] = ['You heard 3 words.']
         if failure == 'language':
             payload['summary'] = '测试'
         if failure == 'number':
@@ -210,7 +237,7 @@ def test_failed_or_unverified_commentary_never_retries_or_changes_facts(monkeypa
         return result
 
     monkeypatch.setattr(generator.requests, 'post', provider)
-    report = analysis.aggregate(cohort(5), 5)
+    report = aggregate(cohort(5), 5)
     result = analysis.summarize(report, 'en', 'unused')
     assert result == analysis.summarize(report, 'en', use_ai=False)
     assert len(calls) == 1
@@ -233,7 +260,7 @@ def test_one_bounded_model_request_never_sends_identity_or_raw_attempts(monkeypa
     for row in rows:
         row['wrong_words'] = [{'word': 'fifteen', 'typed': 'SECRET_TYPED'}]
         row['transcript'] = 'SECRET_LINE'
-    report = analysis.aggregate(rows, 50)
+    report = aggregate(rows, 50)
     result = analysis.summarize(report, 'en', 'test')
     assert result['ai'] and result['accuracy'] == 98
     assert result['focus'][0]['note'].startswith('Retell')
@@ -251,8 +278,92 @@ def test_late_first_milestone_includes_all_fifty_first_answers(count):
     rows.extend(event(count, i + 5) for i in range(50 - len(rows)))
     snapshot = rows[-1]['recorded_at']
     rows.append(event(count, 51, 0, recorded_at=snapshot + timedelta(days=1)))
-    result = analysis.aggregate(rows, count, cutoff=snapshot)
+    result = aggregate(rows, count, cutoff=snapshot)
     assert (result['videos'], result['sentences'], result['accuracy']) == (count, 50, 100)
     assert result['comparison'] is None
     assert all(a['previous'] is None for a in result['abilities'])
-    assert not analysis.aggregate(rows, count, cutoff=snapshot + timedelta(days=100))['trends']
+    assert not aggregate(rows, count, cutoff=snapshot + timedelta(days=100))['trends']
+
+
+def test_unfinished_sentences_are_counted_apart_and_lower_no_skill():
+    rows = cohort(6)
+    for row in rows:
+        if row['sentence_index'] >= 8:
+            row.update(score=10, skills=['numbers'], errors=['numbers'], extra=dict(gap=30, ok=2, done=False, causes=['gap']))
+    report = aggregate(rows, 6)
+    assert (report['sentences'], report['complete'], report['incomplete']) == (60, 48, 12)
+    assert report['accuracy'] == 98 and ability(report, 'numbers')['total'] == 48
+    assert report['stage'] == 'collecting' and report['needed'] == 50 and report['focus'] == []
+    gap = report['diagnosis']['causes'][0]
+    assert (gap['key'], gap['sentences'], gap['videos']) == ('gap', 12, 6)
+    assert report['plan'][0]['cause'] == 'gap' and report['plan'][0]['skill'] is None
+    text = analysis.summarize(report, 'zh', use_ai=False)['summary']
+    assert '60 句中，你完整作答了 48 句' in text and '50 句' in text and '建议先练' not in text
+
+
+def test_a_skill_is_named_only_when_clearly_weaker_than_the_others():
+    """Differences spread evenly over every skill are not a weakness in any of them."""
+    rows = [event(rank, i, 80, errors=[]) for rank in range(1, 11) for i in range(20)]
+    for i, row in enumerate(rows):
+        row['skills'] = ['numbers', 'functionWords', 'longWords']
+        row['errors'] = [row['skills'][i % 3]] if i % 5 == 0 else []
+    even = [measured(r, words=3, ok=3 - len(r['errors'])) for r in rows]
+    report = analysis.aggregate(even, 10)
+    assert report['stage'] == 'full' and report['focus'] == []
+    assert '没有哪一项明显弱于' in analysis.summarize(report, 'zh', use_ai=False)['summary']
+    for i, row in enumerate(rows):
+        row['errors'] = ['longWords'] if i % 3 == 0 else []
+    weak = analysis.aggregate([measured(r, words=12, ok=12 - len(r['errors'])) for r in rows], 10)
+    assert [f['key'] for f in weak['focus']] == ['longWords'] and not weak['focus'][0]['tentative']
+    skill = ability(weak, 'longWords')
+    assert skill['low'] < skill['score'] < skill['high']
+
+
+def test_one_long_video_does_not_decide_the_average():
+    rows = [event(1, i, 20) for i in range(60)] + [event(rank, i) for rank in range(2, 6) for i in range(5)]
+    assert aggregate(rows, 5)['accuracy'] == 73  # 10 of the 60 count, against 20 others; unweighted it is 40
+
+
+def test_a_second_listen_is_neither_a_first_answer_nor_a_review():
+    rows = cohort(5)
+    for row in rows:
+        if row['sentence_index'] == 0:
+            row['extra'] = dict(plays=2, rate=0.75)
+        else:
+            row['extra'] = dict(plays=1)
+    again = [event(rank, 0, 100 if rank < 4 else 90, first_try=False, source='second',
+                   errors=[], extra=dict(causes=[] if rank < 4 else ['sound'])) for rank in range(1, 6)]
+    report = aggregate(ordered(rows + again), 5)
+    assert report['reviewCount'] == report['repeated'] == report['recovered'] == 0
+    assert report['sentences'] == 50 and all(day['review'] is None for day in report['trends'])
+    assert report['diagnosis']['second'] == dict(count=5, solved=3, improved=2, persistent=[dict(key='sound', sentences=2)])
+    assert report['diagnosis']['listens'] == dict(count=50, average=1.1, once=45, slowed=5)
+
+
+def test_long_sentences_are_compared_only_with_enough_of_both():
+    rows = cohort(5)
+    for row in rows:
+        long = row['sentence_index'] >= 5
+        row['extra'] = dict(words=14 if long else 6, gap=5 if long and row['sentence_index'] == 9 else 0)
+    assert aggregate(rows, 5)['diagnosis']['length'] == dict(
+        limit=9, short=dict(total=25, gaps=0), long=dict(total=25, gaps=5))
+    assert aggregate(rows[:5], 5)['diagnosis']['length'] is None
+
+
+def test_answers_without_details_support_scores_but_no_skill_conclusion():
+    report = analysis.aggregate(cohort(6), 6)
+    assert report['accuracy'] == 98 and report['complete'] == 60
+    assert report['focus'] == [] and report['diagnosis'] is None
+    assert all(a['total'] == 0 and a['score'] is None for a in report['abilities'])
+
+
+def test_one_unusable_note_or_tip_does_not_discard_the_comment(monkeypatch, caplog):
+    reply = dict(summary='Quantities differ in several answers.', tips=['Replay the amount.', 'Try 3 times.', None],
+                 notes=[dict(key='invented', note='Listen again.'), dict(key='numbers', note='99% wrong'), 'odd'])
+    monkeypatch.setattr(generator, '_chat', lambda *a, **k: (reply, {}))
+    result = analysis.summarize(aggregate(cohort(5), 5), 'en', 'test')
+    assert result['ai'] and result['tips'] == ['Replay the amount.']
+    assert all('note' not in f for f in result['focus'])
+    reply['summary'] = 'You misheard it.'
+    assert not analysis.summarize(aggregate(cohort(5), 5), 'en', 'test')['ai']
+    assert 'summary has a number or an unsupported claim' in caplog.text

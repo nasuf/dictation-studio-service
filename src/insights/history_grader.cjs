@@ -658,6 +658,19 @@ function collectEdits(expected, actual, pairs, european) {
   finish();
   return { edits, insertions };
 }
+var splitJoined = (units, other) => {
+  const written = new Set(other.map((unit) => unit.key));
+  const joined = /* @__PURE__ */ new Map();
+  other.forEach((unit, i) => {
+    const next = other[i + 1];
+    if (!next || next.token === unit.token) return;
+    if (/^[a-z]{2,}$/.test(unit.key) && /^[a-z]{2,}$/.test(next.key)) joined.set(unit.key + next.key, [unit.key, next.key]);
+  });
+  return units.flatMap((unit) => {
+    const parts = written.has(unit.key) ? void 0 : joined.get(unit.key);
+    return parts ? parts.map((key) => ({ key, token: unit.token })) : [unit];
+  });
+};
 var tokenResults = (tokens, units, statuses, wrong) => {
   const perToken = tokens.map(() => []);
   units.forEach((unit, index) => perToken[unit.token].push(statuses[index]));
@@ -671,6 +684,11 @@ var gradeAnswer = (input, transcript, language) => {
   const european = isEuropean(language) ? language : void 0;
   const expected = tokenize(transcript, european);
   const actual = tokenize(input, european);
+  if (!european) {
+    const [left, right] = [expected.units, actual.units];
+    expected.units = splitJoined(left, right);
+    actual.units = splitJoined(right, left);
+  }
   const { expectedStatus, actualStatus, pairs } = align(
     expected.units.map((u) => u.key),
     actual.units.map((u) => u.key),
@@ -687,16 +705,140 @@ var gradeAnswer = (input, transcript, language) => {
   };
 };
 
-// src/utils/weakPoints.ts
-var FUNCTION_WORDS = new Set("a an the to of in on at for from with by as into onto about than and or but so if is am are was were be been being do does did have has had will would can could shall should may might must it its he him his she her they them their we us our you your i me my this that these those there".split(" "));
+// src/utils/wordForms.ts
+var FUNCTION_WORDS = new Set("a an the to of in on at for from with by as into onto about than and or but so if is am are was were be been being do does did have has had will would can could shall should may might must it its he him his her she they them their we us our you your i me my this that these those there".split(" "));
 var ENDING = /(?:ies|es|s|ed|ing)$/;
 var CONTRACTION = /(?:n't|'re|'ve|'ll|'m|'d|'s)$/;
+var cleanWord = (word) => word.normalize("NFKC").toLowerCase().replace(/[’‘`´ʼ]/g, "'").replace(/^[^\p{L}\p{N}$€£¥%+−-]+|[^\p{L}\p{N}\p{M}%°]+$/gu, "");
+var isLatinWord = (word) => /^[a-z][a-z'-]*$/.test(word);
+function sameStem(a, b) {
+  if (a === b || !isLatinWord(a) || !isLatinWord(b)) return false;
+  const [long, short] = a.length > b.length ? [a, b] : [b, a];
+  return short.length >= 2 && (long.replace(ENDING, "") === short || long.replace(/(?:d|s)$/, "") === short || long.replace(/ies$/, "y") === short || long.replace(/ing$/, "e") === short || long.replace(/([a-z])\1(?:ing|ed)$/, "$1") === short);
+}
+
+// src/utils/differenceCauses.ts
+var DIFFERENCE_CAUSES = ["gap", "boundary", "weak", "ending", "sound", "word", "spelling"];
+var CJK2 = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+var GAP_WORDS = 4;
+var GAP_CHARACTERS = 6;
+function inGap(grade) {
+  const missing = new Set(grade.edits.filter((edit) => edit.kind === "missing").flatMap((edit) => edit.expected));
+  const gaps = /* @__PURE__ */ new Set();
+  let run = [];
+  const close = () => {
+    const limit = run.some((i) => CJK2.test(grade.transcriptResult[i].word)) ? GAP_CHARACTERS : GAP_WORDS;
+    if (run.length >= limit) run.forEach((i) => gaps.add(i));
+    run = [];
+  };
+  if (!grade.originalInputResult.some(({ word }) => cleanWord(word))) return gaps;
+  grade.transcriptResult.forEach(({ word }, i) => {
+    if (!cleanWord(word)) return;
+    if (missing.has(i)) run.push(i);
+    else close();
+  });
+  close();
+  return gaps;
+}
+var SAME_SOUND = [
+  "its it's",
+  "your you're ur",
+  "you u",
+  "are r",
+  "there their they're",
+  "to too two",
+  "whose who's",
+  "hear here",
+  "by buy bye",
+  "for four",
+  "no know",
+  "new knew",
+  "right write",
+  "week weak",
+  "our hour",
+  "one won",
+  "see sea",
+  "be bee",
+  "i eye",
+  "so sew",
+  "some sum",
+  "son sun",
+  "wear where",
+  "whether weather",
+  "which witch",
+  "wait weight",
+  "way weigh",
+  "piece peace",
+  "break brake",
+  "meet meat",
+  "read red",
+  "through threw",
+  "ok okay",
+  "than then"
+].map((group) => new Set(group.split(" ")));
+var sameSound = (a, b) => SAME_SOUND.some((group) => group.has(a) && group.has(b));
+var letters = (words) => fold(words.join("")).replace(/[^\p{L}\p{N}]/gu, "");
+var frame = (word) => letters([word]).replace(/^kn/, "n").replace(/^wr/, "r").replace(/ph/g, "f").replace(/gh/g, "").replace(/ck/g, "k").replace(/c(?=[eiy])/g, "s").replace(/[cq]/g, "k").replace(/x/g, "ks").replace(/z/g, "s").replace(/^[aeiouy]+/, "A").replace(/[aeiouyhw]/g, "").replace(/(.)\1+/g, "$1");
+function similarity(a, b) {
+  const longest = Math.max(a.length, b.length);
+  if (!longest) return 0;
+  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    previous = current;
+  }
+  return 1 - previous[b.length] / longest;
+}
+var isSmall = (word, european) => european ? isElided(word, european) || EUROPEAN[european].functionWords.has(fold(word)) : FUNCTION_WORDS.has(word) || CONTRACTION.test(word);
+function wordCause(expected, typed, european) {
+  const word = expected.join(" ");
+  const answer = typed.join(" ");
+  if (answer) {
+    if (sameSound(word, answer)) return "spelling";
+    if (european ? sameEuropeanStem(fold(word), fold(answer), european) : sameStem(word, answer)) return "ending";
+    if (!isSmall(word, european) && frame(word).length >= 3 && frame(word) === frame(answer)) return "spelling";
+  }
+  if (expected.every((item) => isSmall(item, european))) return "weak";
+  return answer && similarity(letters(expected), letters(typed)) >= 0.5 ? "sound" : "word";
+}
+function diagnoseDifferences(grade, language) {
+  const european = isEuropean(language) ? language : void 0;
+  const gaps = inGap(grade);
+  const found = new Set(gaps.size ? ["gap"] : []);
+  const text = (tokens, indexes) => indexes.map((i) => cleanWord(tokens[i].word)).filter(Boolean);
+  const differences = grade.edits.filter((edit) => !edit.expected.length || !edit.expected.every((i) => gaps.has(i))).map((edit) => ({
+    edit,
+    expected: text(grade.transcriptResult, edit.expected),
+    typed: text(grade.originalInputResult, edit.actual)
+  }));
+  const latin = !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(grade.transcriptResult.map(({ word }) => word).join(""));
+  const follows = (a, b) => !a.length || !b.length || b[0] - a[a.length - 1] === 1;
+  const groups = [];
+  differences.forEach((item) => {
+    const last = groups.at(-1)?.at(-1);
+    if (last && follows(last.edit.expected, item.edit.expected) && follows(last.edit.actual, item.edit.actual)) groups.at(-1).push(item);
+    else groups.push([item]);
+  });
+  for (const group of groups) {
+    const expected = group.flatMap((item) => item.expected);
+    const typed = group.flatMap((item) => item.typed);
+    const causes = group.filter((item) => item.expected.length).map((item) => latin ? wordCause(item.expected, item.typed, european) : "word");
+    const recut = latin && expected.length && typed.length && expected.length + typed.length >= 3 && !causes.includes("ending") && !causes.includes("spelling") && similarity(letters(expected), letters(typed)) >= 0.7;
+    if (recut) found.add("boundary");
+    else causes.forEach((cause) => found.add(cause));
+  }
+  return DIFFERENCE_CAUSES.filter((cause) => found.has(cause));
+}
+
+// src/utils/weakPoints.ts
 var ROLE_WORDS = new Set("i me my we us our they them their you your he him his she her it its".split(" "));
 var MODALS = new Set("may might must could should would can will shall".split(" "));
 var FAST_WPM = 180;
 var LONG = { de: 11, es: 9, fr: 9 };
-var clean = (word) => word.normalize("NFKC").toLowerCase().replace(/[’‘`´ʼ]/g, "'").replace(/^[^\p{L}\p{N}$€£¥%+−-]+|[^\p{L}\p{N}\p{M}%°]+$/gu, "");
-var latin = (word) => /^[a-z][a-z'-]*$/.test(word);
+var GAP_SHARE = 0.4;
 var CUES = [
   ["negation", new Set("no not never neither nor none nobody nothing nowhere cannot without hardly rarely".split(" "))],
   ["time", new Set("monday tuesday wednesday thursday friday saturday sunday january february march april june july august september october november december yesterday today tomorrow tonight noon midnight morning afternoon evening weekend weekly monthly annually early late earlier later soon now then already".split(" "))],
@@ -716,7 +858,7 @@ var EUROPEAN_CUES = ["negation", "time", "direction", "degree", "relations"];
 function europeanCues(tokens, language) {
   const tags = /* @__PURE__ */ new Map();
   tokens.forEach(({ word }, i) => {
-    const form = fold(clean(word));
+    const form = fold(cleanWord(word));
     if (/[%$£€¥°]/.test(form) || form.split("-").some((part) => isNumberWord(part, language))) return tags.set(i, "numbers");
     const cue = EUROPEAN_CUES.find((key) => EUROPEAN[language][key].has(form));
     if (cue) tags.set(i, cue);
@@ -728,7 +870,7 @@ function meaningCues(tokens, language) {
   if (isEuropean(language)) return europeanCues(tokens, language);
   const tags = /* @__PURE__ */ new Map();
   tokens.forEach(({ word }, i) => {
-    const form = clean(word);
+    const form = cleanWord(word);
     if (numericWord(form) || /[%$£€¥°]/.test(form) || form.split("-").some((part) => numericWord(part))) {
       tags.set(i, "numbers");
     } else if (form === "안") tags.set(i, "negation");
@@ -737,7 +879,7 @@ function meaningCues(tokens, language) {
     else {
       const cue = CUES.find(([, words]) => words.has(form));
       if (cue) tags.set(i, cue[0]);
-      else if (i > 0 && !FUNCTION_WORDS.has(form) && !CONTRACTION.test(form) && /^[A-Z][A-Za-z]+$/.test(word.replace(/[.,!?]$/, ""))) {
+      else if (i > 0 && !/[.!?…:]["'”’)]*$/.test(tokens[i - 1].word) && !FUNCTION_WORDS.has(form) && !CONTRACTION.test(form) && /^[A-Z][A-Za-z]+$/.test(word.replace(/[.,!?]$/, ""))) {
         tags.set(i, "entities");
       }
     }
@@ -754,11 +896,6 @@ function meaningCues(tokens, language) {
   }
   return tags;
 }
-function sameStem(a, b) {
-  if (a === b || !latin(a) || !latin(b)) return false;
-  const [long, short] = a.length > b.length ? [a, b] : [b, a];
-  return short.length >= 2 && (long.replace(ENDING, "") === short || long.replace(/(?:d|s)$/, "") === short || long.replace(/ies$/, "y") === short || long.replace(/ing$/, "e") === short || long.replace(/([a-z])\1(?:ing|ed)$/, "$1") === short);
-}
 function europeanCategory(word, typed, kind, language) {
   const form = fold(word);
   if (isElided(word, language)) return "contractions";
@@ -769,7 +906,7 @@ function europeanCategory(word, typed, kind, language) {
 }
 function category(word, typed, kind, language) {
   if (isEuropean(language)) return europeanCategory(word, typed, kind, language);
-  if (!latin(word)) return null;
+  if (!isLatinWord(word)) return null;
   if (CONTRACTION.test(word)) return "contractions";
   if (FUNCTION_WORDS.has(word)) return "functionWords";
   if (typed && sameStem(word, typed)) return "wordEndings";
@@ -790,7 +927,7 @@ function inspect(sentence, grade, answered) {
   const response = meaningCues(grade.originalInputResult, european);
   const opportunities = new Set(reference.values());
   grade.transcriptResult.forEach(({ word }) => {
-    const form = clean(word);
+    const form = cleanWord(word);
     if (european) {
       const bare = fold(form);
       if (!/^\p{Script=Latin}/u.test(bare) || isNumberWord(bare, european)) return;
@@ -803,7 +940,7 @@ function inspect(sentence, grade, answered) {
       if (isInflected(bare, european)) opportunities.add("wordEndings");
       return;
     }
-    if (!latin(form)) return;
+    if (!isLatinWord(form)) return;
     if (FUNCTION_WORDS.has(form)) opportunities.add("functionWords");
     if (ROLE_WORDS.has(form)) opportunities.add("relations");
     if (MODALS.has(form)) opportunities.add("degree");
@@ -816,7 +953,11 @@ function inspect(sentence, grade, answered) {
   if (quick) opportunities.add("fastSentences");
   const errors = /* @__PURE__ */ new Set();
   const words = [];
-  const phrase = (tokens, indexes) => indexes.map((index) => clean(tokens[index].word)).filter(Boolean).join(" ");
+  const gaps = inGap(grade);
+  const contrasts = /* @__PURE__ */ new Map();
+  const endings = /* @__PURE__ */ new Set();
+  const inserted = [];
+  const phrase = (tokens, indexes) => indexes.map((index) => cleanWord(tokens[index].word)).filter(Boolean).join(" ");
   if (answered) {
     for (const edit of grade.edits) {
       const expected = phrase(grade.transcriptResult, edit.expected);
@@ -825,28 +966,82 @@ function inspect(sentence, grade, answered) {
       if (!word) continue;
       const cues = [
         ...edit.expected.map((index) => reference.get(index)),
-        ...edit.actual.map((index) => response.get(index))
+        // A capital the learner typed is not a name that was missed
+        ...edit.actual.map((index) => response.get(index)).filter((key2) => key2 !== "entities")
       ];
       const contrast = typed && expected !== typed && listed(roles, expected) && listed(roles, typed) ? "relations" : typed && expected !== typed && listed(modals, expected) && listed(modals, typed) ? "degree" : null;
       const cue = cues.find((key2) => key2 === "negation") ?? cues.find(Boolean) ?? contrast;
       const key = cue ?? category(word, typed, edit.kind, european);
       const kind = cue && edit.kind === "near" ? "replacement" : edit.kind;
       words.push({ word, typed, key, kind, missed: kind === "missing", impact: !!cue });
+      if (edit.expected.length && edit.expected.every((index) => gaps.has(index))) continue;
       if (key) errors.add(key);
+      edit.expected.forEach((index) => {
+        if (contrast) contrasts.set(index, contrast);
+        if (key === "wordEndings") endings.add(index);
+      });
+      if (cue && !edit.expected.length) inserted.push(cue);
     }
   }
+  const details = answerDetails();
   const fast = answered && quick && grade.completionPercentage < 80;
   if (fast) errors.add("fastSentences");
   for (const key of errors) opportunities.add(key);
   const score = grade.edits.length ? Math.min(99, Math.round(grade.completionPercentage)) : Math.round(grade.completionPercentage);
   return {
     diagnosis: { score, words, fast },
-    skills: { keys: [...opportunities], errors: [...errors], impact: words.some((word) => word.impact) }
+    skills: { keys: [...opportunities], errors: [...errors], impact: words.some((word) => word.impact) },
+    details
   };
+  function answerDetails() {
+    const counts = {};
+    const count = (key, matched) => {
+      const entry = counts[key] ??= [0, 0];
+      entry[1]++;
+      if (matched) entry[0]++;
+    };
+    let total = 0;
+    let gap = 0;
+    let ok = 0;
+    grade.transcriptResult.forEach(({ word, status }, i) => {
+      const form = cleanWord(word);
+      if (!form) return;
+      total++;
+      if (gaps.has(i)) {
+        gap++;
+        return;
+      }
+      const matched = status === "correct";
+      if (matched) ok++;
+      if (quick) count("fastSentences", matched);
+      const cue = reference.get(i);
+      if (cue) count(cue, matched);
+      const bare = european ? fold(form) : form;
+      if (european ? !/^\p{Script=Latin}/u.test(bare) || isNumberWord(bare, european) : !isLatinWord(form)) return;
+      const functional = (european ? EUROPEAN[european].functionWords : FUNCTION_WORDS).has(bare);
+      if (functional) count("functionWords", matched);
+      if (cue !== "relations" && roles.has(bare)) count("relations", contrasts.get(i) !== "relations");
+      if (cue !== "degree" && modals.has(bare)) count("degree", contrasts.get(i) !== "degree");
+      if (european ? isElided(form, european) : CONTRACTION.test(form)) count("contractions", matched);
+      if (bare.replace(/['-]/g, "").length >= (european ? LONG[european] : 8)) count("longWords", matched);
+      const inflected = european ? isInflected(bare, european) : form.length >= 4 && ENDING.test(form) && !/(?:ss|us|is)$/.test(form);
+      if ((inflected || endings.has(i)) && (matched || endings.has(i))) count("wordEndings", !endings.has(i));
+      if (!functional && bare.length >= 4 && !endings.has(i) && (matched || status === "near")) count("nearMisses", matched);
+    });
+    inserted.forEach((key) => count(key, false));
+    return {
+      words: total,
+      gap,
+      ok,
+      done: gap < total * GAP_SHARE,
+      skills: counts,
+      causes: answered ? diagnoseDifferences(grade, sentence.language) : []
+    };
+  }
 }
-var sentenceSkills = (sentence) => {
-  const typed = sentence.userInput?.trim();
-  return inspect(sentence, gradeAnswer(typed || "", sentence.transcript, sentence.language), !!typed).skills;
+var measureAnswer = (sentence, grade) => {
+  const { skills, details } = inspect(sentence, grade, !!sentence.userInput?.trim());
+  return { ...skills, details };
 };
 
 // src/utils/coach.ts
@@ -863,7 +1058,9 @@ function wordContrasts(grade) {
     return text.length <= 56 && !/[@:/]/.test(text) ? text : "";
   };
   const words = /* @__PURE__ */ new Map();
+  const gaps = inGap(grade);
   for (const edit of grade.edits) {
+    if (edit.expected.length && edit.expected.every((i) => gaps.has(i))) continue;
     const word = phrase(grade.transcriptResult, edit.expected);
     const typed = phrase(grade.originalInputResult, edit.actual);
     if (!word || words.has(word) || word === typed) continue;
@@ -872,23 +1069,25 @@ function wordContrasts(grade) {
   }
   return [...words.values()];
 }
-var coachEvent = (index, sentence, review) => {
+var coachEvent = (index, sentence, review, listening = {}) => {
   const grade = gradeAnswer(sentence.userInput ?? "", sentence.transcript, sentence.language);
+  const { details, ...skills } = measureAnswer(sentence, grade);
   return {
     id: measurementId(),
     index,
     score: Math.min(grade.edits.length ? 99 : 100, Math.round(grade.completionPercentage)),
     units: Math.max(1, grade.units),
-    review,
+    review: review || !!listening.second,
     wrongWords: wordContrasts(grade),
-    ...sentenceSkills(sentence)
+    ...skills,
+    details: { ...details, ...listening }
   };
 };
 
 // <stdin>
 var entries = JSON.parse((0, import_node_fs.readFileSync)(0, "utf8"));
 var graded = entries.map(({ index, transcript, userInput, start, end, language }) => {
-  const { score, units, keys, errors, impact, wrongWords } = coachEvent(index, { transcript, userInput, start, end, language }, false);
-  return { score, units, skills: keys, errors, impact, wrong_words: wrongWords };
+  const { score, units, keys, errors, impact, wrongWords, details } = coachEvent(index, { transcript, userInput, start, end, language }, false);
+  return { score, units, skills: keys, errors, impact, wrong_words: wrongWords, details };
 });
 process.stdout.write(JSON.stringify(graded));

@@ -357,7 +357,7 @@ class ListeningReports(Resource):
 class ReportBadge(Resource):
     @jwt_required()
     def get(self):
-        return _listening_call(listening_reports.badge)
+        return _listening_call(listening_reports.badge, request.args)
 
 
 @ai_ns.route('/listening-reports/trend')

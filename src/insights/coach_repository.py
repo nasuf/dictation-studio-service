@@ -69,10 +69,13 @@ def history(email: str, offset: int = 0) -> list:
 
 
 def record(email: str, channel: str, video: str, version: str, language: str, level: int | None,
-           events: list[dict], *, connection=None) -> bool:
-    """First is determined by the server; replaying a network submission never creates another row."""
+           events: list[dict], *, connection=None, lines: int | None = None) -> str:
+    """First is determined by the server; replaying a network submission never creates another row.
+
+    Returns 'finished' when these answers complete the video's `lines`, 'qualified' when they make it count
+    towards a report, and '' otherwise."""
     if not events:
-        return False
+        return ''
     with (nullcontext(connection) if connection is not None else db.connection()) as conn:
         assert conn is not None
         marked = conn.execute("""
@@ -81,18 +84,18 @@ def record(email: str, channel: str, video: str, version: str, language: str, le
                        %s::text as language,%s::smallint as level, e.*
                 from jsonb_to_recordset(%s) as e(id text, idx int, mode text, score int, units int, skills text[],
                                                 errors text[], impact boolean, review boolean, dimensions jsonb,
-                                                wrong_words jsonb, meaning_points jsonb, paired_score int)
+                                                wrong_words jsonb, meaning_points jsonb, paired_score int, details jsonb)
             ), firsts as (
                 insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score)
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score,details)
                 select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                       skills,errors,impact,true,dimensions,wrong_words,meaning_points,paired_score from incoming where not review
+                       skills,errors,impact,true,dimensions,wrong_words,meaning_points,paired_score,details from incoming where not review
                 on conflict do nothing returning *
             ), reviews as (
                 insert into ai.coach_attempts(email,channel_id,video_id,transcript_hash,language,level,
-                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score)
+                    event_id,sentence_index,mode,score,units,skills,errors,impact,first_try,dimensions,wrong_words,meaning_points,paired_score,details)
                 select email,channel_id,video_id,transcript_hash,language,level,id,idx,mode,score,units,
-                       skills,errors,impact,false,dimensions,wrong_words,meaning_points,paired_score from incoming
+                       skills,errors,impact,false,dimensions,wrong_words,meaning_points,paired_score,details from incoming
                 where id not in (select event_id from firsts) on conflict do nothing
             ), counts as (
                 select email,language,channel_id,video_id,transcript_hash,count(*) as n,
@@ -118,10 +121,13 @@ def record(email: str, channel: str, video: str, version: str, language: str, le
             """, (email, channel, video, version, language, level, Jsonb(events),
                   email, channel, video, version, email, language)).fetchone()
         if not marked or not marked['added']:
-            return False
+            return ''
         before = marked['previous']
+        if lines and before + marked['added'] >= lines >= 5:
+            return 'finished'
         # Above 30 distinct lines this video cannot be the one bringing five videos to 50.
-        return before + marked['added'] >= 5 and (before < 5 or (before < 30 and not marked['has_stage']))
+        qualified = before + marked['added'] >= 5 and (before < 5 or (before < 30 and not marked['has_stage']))
+        return 'qualified' if qualified else ''
 
 
 def stats(email: str, days: int, language: str | None, level: int | None) -> list:
@@ -131,6 +137,8 @@ def stats(email: str, days: int, language: str | None, level: int | None) -> lis
                 select case when recorded_at < now() - %(period)s * interval '1 day' then 'previous'
                             when first_try then 'first' else 'review' end as bucket, *
                 from ai.coach_attempts where email=%(email)s
+                -- Another try before the subtitle was shown is neither a first answer nor a review
+                and not coalesce((details->>'second')::boolean,false)
                 and (first_try or recorded_at >= now() - %(period)s * interval '1 day')
                 and recorded_at >= now() - %(period)s * interval '2 days'
                 and (%(lang)s::text is null or language=%(lang)s)

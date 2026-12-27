@@ -454,3 +454,31 @@ def test_a_retry_is_graded_without_refused_feedback(demo, pg, sift, monkeypatch)
     monkeypatch.setattr(semantic, '_chat', wrote)
     reply = submit(demo, url, task, 'a good retelling').json
     assert reply['status'] == 'ready' and reply['result']['feedback'] == '' and reply['result']['score']
+
+
+def test_saved_answers_are_measured_again_once_when_the_grader_learns_more(demo, redis, pg):
+    c, h, r, calls = demo
+    legacy(redis, r, [10] * 5)
+    _, url, _ = current(demo)
+    imported = pg.execute("select completed_at from ai.listening_imports").fetchone()
+    # As imported by the previous version, with one first answer recorded before the details existed
+    record(demo, 1, [0, 1])
+    pg.execute("update ai.listening_imports set version=1")
+    pg.execute("update ai.listening_saved set details=null, errors='{}'")
+    pg.execute("update ai.coach_attempts set details=null")
+    pg.execute("update ai.coach_attempts set first_try=false where sentence_index=1")
+    c.get(BASE + '/badge', headers=h)
+    rows = pg.execute("select video_id,sentence_index,errors,details from ai.listening_saved").fetchall()
+    left = [x for x in rows if x['details'] is None]
+    # Reviewed or answered again since: the saved text may be another answer
+    assert {(x['video_id'], x['sentence_index']) for x in left} == {('v1', 0), ('v1', 1)}
+    assert all(x['errors'] == ['numbers'] and x['details']['done'] for x in rows if x['details'])
+    first = pg.execute("select details from ai.coach_attempts where first_try").fetchone()
+    assert first['details']['words'] == 8
+    assert pg.execute("select version,completed_at from ai.listening_imports").fetchone() == {'version': 2, **imported}
+    # An existing report still finds the answers it was made from
+    assert c.post(url + '/clips', headers=h, json={'day': 1}).json['items']
+    pg.execute("update ai.listening_saved set details=null")
+    c.get(BASE + '/badge', headers=h)
+    assert pg.execute("select count(details) n from ai.listening_saved").fetchone()['n'] == 0
+    assert len(calls) == 1

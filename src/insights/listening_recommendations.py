@@ -120,6 +120,9 @@ def _target(content: dict, mode: str, baseline: int | None) -> int | None:
         return baseline
     level, current = comparison['level'], comparison['current']
     delta = current - comparison['previous']
+    # Reports from before the margin was measured have no 'changed'
+    if not comparison.get('changed', True):
+        return level
     if current >= 80 and delta >= 5:
         return min(5, level + 1)
     if current < 70 and delta <= -5:

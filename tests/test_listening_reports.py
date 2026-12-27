@@ -28,6 +28,8 @@ def client_info(env, resource_redis, monkeypatch):
 
     monkeypatch.setattr(generator, '_chat', fake_chat)
     monkeypatch.setattr(reports, '_spawn', lambda job: job())
+    # Most tests want the report at once; test_a_report_waits_until_the_video_is_left covers the wait
+    monkeypatch.setattr(reports, 'IDLE_MINUTES', 0)
     for lang in ('en', 'ja'):
         ch = 'ch-' + lang
         resource_redis.hset(f'channel:{ch}', mapping={'visibility':'public', 'language':lang, 'id':ch})
@@ -43,6 +45,8 @@ def client_info(env, resource_redis, monkeypatch):
 def event(i, review=False):
     return {'index':i, 'review':review, 'id':str(uuid4()), 'score':100 if i or review else 78, 'units':8,
             'keys':['numbers'], 'errors':[] if i or review else ['numbers'], 'impact':not i,
+            'details':{'words':8,'gap':0,'ok':8 if i or review else 7,'done':True,'plays':1,
+                       'skills':{'numbers':[1 if i or review else 0,1]},'causes':[] if i or review else ['sound']},
             'wrongWords':[] if i or review else [{'word':'fifteen','typed':'fifty'}, {'word':'invented'}]}
 
 
@@ -370,3 +374,113 @@ def test_a_report_without_a_cleared_comment_keeps_the_measured_feedback(client_i
     report_id = client.get(BASE, headers=headers).json['history'][0]['id']
     content = client.get(f'{BASE}/{report_id}', headers=headers).json['content']
     assert checked == ['listening_report'] and content['ai'] is False and '关注数量' not in str(content)
+
+
+def test_a_report_waits_until_the_video_is_left(client_info, monkeypatch, pg):
+    c, h, _, calls = client_info
+    monkeypatch.setattr(reports, 'IDLE_MINUTES', 10)
+    seed(client_info)
+    assert not calls and c.get(BASE + '/badge', headers=h).json == {'pending': False, 'unread': False}
+    record(client_info, 5, range(10, 14))
+    assert c.get(BASE + '/badge?left=1', headers=h).json['pending'] and len(calls) == 1
+    row = c.get(BASE, headers=h).json['history'][0]
+    # Everything written before leaving is in it, not only the first lines of the last video
+    assert row['sampleCount'] == 54
+
+
+@pytest.mark.parametrize('ending', ['pause', 'finish', 'page'])
+def test_a_pause_the_last_line_or_the_reports_page_also_ends_the_wait(client_info, monkeypatch, pg, ending):
+    c, h, _, calls = client_info
+    monkeypatch.setattr(reports, 'IDLE_MINUTES', 10)
+    seed(client_info)
+    if ending == 'pause':
+        pg.execute("update ai.coach_attempts set recorded_at=recorded_at-interval '11 minutes'")
+        c.get(BASE + '/badge', headers=h)
+    elif ending == 'finish':
+        assert record(client_info, 5, range(10, 20))['reportPending']
+    else:
+        c.get(BASE, headers=h)
+    assert len(calls) == 1
+
+
+def test_unfinished_answers_do_not_count_towards_the_first_report(client_info):
+    c, h, r, calls = client_info
+    seed(client_info, 4)
+    version = transcript_hash(r.hget('video:ch-en:v5', 'transcript'))
+    events = [event(i) for i in range(10)]
+    events[3]['details'].update(gap=6, ok=1, done=False, causes=['gap'])
+    c.post('/ai/coach/attempts/ch-en/v5', headers=h, json={'events': events, 'transcriptVersion': version})
+    row = c.get(BASE, headers=h).json['languages'][0]
+    assert not calls and (row['videos'], row['sentences'], row['complete']) == (5, 50, 49)
+    record(client_info, 5, [10])
+    assert len(calls) == 1
+
+
+def test_the_days_of_a_plan_do_not_repeat_sentences(client_info, monkeypatch, pg):
+    c, h, _, _ = client_info
+    set_plan(PAID, EMAIL)
+
+    def wrong(i, review=False):
+        return {**made(i, review), 'score': 60 + i, 'errors': ['numbers'],
+                'details': {'words': 8, 'gap': 0, 'ok': 7, 'done': True, 'skills': {'numbers': [0, 1]}, 'causes': ['sound']}}
+    made = event
+    monkeypatch.setitem(globals(), 'event', wrong)
+    seed(client_info)
+    url = BASE + '/' + str(c.get(BASE, headers=h).json['history'][0]['id'])
+    plan = c.get(url, headers=h).json['content']['plan']
+
+    def day(n):
+        return [(i['videoId'], i['index']) for i in c.post(url + '/clips', headers=h, json={'day': n}).json['items']]
+    review = [step['day'] for step in plan if step['kind'] in ('review', 'mixed')]
+    assert len(review) == 4 and plan[0]['cause'] == 'sound'
+    picked = {n: day(n) for n in reversed(review)}
+    lines = [line for found in picked.values() for line in found]
+    assert len(lines) == len(set(lines)) == sum(step['minutes'] for step in plan if step['day'] in review)
+    # Each day visits several videos, and opening it again gives the same sentences
+    assert all(len({video for video, _ in found}) == 5 for found in picked.values())
+    assert {n: day(n) for n in review} == picked
+    fresh = {step['day']: day(step['day']) for step in plan if step['day'] not in review}
+    unseen = [line for found in fresh.values() for line in found]
+    assert len(unseen) == len(set(unseen)) and not set(unseen) & set(lines)
+    assert all(len({video for video, _ in found}) == 5 for found in fresh.values())
+
+
+def test_a_type_of_difference_can_be_practised_on_its_own(client_info):
+    c, h, _, _ = client_info
+    seed(client_info)
+    url = BASE + '/' + str(c.get(BASE, headers=h).json['history'][0]['id'])
+    cause = c.get(url, headers=h).json['content']['diagnosis']['causes'][0]
+    assert cause['key'] == 'sound' and cause['sentences'] == 5
+    items = c.post(url + '/clips', headers=h, json={'cause': 'sound', 'view': 'words'}).json['items']
+    assert len(items) == 5 and {i['index'] for i in items} == {0}
+    assert c.post(url + '/clips', headers=h, json={'evidence': cause['evidence'][0]}).json['items']
+    for bad in ({'cause': 'gap'}, {'cause': 'sound', 'day': 1}, {'cause': 'sound', 'mode': 'semantic'}):
+        assert c.post(url + '/clips', headers=h, json=bad).status_code == 400
+
+
+def test_a_second_listen_is_stored_apart(client_info, pg):
+    c, h, r, _ = client_info
+    version = transcript_hash(r.hget('video:ch-en:v1', 'transcript'))
+    first, second = event(0), event(0)
+    second['details'].update(second=True, plays=250, rate=0.75)
+    for e in (first, second):
+        assert c.post('/ai/coach/attempts/ch-en/v1', headers=h,
+                      json={'events': [e], 'transcriptVersion': version}).status_code == 200
+    rows = pg.execute('select first_try,details from ai.coach_attempts order by recorded_at').fetchall()
+    assert [r['first_try'] for r in rows] == [True, False]
+    assert rows[1]['details'] | {'second': True, 'plays': 99, 'rate': 0.75} == rows[1]['details']
+    set_plan(PAID, EMAIL)
+    profile = c.get('/ai/coach/profile', headers=h).json
+    assert profile['first']['sentences'] == 1 and profile['review']['sentences'] == 0
+    assert c.get(BASE + '/trend?language=en', headers=h).json['points'][0]['review'] is None
+
+
+@pytest.mark.parametrize('change', [{'words': 0}, {'gap': 9}, {'ok': 9}, {'done': 1}, {'skills': {'numbers': [2, 1]}},
+                                    {'skills': {'invented': [1, 1]}}, {'causes': 'sound'}])
+def test_counts_that_do_not_add_up_are_dropped_and_the_score_kept(client_info, pg, change):
+    c, h, r, _ = client_info
+    version = transcript_hash(r.hget('video:ch-en:v1', 'transcript'))
+    e = event(0)
+    e['details'].update(change)
+    assert c.post('/ai/coach/attempts/ch-en/v1', headers=h, json={'events': [e], 'transcriptVersion': version}).status_code == 200
+    assert pg.execute('select score,details from ai.coach_attempts').fetchone() == {'score': 78, 'details': None}

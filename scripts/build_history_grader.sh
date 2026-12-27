@@ -10,8 +10,8 @@ import { readFileSync } from "node:fs";
 import { coachEvent } from "./src/utils/coach.ts";
 const entries = JSON.parse(readFileSync(0, "utf8"));
 const graded = entries.map(({index, transcript, userInput, start, end, language}) => {
-  const {score, units, keys, errors, impact, wrongWords} = coachEvent(index, {transcript, userInput, start, end, language}, false);
-  return {score, units, skills: keys, errors, impact, wrong_words: wrongWords};
+  const {score, units, keys, errors, impact, wrongWords, details} = coachEvent(index, {transcript, userInput, start, end, language}, false);
+  return {score, units, skills: keys, errors, impact, wrong_words: wrongWords, details};
 });
 process.stdout.write(JSON.stringify(graded));
 JS

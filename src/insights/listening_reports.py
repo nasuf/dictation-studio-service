@@ -5,6 +5,7 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from itertools import islice, zip_longest
 
 from content.errors import ContentError
 from insights import coach, listening_analysis as analysis, listening_repository as repo, moderation
@@ -17,6 +18,9 @@ log = logging.getLogger(__name__)
 INTERVAL = 5
 MIN_SENTENCES = 50
 MIN_PER_VIDEO = 5
+# A report waits until the learner leaves the video, finishes it or pauses this long: it should cover the
+# whole session, not stop at the fifth sentence of the last video.
+IDLE_MINUTES = 10
 LANGUAGES = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 _slots = threading.BoundedSemaphore(2)
 
@@ -127,7 +131,7 @@ def _schedule(email: str, grouped: dict, history: list, *, only: str | None = No
         if old:
             milestone = old['milestone']
         elif (milestone < (previous['milestone'] if previous else 0) + INTERVAL
-              or sum(s['sentences'] for s in qualified) < MIN_SENTENCES):
+              or sum(s['complete'] for s in qualified) < MIN_SENTENCES):
             continue
         if full is None:
             full = entitlements.has_ai(email)
@@ -147,8 +151,11 @@ def after_import(email: str) -> None:
     _schedule(email, _by_language(sources), history)
 
 
-def on_measurement(email: str, language: str) -> bool:
+def on_measurement(email: str, language: str, *, finished: bool = False) -> bool:
     """The measurement was committed first. A generation failure never prevents normal practice."""
+    if IDLE_MINUTES and not finished:
+        # Practice goes on. The badge check picks the report up once the learner has left.
+        return False
     try:
         importing = listening_history.ensure(email)
         if importing != 'done':
@@ -160,12 +167,13 @@ def on_measurement(email: str, language: str) -> bool:
         return False
 
 
-def badge(email: str) -> dict:
+def badge(email: str, args=None) -> dict:
+    left = bool(args) and args.get('left') == '1'
     importing = listening_history.ensure(email)
-    flags = repo.badge(email)
+    flags = repo.badge(email, IDLE_MINUTES)
     if importing != 'done':
         return {'unread': flags['unread'], 'pending': importing == 'pending' or flags['pending']}
-    if flags['stale'] or flags['due']:
+    if flags['stale'] or (flags['due'] and (left or flags['idle'])):
         # Recover interruptions and pre-deploy measured attempts without replaying the archive.
         sources, history = repo.overview(email)
         started = _schedule(email, _by_language(sources), history)
@@ -207,6 +215,7 @@ def _progress(email: str, language: str, records: list, durations: dict, history
         preview = analysis.preliminary([r for r in samples if r['mode'] == 'semantic'],
                                        explanation_language.for_email(email) or 'en')
     return dict(language=language, videos=len(eligible), sentences=sum(r['sentences'] for r in eligible),
+                complete=sum(r['complete'] for r in eligible),
                 practiceVideos=len(records), practiceSentences=sum(r['sentences'] for r in records),
                 next=target, preliminary=preview, semanticEligible=semantic_count, semanticVideos=len(retold),
                 saved=sum(r['saved'] for r in records), words=sum(r['words'] for r in records),
@@ -298,6 +307,10 @@ def _selected(report: dict, params: dict) -> tuple:
     view, body = _view(content, params.get('view'))
     requested = params.get('mode')
     options = set(params) - {'mode', 'view'}
+    cause = params.get('cause')
+    if options == {'cause'} and view != 'semantic' and requested in (None, 'words') and any(
+            item['key'] == cause for item in (content.get('diagnosis') or {}).get('causes', [])):
+        return view, 'words', None, None, None, {'cause': cause}
     if len(options) != 1 or requested not in (None, 'words', 'semantic'):
         raise ContentError("Select one exercise", 400)
     if 'day' in params:
@@ -320,7 +333,7 @@ def _selected(report: dict, params: dict) -> tuple:
         evidence = params['evidence']
         examples = list(body['focus'])
         if view != 'semantic':
-            examples += content['words']
+            examples += content['words'] + (content.get('diagnosis') or {}).get('causes', [])
         if view == 'combined' and content.get('joint'):
             examples.append(content['joint'])
         for group in examples:
@@ -348,15 +361,73 @@ def _source(email: str, key: tuple) -> tuple[dict, list] | None:
         return None
 
 
+def _suits(row: dict, skill: str | None, cause: str | None, language: str) -> bool:
+    """Whether an unseen line gives practice in it. Most types of difference can come up in any line."""
+    if skill:
+        return coach.matches(row, skill, language)
+    text = str(row.get('transcript') or '')
+    if cause == 'gap':
+        return len(text) >= 20 if language in ('zh', 'ja') else len(text.split()) >= 12
+    related = {'weak': 'functionWords', 'ending': 'wordEndings'}.get(cause or '')
+    return not related or language in ('zh', 'ja', 'ko') or coach.matches(row, related, language)
+
+
+def _relevant(row: dict, step: dict) -> bool:
+    details = row.get('details') or {}
+    if step.get('cause'):
+        return step['cause'] in (details.get('causes') or [])
+    if step.get('skill'):
+        matched, tried = (details.get('skills') or {}).get(step['skill'], (0, 0))
+        return matched < tried if details else step['skill'] in row['errors']
+    return row['score'] < 100
+
+
+def _in_order(rows: list[dict], step: dict, latest: dict) -> list[dict]:
+    """Relevant differences first, taking turns between the videos, the least matched of each first."""
+    def rank(row):
+        return (not _relevant(row, step), latest[_line_key(row)]['score'] == 100,
+                bool(step.get('skill')) and not analysis.measures.complete(row))
+
+    turns = defaultdict(int)
+    placed = []
+    for row in sorted(rows, key=lambda r: (rank(r), r['score'], r['video_rank'], r['sentence_index'])):
+        turn = rank(row), row['video_id']
+        placed.append(((rank(row), turns[turn], row['score'], row['video_rank'], row['sentence_index']), row))
+        turns[turn] += 1
+    return [row for _, row in sorted(placed, key=lambda item: item[0])]
+
+
+def _earlier_days(rows: list[dict], plan: list[dict], step: dict, latest: dict) -> dict:
+    """How often the days before this one use each sentence. It only reads the frozen report, so a day
+    gets the same sentences however often, and in whatever order, the days are opened."""
+    used = defaultdict(int)
+    for other in plan:
+        if other['day'] < step['day'] and other['kind'] in ('review', 'mixed') and other.get('mode', 'words') == 'words':
+            order = sorted(_in_order(rows, other, latest), key=lambda r: used[_line_key(r)])
+            for row in order[:other['minutes']]:
+                used[_line_key(row)] += 1
+    return used
+
+
+def _unseen(editions: dict, step: dict, taken: set, language: str) -> list[tuple]:
+    """New lines for one day, taking turns between the videos."""
+    found = []
+    for key, source in editions.items():
+        fitting = ((*key, i) for i, row in enumerate(source[1] if source else []) if (*key, i) not in taken
+                   and _suits(row, step.get('skill'), step.get('cause'), language))
+        found.append(list(islice(fitting, 1 if step['kind'] == 'test' else step['minutes'])))
+    return [key for turn in zip_longest(*found) for key in turn if key][:step['minutes']]
+
+
 def _targets(
-    email: str, report: dict, skill: str | None, word: str | None, evidence: tuple | None, step: dict | None
+    email: str, report: dict, skill: str | None, word: str | None, evidence: tuple | None, step: dict | None,
+    plan: list[dict] = []
 ) -> list[dict]:
     """Pick review examples from the frozen cohort. For transfer, prefer unattempted lines
     in these same videos. The free preview cannot unlock another video or another edition.
     """
-    limit = step['minutes'] if step else 5
-    kind = step['kind'] if step else 'review'
-    day = step['day'] if step else 0
+    step = {'skill': skill, 'kind': 'review', 'minutes': 5, **(step or {})}
+    limit, kind, cause = step['minutes'], step['kind'], step.get('cause')
     selected, seen, editions = [], set(), {}
 
     def add(key, fresh=False):
@@ -376,43 +447,31 @@ def _targets(
         return selected
 
     rows = repo.measurements({**report, 'email': email})
-    originals = [r for r in rows if r['mode'] == 'words' and r['source'] != 'review']
+    originals = [r for r in rows if r['mode'] == 'words' and r['source'] in ('first', 'saved')]
     latest = {_line_key(r): r for r in rows if r['mode'] == 'words'}
     if kind in ('transfer', 'test'):
         # Check recent practice too, even when the report is several weeks old.
-        visited = repo.visited(email, report['sources'])
+        taken = repo.visited(email, report['sources'])
         for s in reversed(report['sources'][-20:]):
             key = s['channel_id'], s['video_id'], s['transcript_hash']
-            source = _source(email, key)
-            editions[key] = source
-            if not source:
-                continue
-            for idx, row in enumerate(source[1]):
-                if (*key, idx) in visited or (skill and not coach.matches(row, skill, report['language'])):
-                    continue
-                add((*key, idx), True)
-                if len(selected) >= limit:
-                    return selected
-                if kind == 'test':
-                    break
+            editions[key] = _source(email, key)
+        for other in plan if 'day' in step else []:
+            if other['day'] < step['day'] and other['kind'] in ('transfer', 'test') and other.get('mode', 'words') == 'words':
+                taken |= set(_unseen(editions, other, taken, report['language']))
+        for key in _unseen(editions, step, taken, report['language']):
+            add(key, True)
+        if len(selected) >= limit:
+            return selected
     if word:
         originals = [
             r for r in originals if any(w['word'].casefold() == word.casefold() for w in (r['wrong_words'] or []))
         ]
-    elif skill:
-        originals = [r for r in originals if skill in r['skills']]
-    # Spread practice across sources. Stable rotation lets the learner resume a day.
-    originals.sort(
-        key=lambda r: (
-            bool(skill) and skill not in r['errors'],
-            latest[_line_key(r)]['score'] == 100,
-            not r['impact'],
-            r['score'],
-            (r['sentence_index'] + day * 3) % 23,
-            r['video_rank'],
-        )
-    )
-    for row in originals:
+    used = _earlier_days(originals, plan, step, latest) if 'day' in step else {}
+    if not word and (skill or cause) and 'day' not in step:
+        originals = [r for r in originals if _relevant(r, step) or (skill and skill in r['skills'])]
+    # Sentences of an earlier day come back only when no others are left
+    ordered = sorted(_in_order(originals, step, latest), key=lambda r: used.get(_line_key(r), 0))
+    for row in ordered:
         add(_line_key(row))
         if len(selected) >= limit:
             break
@@ -422,7 +481,7 @@ def _targets(
 def _semantic_clips(email: str, report: dict, skill, example, step) -> list[dict]:
     """Only previously scored, accessible retellings are eligible. Never open a new video here."""
     rows = repo.measurements({**report, 'email': email})
-    terms = [r for r in rows if r['mode'] == 'semantic' and r['source'] != 'review']
+    terms = [r for r in rows if r['mode'] == 'semantic' and r['source'] in ('first', 'saved')]
     left = semantic_review.remaining(email, report['sources'])
     day = step['day'] if step else 0
 
@@ -490,10 +549,10 @@ def clips(email: str, report_id: int, params: dict) -> dict:
     if mode == 'semantic':
         items = _semantic_clips(email, report, skill, evidence, step)
     else:
-        items = _targets(email, report, skill, word, evidence, step)
+        items = _targets(email, report, skill, word, evidence, step, _view(report['content'], view)[1]['plan'])
         for item in items:
             item['mode'] = 'words'
-    if step and items:
+    if step and 'day' in step and items:
         targets = [
             dict(
                 channel_id=i['channelId'],

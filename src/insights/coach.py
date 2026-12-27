@@ -10,6 +10,7 @@ from content.difficulty import transcript_hash
 from content.errors import ContentError
 from content.transcript_versions import for_learner
 from insights import coach_repository as repo, european_cues, guide
+from insights.listening_diagnosis import CAUSES
 from payments import entitlements
 from users import repository as users
 
@@ -24,7 +25,8 @@ CUES = {
     'wordEndings': r"\b[a-z]{3,}(?:ies|es|s|ed|ing)\b",
     'contractions': r"['’](?:s|ve|ll|d|re|m|t)\b",
     'longWords': r"\b[a-z]{8,}\b",
-    'entities': r"(?-i:\s[A-Z][a-z]{2,}\b)",
+    # Not the first word of a sentence
+    'entities': r"(?-i:(?<![.!?…:])\s[A-Z][a-z]{2,}\b)",
 }
 PATTERNS = {k: re.compile(v, re.I) for k, v in CUES.items()}
 SKILLS = set(CUES) | {'nearMisses', 'fastSentences'}
@@ -79,12 +81,14 @@ def record(email: str, channel: str, video: str, data: dict) -> dict:
     ch, item = _public(channel, video)
     item = for_learner(email, channel, video, item, bind=False, expected=version)
     rows = json.loads(item['transcript'])
-    clean = clean_events(events, [row.get('transcript', '') for row in rows])
+    sentences = [row.get('transcript', '') for row in rows]
+    clean = clean_events(events, sentences)
     language = ch.get('language') or 'en'
-    candidate = repo.record(email, channel, video, version, language, level_of(item), clean)
+    candidate = repo.record(email, channel, video, version, language, level_of(item), clean,
+                            lines=sum(bool(text.strip()) for text in sentences))
     if candidate:
         from insights import listening_reports
-        if listening_reports.on_measurement(email, language):
+        if listening_reports.on_measurement(email, language, finished=candidate == 'finished'):
             return {'saved': True, 'reportPending': True}
     return {'saved': True}
 
@@ -115,6 +119,37 @@ def _observed_words(items: object, original: str) -> list | None:
     return list(verified.values())
 
 
+def _details(value: object, second: bool) -> dict | None:
+    """The client's counts, or None when they don't add up: the score alone is still worth keeping."""
+    if not isinstance(value, dict):
+        return None
+
+    def whole(number: object, high: int) -> bool:
+        return type(number) is int and 0 <= number <= high
+
+    words, gap, ok, counted = (value.get(k) for k in ('words', 'gap', 'ok', 'skills'))
+    causes = value.get('causes')
+    if (not whole(words, 1000) or not words or not whole(gap, words) or not whole(ok, words - gap)
+            or type(value.get('done')) is not bool or not isinstance(counted, dict) or not isinstance(causes, list)):
+        return None
+    kept = {}
+    for key, pair in counted.items():
+        if key not in SKILLS or not isinstance(pair, list) or len(pair) != 2 or not whole(pair[1], 1000) or not whole(
+                pair[0], pair[1]):
+            return None
+        kept[key] = pair
+    result = dict(words=words, gap=gap, ok=ok, done=value['done'], skills=kept,
+                  causes=[c for c in CAUSES if c in causes])
+    if whole(value.get('plays'), 10_000) and value['plays']:
+        result['plays'] = min(value['plays'], 99)
+    rate = value.get('rate')
+    if type(rate) in (int, float) and 0.25 <= rate <= 2:
+        result['rate'] = rate
+    if second:
+        result['second'] = True
+    return result
+
+
 def clean_events(events: list, sentences: list[str]) -> list:
     clean = []
     for e in events:
@@ -129,10 +164,13 @@ def clean_events(events: list, sentences: list[str]) -> list:
         idx = _int(e.get('index'), 0, len(sentences)-1)
         if not sentences[idx].strip():
             raise ContentError('Empty caption', 400)
-        clean.append(dict(id=event_id, idx=idx, mode='words',
+        details = e.get('details')
+        # Heard again before the subtitle was shown. Never a first answer, whatever the client says.
+        second = isinstance(details, dict) and details.get('second') is True
+        clean.append(dict(id=event_id, idx=idx, mode='words', details=_details(details, second),
                           wrong_words=_observed_words(e.get('wrongWords'), sentences[idx]),
                           units=_int(e.get('units'), 1, 5000), score=_int(e.get('score'), 0, 100),
-                          skills=keys, errors=errors, impact=e.get('impact') is True, review=e.get('review') is True))
+                          skills=keys, errors=errors, impact=e.get('impact') is True, review=e.get('review') is True or second))
     return clean
 
 

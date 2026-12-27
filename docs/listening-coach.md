@@ -129,3 +129,30 @@ Same-answer cache hits, polling and failures do not spend a new successful revie
 answers can trigger a single 900-token-capped scoring call without automatic retries. Limits are two new
 scores per sentence, and 20 trial or 100 full scores per account in 30 rolling days. These are separate
 from video and summary quotas. GET /ai/access exposes them as reportReview.
+
+## What a report may conclude
+
+Migration 021 adds `details` to first and saved answers: words, words left out in one stretch (four or more words, six
+characters in Chinese and Japanese), words matched and attempted per skill, the types of difference, plays, the slowest
+speed and whether the answer was a second listen. The client measures them (weakPoints.ts, differenceCauses.ts). The
+server checks that the counts add up and otherwise keeps only the score. Rebuild history_grader.cjs after changing them.
+
+- An answer with 40% or more left out is unfinished. It counts as practice and shows up under the type "gap", but it
+  lowers no skill and does not count towards the 50 answers a first report needs.
+- Skill rates count words that were attempted, not whole sentences. One video weighs at most as much as twice the usual
+  number of sentences (at least ten). Intervals treat the words of one sentence as heard together.
+- Below 50 complete answers from three videos a report names no weak skill. From 50 to 149 it does so as an early look
+  (15 sentences with the skill), from 150 on without reservation (30 sentences). The skill also has to be clearly worse
+  than the learner's other words. listening_diagnosis.py holds every threshold.
+- Two periods are compared from 40 sentences on each side. A change inside the margin is shown as normal variation and
+  does not move the recommended difficulty. A review score needs five reviews.
+- The days of a plan take different sentences. They return only when no others are left.
+- A due report starts when the learner leaves the video, finishes it, opens the reports page or pauses for 10 minutes.
+  GET /ai/listening-reports/badge?left=1 says that the video was left.
+
+"Second listen before reveal" is a switch on the dictation page, off by default. A first answer that differs is recorded,
+the sentence plays again and the corrected answer is stored with details.second. It is neither a first attempt nor a
+review, and only feeds the diagnosis. Voice answers in auto mode are revealed at once.
+
+listening_imports.version records which grader measured an account's saved answers. After raising _VERSION in
+listening_history.py each account is measured again on its next visit. Lines reviewed since then are left as they were.
