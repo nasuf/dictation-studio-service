@@ -178,7 +178,7 @@ class UserPlan(Resource):
         try:
             data = request.json
             results, success_count, failure_count = user_admin_service.set_plans(
-                data.get('emails', []), data.get('plan'), data.get('duration'))
+                data.get('emails', []), data.get('plan'), data.get('duration'), get_jwt_identity())
             return {
                 "message": f"Plan update completed. {success_count} successful, {failure_count} failed.",
                 "results": results
@@ -199,7 +199,8 @@ class UserRole(Resource):
         """Update user role"""
         try:
             data = request.json
-            results, success_count, failure_count = user_admin_service.set_roles(data.get('emails', []), data.get('role'))
+            results, success_count, failure_count = user_admin_service.set_roles(
+                data.get('emails', []), data.get('role'), get_jwt_identity())
             return {
                 "message": f"Role update completed. {success_count} successful, {failure_count} failed.",
                 "results": results

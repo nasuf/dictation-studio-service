@@ -6,6 +6,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 import json
 import logging
 from core.auth_helpers import require_admin_role, admin_required
+from payments import audit
 from payments.plans import get_plan_name_by_duration, init_quota, update_user_plan, check_dictation_quota, register_dictation_video, opened_videos
 from users import progress_service, repository, settings_service
 from users.errors import UserError
@@ -308,6 +309,8 @@ class UpdateUserDuration(Resource):
             for email in emails:
                 try:
                     plan_data = update_user_plan(email, plan_name, days_duration, False)
+                    audit.record('admin.add_days', 'admin', actor=get_jwt_identity(), email=email, plan=plan_name,
+                                 days=days_duration)
                     results.append({"email": email, "success": True, "plan": plan_data})
                 except Exception as e:
                     logger.error(f"Error updating plan for user {email}: {str(e)}")

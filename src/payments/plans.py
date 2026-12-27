@@ -8,8 +8,8 @@ from payments import repository
 
 logger = logging.getLogger(__name__)
 
-# Videos a Free user can start per 30-day cycle
-FREE_DICTATION_LIMIT = 8
+# Videos a Free user can open, once and for all: they stay open, and don't renew
+FREE_DICTATION_LIMIT = 5
 
 def get_plan_name_by_duration(days_duration):
     """
@@ -106,11 +106,6 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
     plan_data = repository.grant_plan(
         user_email, lambda current: (_granted_plan(current, plan_name, duration, isRecurring, user_email), history))
 
-    # 如果用户获得了付费计划（不是Free），删除quota信息
-    if plan_name != 'Free':
-        repository.delete_quota(user_email)
-        logger.info(f"Deleted quota information for user {user_email} after upgrading to {plan_name} plan")
-
     return plan_data
 
 
@@ -195,245 +190,61 @@ def has_unlimited_dictation(plan):
     return isinstance(expire_time, (int, float)) and expire_time > _now_ms()
 
 
+def _free_videos(user_data) -> list:
+    """The "<channel_id>:<video_id>" keys opened on the free allowance, all of them, ever."""
+    try:
+        return json.loads((user_data or {}).get('quota') or '{}').get('history', [])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return []
+
+
 def opened_videos(user_id):
-    """The "<channel_id>:<video_id>" keys a Free user has opened on the quota (they stay open), or None
+    """The "<channel_id>:<video_id>" keys a Free user has opened on the allowance (they stay open), or None
     when every video is open to them: a paid plan, or an admin."""
     user_data = repository.get_user_data(user_id) or {}
     if has_unlimited_dictation(repository.get_plan(user_id)) or user_data.get('role', '').strip('"').lower() == 'admin':
         return None
-    try:
-        quota = json.loads(user_data.get('quota') or '{}')
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        quota = {}
-    return set(quota.get('history', []))
+    return set(_free_videos(user_data))
 
 
 def init_quota(user_email):
+    """The user's allowance, created empty if they have none. Never emptied: any user can call this."""
     if not repository.user_exists(user_email):
         return {"error": "User not found"}, 404
-    quota = {
-        "init_time": int(datetime.now(timezone.utc).timestamp() * 1000),
-        "cycle_init_time": int(datetime.now(timezone.utc).timestamp() * 1000),
-        "videos": [],
-        "history": []
-    }
+    user_data = repository.get_user_data(user_email)
+    if user_data.get('quota') and _free_videos(user_data):
+        return json.loads(user_data['quota'])
+    quota = {"init_time": _now_ms(), "history": []}
     repository.save_quota(user_email, quota)
     return quota
 
+
 def check_dictation_quota(user_id, channel_id, video_id):
-    """
-    Check if a user has sufficient dictation quota
-    
-    Args:
-        user_id (str): User ID
-        channel_id (str): Channel ID
-        video_id (str): Video ID
-        
-    Returns:
-        dict: Dictionary containing quota information
-    """
-    user_data = repository.get_user_data(user_id)
-    plan_info = repository.get_plan(user_id)
+    """Whether the user may dictate the video: {used, limit, canProceed, notifyQuota}. limit is -1 with a paid
+    plan. notifyQuota: opening it would use one of the free videos."""
+    if has_unlimited_dictation(repository.get_plan(user_id)):
+        return {"used": 0, "limit": -1, "canProceed": True, "notifyQuota": False}
+    opened = _free_videos(repository.get_user_data(user_id))
+    is_open = f"{channel_id}:{video_id}" in opened
+    # An account from when more were free may have opened more
+    used = min(len(opened), FREE_DICTATION_LIMIT)
+    return {"used": used, "limit": FREE_DICTATION_LIMIT, "canProceed": is_open or used < FREE_DICTATION_LIMIT,
+            "notifyQuota": not is_open}
 
-    # Paid plans have no limit
-    if has_unlimited_dictation(plan_info):
-        return {
-            "used": 0,
-            "limit": -1,  # Use -1 to represent unlimited
-            "canProceed": True,
-            "notifyQuota": False,
-        }
-    
-    # Video key
-    video_key = f"{channel_id}:{video_id}"
-    
-    # Get quota information from user data
-    quota_info = None
-    if user_data and 'quota' in user_data:
-        try:
-            quota_info = json.loads(user_data['quota'])
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            quota_info = None
-    else:
-        quota_info = init_quota(user_id)  # also saves it
-        # Calculate end date for display (30 days after cycle start)
-        cycle_start_ms = quota_info["cycle_init_time"]
-        cycle_start_date = datetime.fromtimestamp(cycle_start_ms / 1000, tz=timezone.utc)
-        end_date = cycle_start_date + timedelta(days=30)
-        
-        return {
-            "used": 0,
-            "limit": FREE_DICTATION_LIMIT,
-            "canProceed": True,
-            "notifyQuota": True,
-            "startDate": int(cycle_start_date.timestamp() * 1000),
-            "endDate": int(end_date.timestamp() * 1000)
-        }
-    
-    # Check if current video is already in history
-    video_in_history = video_key in quota_info.get("history", [])
-    
-    # Get first use time
-    try:
-        cycle_init_timestamp = quota_info["cycle_init_time"]
-        cycle_init_time = datetime.fromtimestamp(cycle_init_timestamp / 1000, tz=timezone.utc)
-    except (ValueError, KeyError, TypeError):
-        cycle_init_time = datetime.now(timezone.utc)
-        cycle_init_timestamp = int(cycle_init_time.timestamp() * 1000)
-        quota_info["cycle_init_time"] = cycle_init_timestamp
-    
-    now = datetime.now(timezone.utc)
-    
-    # Calculate end date of 30-day period
-    end_date = cycle_init_time + timedelta(days=30)
-    
-    # If current time has passed end date, reset first use time and quota
-    if now > end_date:
-        # Calculate how many complete 30-day cycles have passed
-        days_passed = (now - cycle_init_time).days
-        cycles = days_passed // 30
-        
-        # Update first use time to start of most recent cycle
-        cycle_init_time = cycle_init_time + timedelta(days=cycles * 30)
-        quota_info["cycle_init_time"] = int(cycle_init_time.timestamp() * 1000)
-        
-        # Update end date
-        end_date = cycle_init_time + timedelta(days=30)
-        
-        # Clear quota records for current cycle (keep history records)
-        quota_info["videos"] = []
-
-        # Update latesquota in redis
-        logger.info(f"Updated quota for user {user_id} to {quota_info}")
-        repository.save_quota(user_id, quota_info)
-    # Get user's used quota for current cycle
-    used_videos = quota_info.get("videos", [])
-    used_count = len(used_videos)
-    
-    # If video is already in history, allow continue but don't count in used quota
-    if video_in_history:
-        return {
-            "used": used_count,
-            "limit": FREE_DICTATION_LIMIT,
-            "canProceed": True,
-            "notifyQuota": False,
-            "startDate": int(cycle_init_time.timestamp() * 1000),
-            "endDate": int(end_date.timestamp() * 1000)
-        }
-    
-    # If not reached limit, can proceed
-    if used_count < FREE_DICTATION_LIMIT:
-        return {
-            "used": used_count,
-            "limit": FREE_DICTATION_LIMIT,
-            "canProceed": True,
-            "notifyQuota": True,
-            "startDate": int(cycle_init_time.timestamp() * 1000),
-            "endDate": int(end_date.timestamp() * 1000)
-        }
-    else:
-        return {
-            "used": used_count,
-            "limit": FREE_DICTATION_LIMIT,
-            "canProceed": False,
-            "notifyQuota": True,
-            "startDate": int(cycle_init_time.timestamp() * 1000),
-            "endDate": int(end_date.timestamp() * 1000)
-        }
 
 def register_dictation_video(user_id, channel_id, video_id):
-    """
-    Register a video to user's dictation quota
-    
-    Args:
-        user_id (str): User ID
-        channel_id (str): Channel ID
-        video_id (str): Video ID
-        
-    Returns:
-        bool: Whether registration was successful
-    """
-    logger.info(f"Registering video for user {user_id}")
-    
-    user_data = repository.get_user_data(user_id)
-    plan_info = repository.get_plan(user_id)
-
-    # Paid plans don't use the quota, return success directly
-    if has_unlimited_dictation(plan_info):
+    """Open the video on the free allowance. False if the allowance is used up."""
+    if has_unlimited_dictation(repository.get_plan(user_id)):
         return True
-    
+    opened = _free_videos(repository.get_user_data(user_id))
     video_key = f"{channel_id}:{video_id}"
-    
-    # Get quota information from user data
-    quota_info = None
-    if user_data and 'quota' in user_data:
-        try:
-            quota_info = json.loads(user_data['quota'])
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            quota_info = None
-    
-    # If no quota information, initialize
-    if not quota_info:
-        quota_info = {
-            "cycle_init_time": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "videos": [],
-            "history": []
-        }
-    
-    # Check if video is already in history
-    if video_key in quota_info.get("history", []):
+    if video_key in opened:
         return True
-    
-    # Get first use time
-    try:
-        cycle_init_timestamp = quota_info["cycle_init_time"]
-        cycle_init_time = datetime.fromtimestamp(cycle_init_timestamp / 1000, tz=timezone.utc)
-    except (ValueError, KeyError, TypeError):
-        cycle_init_time = datetime.now(timezone.utc)
-        cycle_init_timestamp = int(cycle_init_time.timestamp() * 1000)
-        quota_info["cycle_init_time"] = cycle_init_timestamp
-    
-    now = datetime.now(timezone.utc)
-    
-    # Calculate end date of 30-day period
-    end_date = cycle_init_time + timedelta(days=30)
-    
-    # If current time has passed end date, reset first use time and quota
-    if now > end_date:
-        # Calculate how many complete 30-day cycles have passed
-        days_passed = (now - cycle_init_time).days
-        cycles = days_passed // 30
-        
-        # Update first use time to start of most recent cycle
-        cycle_init_time = cycle_init_time + timedelta(days=cycles * 30)
-        quota_info["cycle_init_time"] = int(cycle_init_time.timestamp() * 1000)
-        
-        # Clear quota records for current cycle (keep history records)
-        quota_info["videos"] = []
-    
-    # Get user's used quota for current cycle
-    used_videos = quota_info.get("videos", [])
-    used_count = len(used_videos)
-    
-    # If limit reached, return failure
-    if used_count >= FREE_DICTATION_LIMIT:
+    if len(opened) >= FREE_DICTATION_LIMIT:
         return False
-    
-    # Add video to current cycle quota list
-    if video_key not in used_videos:
-        used_videos.append(video_key)
-        quota_info["videos"] = used_videos
-    
-    # Add video to permanent history record
-    history = quota_info.get("history", [])
-    if video_key not in history:
-        history.append(video_key)
-        quota_info["history"] = history
-    
-    # Save updated quota information to user record
-    repository.save_quota(user_id, quota_info)
-    
+    repository.save_quota(user_id, {"init_time": _now_ms(), "history": [*opened, video_key]})
     return True
+
 
 def check_expired_plans():
     """Reset expired non-recurring plans to Free. Run from cron, see jobs/check_expired_plans.py."""

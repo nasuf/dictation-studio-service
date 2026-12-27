@@ -339,7 +339,7 @@ def test_transcript_needs_the_video_opened_on_the_quota(env, redis):
 
 
 def test_transcript_needs_dictation_quota(env, redis):
-    """A free user who used the month's quota gets videos they already dictated, not new ones."""
+    """A free user who opened all their free videos gets videos they already dictated, not new ones."""
     from payments.plans import FREE_DICTATION_LIMIT
     client, admin, user, _ = env
     used = [f'{CH}:old{i}' for i in range(FREE_DICTATION_LIMIT)]

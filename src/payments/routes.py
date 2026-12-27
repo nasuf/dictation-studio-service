@@ -167,7 +167,7 @@ class GenerateVerificationCode(Resource):
             duration = request.json.get('duration')
             if not duration or duration not in DURATION_MAPPING:
                 return {"error": "Invalid duration specified"}, 400
-            code = codes.generate_code(duration, DURATION_MAPPING[duration])
+            code = codes.generate_code(duration, DURATION_MAPPING[duration], get_jwt_identity())
             return {"code": code, "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS}, 200
         except Exception as e:
             logger.error(f"Error generating verification code: {str(e)}")
@@ -253,7 +253,7 @@ class AssignVerificationCode(Resource):
             if not code or not user_email:
                 return {"error": "Verification code and user email are required"}, 400
 
-            plan_data = codes.assign_code(user_email, code)
+            plan_data = codes.assign_code(user_email, code, get_jwt_identity())
             logger.info(f"Admin assigned membership to user {user_email}. Plan details: {plan_data}")
             return {
                 "message": f"Membership successfully assigned to {user_email}",
@@ -290,7 +290,7 @@ class GenerateCustomVerificationCode(Resource):
             days = request.json.get('days')
             if not days or not isinstance(days, int) or days <= 0:
                 return {"error": "Invalid days specified. Must be a positive integer."}, 400
-            code = codes.generate_code(f"custom_{days}days", days)
+            code = codes.generate_code(f"custom_{days}days", days, get_jwt_identity())
             return {"code": code, "expires_in": VERIFICATION_CODE_EXPIRE_SECONDS}, 200
         except Exception as e:
             logger.error(f"Error generating custom verification code: {str(e)}")
@@ -416,3 +416,19 @@ class AdminReferralEvents(Resource):
         args = request.args
         return _admin_view(lambda: {"events": admin_billing.list_referral_events(args.get('email'),
                                                                                  args.get('limit', 200))})
+
+
+@payment_ns.route('/admin/audit')
+class AdminAudit(Resource):
+    @jwt_required()
+    @admin_required()
+    @payment_ns.doc(params={'search': 'Part of an email, the start of an order id, or a subscription, payment or event id',
+                            'category': 'order, subscription, webhook, membership, referral or admin',
+                            'problems': '1 for refused and failed ones only', 'limit': 'Page size (max 200)',
+                            'offset': 'Rows to skip'})
+    def get(self):
+        """What happened to orders, subscriptions and memberships, newest first"""
+        args = request.args
+        return _admin_view(lambda: admin_billing.audit_log(args.get('search'), args.get('category'),
+                                                           args.get('problems') == '1', args.get('limit', 50),
+                                                           args.get('offset', 0)))

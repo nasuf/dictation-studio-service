@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from auth import repository
 from auth.errors import AuthError
 from auth.login_service import parse_user_data
-from payments import plans
+from payments import audit, plans
 
 logger = logging.getLogger(__name__)
 
@@ -41,19 +41,29 @@ def _update_each(emails, update, what, success_message):
     return results, success_count, len(results) - success_count
 
 
-def set_plans(emails, new_plan, duration):
-    """Set the plan {name, expireTime} of each user; expireTime is now + duration days, or None."""
+def set_plans(emails, new_plan, duration, actor=None):
+    """Set the plan {name, expireTime} of each user; expireTime is now + duration days, or None. actor: the admin."""
     if not emails or not new_plan:
         raise AuthError("Emails list and plan are required", 400)
 
     expire_time = int((datetime.now(timezone.utc) + timedelta(days=duration)).timestamp() * 1000) if duration else None
     plan_data = {"name": new_plan, "expireTime": expire_time}
-    return _update_each(emails, lambda email: plans.set_plan(email, plan_data, 'admin_set'), 'plan',
+
+    def update(email):
+        before = plans.get_plan(email) or {}
+        plans.set_plan(email, plan_data, 'admin_set')
+        audit.record('admin.set_plan', 'admin', actor=actor, email=email, plan=new_plan, expireTime=expire_time,
+                     before=before.get('name'), beforeExpireTime=before.get('expireTime'))
+    return _update_each(emails, update, 'plan',
                         f"Plan updated to {new_plan} with expiration {expire_time}")
 
 
-def set_roles(emails, new_role):
+def set_roles(emails, new_role, actor=None):
     if not emails or not new_role:
         raise AuthError("Emails list and role are required", 400)
-    return _update_each(emails, lambda email: repository.set_user_field(email, 'role', new_role), 'role',
+
+    def update(email):
+        repository.set_user_field(email, 'role', new_role)
+        audit.record('admin.set_role', 'admin', actor=actor, email=email, role=new_role)
+    return _update_each(emails, update, 'role',
                         f"Role updated to {new_role}")

@@ -5,7 +5,7 @@ granted by an admin or a code) may bind someone's code; its first paid order is 
 too. Every step is recorded in billing.referral_events for the admin pages."""
 import logging
 import secrets
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
 
 from payments import entitlements, repository
 from payments.errors import PaymentError
@@ -52,9 +52,15 @@ def discount_for(inviter_plan):
     return LIFETIME_INVITER_DISCOUNT if entitlements.is_lifetime(inviter_plan) else DISCOUNT
 
 
-def discounted(price, discount):
+def discounted(price, discount, rounding=ROUND_HALF_UP):
     """'29.00' at 0.80 -> '23.20'."""
-    return str((Decimal(price) * discount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+    return str((Decimal(price) * discount).quantize(Decimal('0.01'), rounding=rounding))
+
+
+def discounted_by_waffo(price, discount):
+    """The first payment of a subscription, where Waffo takes the discount off itself: it rounds what it takes
+    off down, so '5.99' at 0.80 -> '4.80'."""
+    return discounted(price, discount, ROUND_UP)
 
 
 def bind(invitee, code, source):

@@ -4,7 +4,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from config import VERIFICATION_CODE_EXPIRE_SECONDS
-from payments import repository
+from payments import audit, repository
 from payments.errors import PaymentError
 from payments.plans import get_plan_name_by_duration, update_user_plan
 
@@ -20,11 +20,13 @@ def _hash_part(random_part, duration, timestamp):
     return hashlib.sha256(f"{random_part}:{duration}:{timestamp}".encode()).hexdigest()[:8]
 
 
-def generate_code(duration, days):
-    """Store a new code for `days` of membership and return the full code."""
+def generate_code(duration, days, actor=None):
+    """Store a new code for `days` of membership and return the full code. actor: the admin."""
     random_part = secrets.token_hex(8)
     timestamp = datetime.now(timezone.utc).timestamp()
     repository.save_verification_code(random_part, {'timestamp': timestamp, 'duration': duration, 'days': days})
+    # Only its start: the whole code is worth a membership until it's used
+    audit.record('admin.code_created', 'admin', actor=actor, codeStart=random_part[:4], days=days)
     return f"{random_part}-{_hash_part(random_part, duration, timestamp)}"
 
 
@@ -60,16 +62,18 @@ def redeem_code(user_email, code):
                                                      from_code=code, source='code'))
 
 
-def assign_code(user_email, code):
-    """An admin assigns a code to a user: the plan tier follows the number of days."""
+def assign_code(user_email, code, actor=None):
+    """An admin (actor) assigns a code to a user: the plan tier follows the number of days."""
     if not repository.user_exists(user_email):
         raise PaymentError(f"User with email {user_email} not found", 404)
     random_part, code_data = _check_code(code)
     days = code_data.get('days')
     # 续期、保留较高级别计划、记录历史都由 update_user_plan 统一处理
-    return _grant_with_code(random_part, code_data,
+    plan = _grant_with_code(random_part, code_data,
                             lambda: update_user_plan(user_email, get_plan_name_by_duration(days), days, False,
                                                      from_code=code, source='code'))
+    audit.record('admin.code_assigned', 'admin', actor=actor, email=user_email, code=code, days=days)
+    return plan
 
 
 def list_active_codes():

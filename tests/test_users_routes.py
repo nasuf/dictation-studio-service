@@ -177,8 +177,33 @@ def test_init_quota(env, redis):
     client, user, _ = env
     resp = client.post('/user/init-quota', headers=user)
     assert resp.status_code == 200
-    assert resp.json['videos'] == [] and resp.json['history'] == []
+    assert resp.json['history'] == []
     assert _field(redis, 'quota')['init_time'] == resp.json['init_time']
+
+
+def test_free_videos_are_for_life(env, redis, resource_redis):
+    """Neither time, nor asking for a new allowance, nor a membership that ended gives them again."""
+    from payments.plans import update_user_plan
+    client, user, _ = env
+    for i in range(LIMIT + 1):
+        resource_redis.hset(f'video:{CH}:v{i}', 'title', str(i))
+    for i in range(LIMIT):
+        client.post('/user/register_dictation', headers=user, json={'channelId': CH, 'videoId': f'v{i}'})
+    quota = _field(redis, 'quota')
+    redis.hset(f'user:{EMAIL}', 'quota', json.dumps({**quota, 'init_time': 0, 'cycle_init_time': 0, 'videos': []}))
+
+    def is_refused():
+        body = client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': f'v{LIMIT}'}).json
+        return body == {'used': LIMIT, 'limit': LIMIT, 'canProceed': False, 'notifyQuota': True}
+    assert LIMIT == 5 and is_refused()
+    assert len(client.post('/user/init-quota', headers=user).json['history']) == LIMIT
+    assert is_refused()
+    update_user_plan(EMAIL, 'Premium', 30)
+    assert not is_refused()
+    set_plan({'name': 'Free', 'expireTime': None}, EMAIL)
+    assert is_refused()
+    # The ones opened stay open
+    assert client.get('/user/dictation_quota', headers=user, query_string={'channelId': CH, 'videoId': 'v0'}).json['canProceed']
 
 
 def test_update_duration_grants_plans(env, redis):

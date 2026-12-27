@@ -1,7 +1,7 @@
 """Admin views of billing: orders, members, invite codes and the referral audit trail. Read-only."""
 from config import USER_PREFIX
 from core.redis_manager import RedisManager
-from payments import entitlements, repository
+from payments import audit, entitlements, repository
 
 ORDER_STATUSES = ('pending', 'paid', 'failed', 'expired')
 MAX_PAGE = 200
@@ -106,3 +106,14 @@ def list_referral_events(email=None, limit=MAX_PAGE):
 def overview():
     """The numbers at the top of the admin billing page."""
     return repository.admin_billing_overview()
+
+
+def audit_log(search=None, category=None, problems=False, limit=50, offset=0):
+    if category and category not in audit.CATEGORIES:
+        raise ValueError("Unknown audit category")
+    rows = repository.admin_audit_log((search or '').strip() or None, category or None, problems,
+                                      min(max(int(limit), 1), MAX_PAGE), max(int(offset), 0))
+    return {'total': rows[0]['total'] if rows else 0, 'events': [{
+        'id': r['id'], 'time': r['time'], 'event': r['event'], 'outcome': r['outcome'], 'source': r['source'],
+        'actor': r['actor'], 'email': r['email'], 'orderId': r['order_id'], 'subscriptionId': r['subscription_id'],
+        'detail': r['detail']} for r in rows]}

@@ -70,10 +70,6 @@ def save_quota(email, quota):
     redis_user_client.hset(_user_key(email), 'quota', json.dumps(quota))
 
 
-def delete_quota(email):
-    redis_user_client.hdel(_user_key(email), 'quota')
-
-
 # Plans (Postgres)
 
 def get_plan(email):
@@ -360,10 +356,12 @@ def save_order(order_id, order_data):
                          on conflict (order_id) do update set {updates}, updated_at = now()""", values)
 
 
-def expire_order_if_pending(order_id):
+def expire_order_if_pending(order_id) -> str | None:
+    """The email of its user if it did expire now."""
     with db.connection() as conn:
-        conn.execute("""update billing.zpay_orders set status = 'expired', updated_at = now()
-                        where order_id = %s and status = 'pending'""", (order_id,))
+        row = conn.execute("""update billing.zpay_orders set status = 'expired', updated_at = now()
+                              where order_id = %s and status = 'pending' returning user_email""", (order_id,)).fetchone()
+    return row['user_email'] if row else None
 
 
 def mark_order_failed_if_pending(order_id):
@@ -389,6 +387,58 @@ def iter_pending_orders(provider='zpay'):
                                where status = 'pending' and provider = %s order by created_at""",
                             (provider,)).fetchall()
     yield from rows
+
+
+def paid_trade_numbers(trade_nos) -> set:
+    """Those of the provider's payment ids that already paid an order."""
+    with db.connection() as conn:
+        return {r['trade_no'] for r in conn.execute("""select trade_no from billing.zpay_orders
+                                                       where status = 'paid' and trade_no = any(%s)""", (list(trade_nos),))}
+
+
+# Subscriptions (Postgres, see migrations/022_waffo_subscriptions.sql)
+
+def save_subscription(values) -> dict | None:
+    """Returns the {status, period_end} it had before, or None if it is new."""
+    with db.connection() as conn:
+        return conn.execute("""
+            with before as (
+                select status, period_end from billing.subscriptions where waffo_order_id = %(waffo_order_id)s
+            ), saved as (
+                insert into billing.subscriptions
+                    (waffo_order_id, order_id, email, plan_name, duration, price, environment, status, period_end)
+                values (%(waffo_order_id)s, %(order_id)s, %(email)s, %(plan_name)s, %(duration)s, %(price)s,
+                        %(environment)s, %(status)s, %(period_end)s)
+                on conflict (waffo_order_id) do update
+                    set status = excluded.status, period_end = excluded.period_end, updated_at = now()
+            )
+            select status, period_end from before""", values).fetchone()
+
+
+def set_subscription_status(waffo_order_id, status):
+    with db.connection() as conn:
+        conn.execute("update billing.subscriptions set status = %s, updated_at = now() where waffo_order_id = %s",
+                     (status, waffo_order_id))
+
+
+def list_subscriptions(statuses, environment, email=None):
+    with db.connection() as conn:
+        return conn.execute("""select * from billing.subscriptions
+                               where status = any(%s) and environment = %s and (%s::text is null or email = %s)
+                               order by created_at desc""", (list(statuses), environment, email, email)).fetchall()
+
+
+def superseded_subscriptions(statuses, environment, lifetime_from, email=None):
+    """Subscriptions to something their user now has for life (an expiry after lifetime_from, in ms)."""
+    with db.connection() as conn:
+        return conn.execute("""
+            select s.waffo_order_id, s.order_id, s.email from billing.subscriptions s
+            left join billing.user_plans p on p.email = s.email
+            left join billing.entitlements e on e.email = s.email and e.feature = 'ai'
+            where s.status = any(%s) and s.environment = %s and (%s::text is null or s.email = %s)
+              and case when s.plan_name = 'AI' then e.expire_time > %s
+                       else p.plan ->> 'name' <> 'Free' and (p.plan ->> 'expireTime')::numeric > %s end""",
+            (list(statuses), environment, email, email, lifetime_from, lifetime_from)).fetchall()
 
 
 # Order locks (Redis)
@@ -533,6 +583,41 @@ def unclaim_referral_reward(invitee, order_id):
     with db.connection() as conn:
         conn.execute("""update billing.referrals set reward_type = null, reward_days = null, rewarded_at = null
                         where invitee_email = %s and first_order_id = %s""", (invitee, order_id))
+
+
+# Audit trail (Postgres, see migrations/023_billing_audit.sql)
+
+def save_audit_event(event, once=False):
+    with db.connection() as conn:
+        conn.execute("""
+            insert into billing.audit_events (event, outcome, source, actor, email, order_id, subscription_id, detail)
+            select %(event)s, %(outcome)s, %(source)s, %(actor)s, %(email)s, %(order_id)s, %(subscription_id)s, %(detail)s
+            where not %(once)s or not exists (
+                select 1 from billing.audit_events
+                where event = %(event)s and outcome = %(outcome)s and detail = %(detail)s
+                  and order_id is not distinct from %(order_id)s
+                  and subscription_id is not distinct from %(subscription_id)s
+                  and created_at > now() - interval '1 day')""",
+            {**event, 'detail': Jsonb(event['detail']), 'once': once})
+
+
+def admin_audit_log(search=None, category=None, problems=False, limit=50, offset=0):
+    """The timeline, newest first, with the total matching count. search: part of an email, the start of an order
+    id (which finds its renewals too), or an exact subscription, payment or webhook id."""
+    with db.connection() as conn:
+        return conn.execute(f"""
+            select id, {_ms('created_at')} as time, event, outcome, source, actor, email, order_id, subscription_id,
+                   detail, count(*) over () as total
+            from billing.audit_log
+            where (%(category)s::text is null or event like %(category)s || '.%%')
+              and (not %(problems)s or outcome in ('refused', 'failed'))
+              and (%(search)s::text is null or position(lower(%(search)s) in lower(email)) > 0
+                   or starts_with(order_id, %(search)s) or subscription_id = %(search)s
+                   or detail ->> 'paymentId' = %(search)s or detail ->> 'eventId' = %(search)s
+                   or actor = %(search)s)
+            order by created_at desc, id desc
+            limit %(limit)s offset %(offset)s""",
+            {'search': search, 'category': category, 'problems': problems, 'limit': limit, 'offset': offset}).fetchall()
 
 
 # Admin views of billing data (Postgres)

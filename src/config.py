@@ -63,6 +63,8 @@ WAFFO_PRIVATE_KEY = os.getenv('WAFFO_PRIVATE_KEY')  # PEM; line breaks may be wr
 WAFFO_STORE_ID = os.getenv('WAFFO_STORE_ID')
 WAFFO_ENVIRONMENT = os.getenv('WAFFO_ENVIRONMENT') or 'test'  # test or prod
 WAFFO_WEBHOOK_PUBLIC_KEY = os.getenv('WAFFO_WEBHOOK_PUBLIC_KEY')  # PEM, of the same environment
+# Until this is on, real payments in USD are for admins only
+WAFFO_OPEN = os.getenv('WAFFO_OPEN', 'false').lower() == 'true'
 WAFFO_RETURN_URL = os.getenv('WAFFO_RETURN_URL') or 'https://www.dictationstudio.com/payment/success'
 
 # Visibility
