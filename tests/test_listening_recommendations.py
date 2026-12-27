@@ -25,6 +25,8 @@ def add(
         mapping={
             'visibility': 'public' if public_channel else 'private',
             'language': language,
+            'name': f'Channel {ch}',
+            'image_url': f'https://img.test/{ch}=s800-c',
             'videos': json.dumps(videos + [vid]),
         },
     )
@@ -143,7 +145,7 @@ def test_japanese_source_without_a_level_and_damaged_progress(report, resource_r
     )
     add(resource_redis, 'japan', None, text='しかし、明日は雨です。', ch='jp', language='ja')
     assert picks.recommend(EMAIL, report, 'semantic')['items'] == [
-        {'channelId': 'jp', 'videoId': 'japan', 'title': 'Clip japan', 'mode': 'semantic', 'skill': 'contrast'}
+        {'channelId': 'jp', 'channelName': 'Channel jp', 'channelImage': 'https://img.test/jp=s800-c', 'videoId': 'japan', 'title': 'Clip japan', 'mode': 'semantic', 'skill': 'contrast'}
     ]
     redis.hset(f'user:{EMAIL}', 'dictation_progress', 'malformed')
     assert picks.recommend(EMAIL, report, 'semantic') == {'items': []}

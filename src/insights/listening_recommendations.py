@@ -58,10 +58,10 @@ def _candidates(language: str, sources: list[dict], seen: set[str]) -> list[dict
     channels = list(dict.fromkeys(known + [key[len(CHANNEL_PREFIX) :] for key in keys]))[:_MAX_CHANNELS]
     with client.pipeline() as pipe:
         for ch in channels:
-            pipe.hmget(videos._channel_key(ch), 'visibility', 'language', 'videos')
+            pipe.hmget(videos._channel_key(ch), 'visibility', 'language', 'videos', 'name', 'image_url')
         records = pipe.execute()
-    lists = []
-    for ch, (visibility, lang, raw_ids) in zip(channels, records, strict=True):
+    lists, about = [], {}
+    for ch, (visibility, lang, raw_ids, name, image) in zip(channels, records, strict=True):
         if visibility != VISIBILITY_PUBLIC or lang != language:
             continue
         ids = [
@@ -70,6 +70,7 @@ def _candidates(language: str, sources: list[dict], seen: set[str]) -> list[dict
             if isinstance(vid, str) and vid and vid not in seen
         ]
         if ids:
+            about[ch] = dict(channelName=name or '', channelImage=image or '')
             lists.append(ids)
     selected = [pair for group in zip_longest(*lists) for pair in group if pair][:_MAX_VIDEOS]
     candidates = []
@@ -93,6 +94,7 @@ def _candidates(language: str, sources: list[dict], seen: set[str]) -> list[dict
             candidates.append(
                 dict(
                     channelId=ch,
+                    **about[ch],
                     videoId=vid,
                     title=title or vid,
                     lines=lines,
@@ -171,7 +173,7 @@ def recommend(email: str, report: dict, view: str) -> dict:
         if not ranked:
             continue
         _, item, hit = min(ranked, key=lambda r: r[0])
-        items.append({k: item[k] for k in ('channelId', 'videoId', 'title')})
+        items.append({k: item[k] for k in ('channelId', 'channelName', 'channelImage', 'videoId', 'title')})
         items[-1]['mode'] = mode
         if item['level']:
             items[-1]['level'] = item['level']
