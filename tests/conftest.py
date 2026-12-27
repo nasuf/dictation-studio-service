@@ -46,7 +46,7 @@ BILLING_TABLES = ('billing.audit_events, billing.subscriptions, billing.plan_his
                   'ai.coach_reports, ai.report_leases, ai.word_contexts, '
                   'ai.listening_sources, ai.listening_reports, ai.listening_days, '
                   'ai.listening_imports, ai.listening_saved, ai.listening_retries, '
-                  'ai.prompt_checks, ai.checked_generations')
+                  'ai.prompt_checks, ai.checked_generations, stats.visits')
 
 
 @pytest.fixture(scope='session')
@@ -55,6 +55,7 @@ def _billing_schema():
     with psycopg.connect(db.conninfo(), autocommit=True, row_factory=dict_row) as conn:
         conn.execute("drop schema if exists billing cascade")
         conn.execute("drop schema if exists ai cascade")
+        conn.execute("drop schema if exists stats cascade")
         conn.execute("drop schema if exists ds_meta cascade")
         migrate.apply_migrations(conn)
     yield

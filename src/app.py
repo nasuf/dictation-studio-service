@@ -23,6 +23,7 @@ import content.transcript  # noqa: F401
 import users.error_reports  # noqa: F401
 import users.feedback  # noqa: F401
 import users.recommendations  # noqa: F401
+import visits.routes  # noqa: F401
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

@@ -27,6 +27,7 @@ login_model = auth_ns.model('Login', {
     'avatar': fields.String(required=True, description='User avatar URL'),
     'explanation_language': fields.String(description='For a new user: en (the default), zh, zhTraditional, ja, ko, es, fr or de'),
     'language': fields.String(description='Interface language of a new user, the same choices'),
+    'source': fields.String(description='Where a new user came from: a host, a utm_source, direct, invite or articles'),
     'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 
@@ -59,6 +60,7 @@ user_info_model = auth_ns.model('UserInfo', {
     'username': fields.String(required=True, description='Username'),
     'explanation_language': fields.String(description='For a new user: en (the default), zh, zhTraditional, ja, ko, es, fr or de'),
     'language': fields.String(description='Interface language of a new user, the same choices'),
+    'source': fields.String(description='Where a new user came from: a host, a utm_source, direct, invite or articles'),
     'invite_code': fields.String(description='An invite code to apply (from sign-up or an invite link)')
 })
 
@@ -118,7 +120,7 @@ class Login(Resource):
             email = login_service.resolve_login_email(data)
             user_data = login_service.login(email, data.get('username'), data.get('avatar'),
                                             data.get('explanation_language'), data.get('invite_code'),
-                                            data.get('language'))
+                                            data.get('language'), data.get('source'))
             return _with_tokens({"message": "Login successful", "user": user_data}, email)
         except AuthError as e:
             return {"error": e.message}, e.status

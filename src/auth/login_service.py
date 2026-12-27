@@ -8,6 +8,7 @@ from auth.errors import AuthError
 from auth.supabase import get_supabase_user_email
 from payments import plans, referrals
 from users import explanation_language
+from visits import sources
 from config import (SUPABASE_AUTH_REQUIRED, USER_DICTATION_CONFIG_DEFAULT, USER_LANGUAGE_DEFAULT,
                     USER_PLAN_DEFAULT, USER_ROLE_DEFAULT)
 
@@ -41,6 +42,11 @@ def _signup_language(value):
 def _signup_explanation_language(value):
     """What a new account stores: the explanation language picked at sign-up, else the default."""
     return {explanation_language.FIELD: value if explanation_language.is_valid(value) else explanation_language.DEFAULT}
+
+
+def _signup_source(value):
+    """Where a new account came from, if the browser said."""
+    return {sources.FIELD: sources.clean(value)} if value else {}
 
 
 def resolve_login_email(data):
@@ -87,6 +93,7 @@ def save_userinfo(email, data):
         'dictation_config': json.loads(USER_DICTATION_CONFIG_DEFAULT),
         'language': _signup_language(data.get('language')),
         **_signup_explanation_language(data.get(explanation_language.FIELD)),
+        **_signup_source(data.get('source')),
         'updated_at': now,
         'created_at': now
     }
@@ -100,7 +107,8 @@ def save_userinfo(email, data):
                         is_new=True)
 
 
-def login(email, username, avatar, picked_explanation_language=None, invite_code=None, picked_language=None):
+def login(email, username, avatar, picked_explanation_language=None, invite_code=None, picked_language=None,
+          source=None):
     """/auth/login: create the user with defaults, or update name and avatar keeping every other field.
     Returns the stored user info."""
     if not all([email, username, avatar]):
@@ -115,6 +123,7 @@ def login(email, username, avatar, picked_explanation_language=None, invite_code
         user_data["dictation_config"] = USER_DICTATION_CONFIG_DEFAULT
         user_data["language"] = _signup_language(picked_language)
         user_data.update(_signup_explanation_language(picked_explanation_language))
+        user_data.update(_signup_source(source))
         user_data["created_at"] = _now_ms()
         logger.info(f"Creating new user: {email}")
     else:

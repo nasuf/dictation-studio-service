@@ -115,3 +115,13 @@ def test_a_new_account_keeps_the_interface_language_chosen_before(auth_client, r
     # A later sign-in, on a device set to something else, leaves the account as it is
     client.post(path, json={**body, 'language': 'ko'})
     assert redis.hget(f'user:{VERIFIED_EMAIL}', 'language') == stored
+
+
+@pytest.mark.parametrize('path', ['/auth/login', '/auth/userinfo'])
+def test_a_new_account_keeps_where_it_came_from(auth_client, redis, path):
+    flask_app, client = auth_client
+    body = {'username': 'u', 'avatar': 'a', 'supabase_access_token': VALID_SUPABASE_TOKEN}
+    assert client.post(path, json={**body, 'source': 'Reddit'}).status_code == 200
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'signup_source') == 'reddit'
+    client.post(path, json={**body, 'source': 'direct'})
+    assert redis.hget(f'user:{VERIFIED_EMAIL}', 'signup_source') == 'reddit'
