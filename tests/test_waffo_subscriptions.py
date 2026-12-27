@@ -243,7 +243,18 @@ def test_invite_discount_is_for_the_first_payment(client, auth_headers, shop, se
     # The inviter is rewarded for the first payment, not for renewals
     assert repository.admin_list_referrals(TEST_EMAIL)[0]['firstOrderId'] == order['orderId']
     rewards = [e for e in repository.admin_list_referral_events(TEST_EMAIL) if e['event'] == 'rewarded']
-    assert len(rewards) == 1
+    assert [r['detail'] for r in rewards] == [{'rewardType': 'ai' if lifetime else 'membership', 'rewardDays': 7}]
+
+
+def test_a_friend_who_pays_for_a_year_earns_a_month(client, auth_headers, shop, send):
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'link')
+    order_id = _create(client, auth_headers, duration=365).json['orderId']
+    shop['subscription']['payments'] = [_payment(1, '39.00', discount='7.80')]
+    assert send('payment_succeeded', order_id, 'PAY_1') == 200
+    assert repository.admin_list_referrals(TEST_EMAIL)[0]['rewardDays'] == 30
+    assert _days_left(get_plan(INVITER)['expireTime']) == 30
+    summary = referrals.summary_for(INVITER)
+    assert (summary['rewardDays'], summary['rewardDaysMonthly']) == (30, 7)
 
 
 def test_no_checkout_at_another_price_when_the_coupon_is_gone(client, auth_headers, shop):

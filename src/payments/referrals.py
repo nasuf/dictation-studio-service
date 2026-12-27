@@ -1,8 +1,8 @@
 """Invite codes, for new users only. An account that never had a membership or AI (not even one
 granted by an admin or a code) may bind someone's code; its first paid order is discounted
 (30% off when the inviter is a lifetime member, else 20% off) and, once it's paid, rewards the inviter:
-30 days of membership, or 30 days of AI for a lifetime member, or nothing when they have lifetime AI
-too. Every step is recorded in billing.referral_events for the admin pages."""
+30 days of membership (7 if the friend pays by the month), or as many of AI for a lifetime member, or
+nothing when they have lifetime AI too. Every step is recorded in billing.referral_events for the admin pages."""
 import logging
 import secrets
 from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
@@ -20,6 +20,8 @@ CODE_LENGTH = 6
 DISCOUNT = Decimal('0.80')
 LIFETIME_INVITER_DISCOUNT = Decimal('0.70')
 REWARD_DAYS = 30
+# For a friend who pays by the month: a full month would be worth more than what they paid
+MONTHLY_REWARD_DAYS = 7
 
 
 
@@ -129,13 +131,14 @@ def offer_for(email, state=None):
             'discount': discount_for(binding.get('inviterPlan'))}
 
 
-def _reward_for(inviter):
+def _reward_for(inviter, bought_days):
     """(type, days) the inviter gets now: membership days, AI days for a lifetime member, or nothing."""
+    days = MONTHLY_REWARD_DAYS if bought_days <= 31 else REWARD_DAYS
     if not entitlements.is_lifetime(repository.get_plan(inviter)):
-        return 'membership', REWARD_DAYS
+        return 'membership', days
     if entitlements.has_lifetime_ai(inviter):
         return 'none', 0
-    return 'ai', REWARD_DAYS
+    return 'ai', days
 
 
 def complete_order(order_id, order_data):
@@ -155,7 +158,7 @@ def complete_order(order_id, order_data):
         return
 
     inviter = done['inviter_email']
-    reward_type, days = _reward_for(inviter)
+    reward_type, days = _reward_for(inviter, int(order_data['duration']))
     if not repository.claim_referral_reward(invitee, order_id, reward_type, days):
         return  # Rewarded already
     # Recorded under its own id: the history tables let an id grant once, so a retry after a grant that
@@ -191,6 +194,7 @@ def summary_for(email):
         # What a friend's first payment earns them now
         'reward': ('none' if lifetime_ai else 'ai' if entitlements.is_lifetime(state['plan']) else 'membership'),
         'rewardDays': 0 if lifetime_ai else REWARD_DAYS,
+        'rewardDaysMonthly': 0 if lifetime_ai else MONTHLY_REWARD_DAYS,
         'invited': len(invitees),
         'paid': sum(1 for i in invitees if i['paidAt']),
         'membershipDays': sum(i['rewardDays'] or 0 for i in invitees if i['rewardType'] == 'membership'),
