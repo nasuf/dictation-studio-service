@@ -50,12 +50,6 @@ STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET')
 STRIPE_SUCCESS_URL = os.getenv('STRIPE_SUCCESS_URL')
 STRIPE_CANCEL_URL = os.getenv('STRIPE_CANCEL_URL')
 
-# ZPAY Configuration
-ZPAY_PID = os.getenv('ZPAY_PID')
-ZPAY_KEY = os.getenv('ZPAY_KEY')
-ZPAY_NOTIFY_URL = os.getenv('ZPAY_NOTIFY_URL')
-ZPAY_RETURN_URL = os.getenv('ZPAY_RETURN_URL')
-
 # Waffo Pancake: USD payments, and the safety check of what users write before it goes to an AI model (Prompt Sift).
 # Both stay off until the merchant id and the private key are set. A key belongs to one environment.
 WAFFO_MERCHANT_ID = os.getenv('WAFFO_MERCHANT_ID')

@@ -1,4 +1,4 @@
-"""USD orders on Waffo's checkout: signing, who may buy, and turning a paid order into a plan exactly once.
+"""Orders on Waffo's checkout: signing, who may buy, and turning a paid order into a plan exactly once.
 Subscriptions have their own file, test_waffo_subscriptions.py."""
 import base64
 import hashlib
@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 import config
 from core import waffo
-from payments import entitlements, repository, subscriptions, waffo_service, zpay_service
+from payments import entitlements, prices, repository, waffo_service
 
 
 class Reply:
@@ -44,8 +44,17 @@ def admin(redis):
     redis.hset(f'user:{TEST_EMAIL}', mapping={'email': TEST_EMAIL, 'role': '"Admin"'})
 
 
-def _create(client, headers, plan='Premium', duration=36500):
-    return client.post('/waffo/create-order', json={'plan': plan, 'duration': duration, 'language': 'zh'}, headers=headers)
+def _create(client, headers, plan='Premium', duration=36500, method=None):
+    """By default a month or a year is a subscription, and a lifetime is paid by card."""
+    method = method or ('card' if duration == 36500 else 'subscription')
+    return client.post('/payment/orders', headers=headers,
+                       json={'plan': plan, 'duration': duration, 'method': method, 'language': 'zh'})
+
+
+def _options(client, headers):
+    """{(plan, duration, method): option} on the plans page."""
+    plans = client.get('/payment/plans', headers=headers).json['plans']
+    return {(p['plan'], p['duration'], o['method']): o for p in plans for o in p['options']}
 
 
 def _event(order_id, subtotal='59.00', kind='order.completed', **changes):
@@ -90,22 +99,21 @@ def test_a_bad_key_never_shows_in_the_error(monkeypatch, waffo_env):
 
 
 def test_off_without_configuration(client, auth_headers, admin):
-    assert client.get('/waffo/products', headers=auth_headers).json['enabled'] is False
+    assert _options(client, auth_headers) == {}
     assert _create(client, auth_headers).status_code == 503
     assert client.post('/waffo/webhook', data=b'{}').status_code == 401
 
 
-def test_test_mode_is_for_admins_only(client, auth_headers, api, redis, monkeypatch):
+def test_test_mode_is_for_admins_only(client, auth_headers, api, redis):
     redis.hset(f'user:{TEST_EMAIL}', mapping={'email': TEST_EMAIL})
-    assert client.get('/waffo/products', headers=auth_headers).json == {
-        'enabled': False, 'test': True, 'currency': 'USD', 'products': [], 'subscriptions': []}
+    assert _options(client, auth_headers) == {}
     assert _create(client, auth_headers).status_code == 503
     assert not api['sent']
 
 
 def test_real_payments_can_be_closed_to_all_but_admins(client, auth_headers, api, redis, monkeypatch):
     def enabled():
-        return client.get('/waffo/products', headers=auth_headers).json['enabled']
+        return bool(_options(client, auth_headers))
     monkeypatch.setattr(config, 'WAFFO_ENVIRONMENT', 'prod')
     monkeypatch.setattr(config, 'WAFFO_OPEN', False)
     redis.hset(f'user:{TEST_EMAIL}', mapping={'email': TEST_EMAIL})
@@ -119,22 +127,35 @@ def test_real_payments_can_be_closed_to_all_but_admins(client, auth_headers, api
     assert enabled() is False
 
 
-def test_usd_prices_follow_the_offer(client, auth_headers, api, admin, monkeypatch):
-    def prices():
-        return {(p['plan'], p['duration']): p['price']
-                for p in client.get('/waffo/products', headers=auth_headers).json['products']}
-    monkeypatch.setattr(zpay_service, '_now_ms', lambda: zpay_service.LIFETIME_PROMO_ENDS_MS - 1)
-    assert prices() == {('Premium', 30): '5.99', ('Premium', 365): '39.00', ('Premium', 36500): '59.00'}
-    monkeypatch.setattr(zpay_service, '_now_ms', lambda: zpay_service.LIFETIME_PROMO_ENDS_MS)
-    assert prices() == {('Premium', 30): '5.99', ('Premium', 365): '39.00', ('Premium', 36500): '79.00'}
-
-
 def test_every_product_has_an_id():
-    keys = set(zpay_service.USD_MEMBERSHIP_PRODUCTS) | {('AI', d) for d in zpay_service.USD_AI_PACK_PRODUCTS}
-    assert set(waffo_service.PRODUCT_IDS) == keys
-    # Alipay can't renew by itself, so the monthly ones are in USD only
-    assert set(zpay_service.USD_MEMBERSHIP_PRODUCTS) - set(zpay_service.MEMBERSHIP_PRODUCTS) == {('Premium', 30)}
-    assert set(zpay_service.USD_AI_PACK_PRODUCTS) - set(zpay_service.AI_PACK_PRODUCTS) == {30}
+    for method, ids in (('subscription', waffo_service.SUBSCRIPTION_IDS), ('card', waffo_service.ONCE_IDS),
+                        ('alipay', waffo_service.ONCE_IDS), ('wechat', waffo_service.ONCE_IDS)):
+        for kind in ('membership', 'ai_pack'):
+            for p in prices.priced(kind, None, waffo_service.PRICES[method], prices.DEFAULTS):
+                assert ids[p['plan'], p['duration']], (method, p)
+
+
+@pytest.mark.parametrize('method', ['alipay', 'wechat'])
+def test_alipay_and_wechat_are_paid_once_in_cny(client, auth_headers, api, admin, waffo_env, method):
+    reply = _create(client, auth_headers, duration=365, method=method).json
+    assert (reply['amount'], reply['currency']) == ('239.00', 'CNY')
+    session = api['sent'][0][1]
+    assert session['productId'] == waffo_service.ONCE_IDS['Premium', 365] and session['currency'] == 'CNY'
+    assert session['includePaymentMethods'] == [method]
+    # What is shown is what is paid: any tax is inside it
+    assert session['priceSnapshot'] == {'amount': '239.00', 'taxIncluded': True, 'taxCategory': 'saas'}
+    paid = {'currency': 'CNY', 'listPrice': {'subtotal': '225.47', 'taxAmount': '13.53', 'total': '239.00'}}
+    assert _send(client, waffo_env, _event(reply['orderId'], data={**paid, 'listPrice': {'total': '1.00'}})).status_code == 503
+    assert _send(client, waffo_env, _event(reply['orderId'], data=paid)).status_code == 200
+    days = round((get_plan()['expireTime'] - time.time() * 1000) / 86400000)
+    assert order_field(reply['orderId'], 'pay_type') == method and days == 365
+
+
+def test_a_month_by_card_is_paid_once(client, auth_headers, api, admin):
+    reply = _create(client, auth_headers, duration=30, method='card').json
+    assert (reply['amount'], reply['currency']) == ('6.99', 'USD')
+    session = api['sent'][0][1]
+    assert session['productId'] == waffo_service.ONCE_IDS['Premium', 30] and 'includePaymentMethods' not in session
 
 
 def test_order_locks_our_price_and_is_stored_in_usd(client, auth_headers, api, admin):
@@ -148,7 +169,7 @@ def test_order_locks_our_price_and_is_stored_in_usd(client, auth_headers, api, a
     order = repository.get_order(reply.json['orderId'])
     assert (order['provider'], order['currency'], order['status']) == ('waffo', 'USD', 'pending')
     assert _create(client, auth_headers, plan='Basic').status_code == 400
-    assert client.post('/waffo/create-order', data='x', headers=auth_headers).status_code == 400
+    assert client.post('/payment/orders', data='x', headers=auth_headers).status_code == 400
 
 
 def test_webhook_grants_once_whatever_the_tax(client, auth_headers, api, admin, waffo_env):
@@ -181,16 +202,9 @@ def test_webhook_refuses_what_it_cannot_trust(client, auth_headers, api, admin, 
 
 def test_other_events_change_nothing(client, auth_headers, api, admin, waffo_env):
     order_id = _create(client, auth_headers).json['orderId']
-    for event in (_event('DS_ZPAY_1'), _event(None), _event(order_id, kind='checkout.completed'),
+    for event in (_event('DS_OTHER_1'), _event(None), _event(order_id, kind='checkout.completed'),
                   _event(order_id, kind='refund.succeeded')):
         assert _send(client, waffo_env, event).status_code == 200
-    assert order_field(order_id, 'status') == 'pending'
-
-
-def test_a_waffo_event_cannot_pay_a_zpay_order(client, auth_headers, api, admin, waffo_env):
-    order_id = client.post('/zpay/create-order', json={'plan': 'Premium', 'duration': 365, 'payType': 'alipay'},
-                           headers=auth_headers).json['orderId']
-    assert _send(client, waffo_env, _event(order_id, '239.00')).status_code == 200
     assert order_field(order_id, 'status') == 'pending'
 
 
@@ -202,13 +216,11 @@ def test_payment_in_a_wallets_own_currency_counts(client, auth_headers, api, adm
 
 def test_status_check_and_reconcile_cover_a_lost_webhook(client, auth_headers, api, admin):
     first, second = (_create(client, auth_headers).json['orderId'] for _ in range(2))
-    path = f'/waffo/order-status/{first}'
+    path = f'/payment/orders/{first}'
     assert client.get(path, headers=auth_headers).json['status'] == 'pending'
     api['payments'] = [{'id': 'PAY_9', 'snapshotAmountDetails': {'subtotal': '59.00', 'currency': 'USD'}}]
     status = client.get(path, headers=auth_headers).json
     assert status['status'] == 'paid' and status['currency'] == 'USD' and status['userInfo']['plan']['name'] == 'Premium'
-    # ZPAY's job never asks about Waffo's orders
-    assert zpay_service.reconcile_pending_zpay_orders() == {'checked': 0, 'granted': 0}
     assert waffo_service.reconcile_pending_orders() == {'checked': 1, 'granted': 1}
     assert order_field(second, 'paid_source') == 'reconcile'
 

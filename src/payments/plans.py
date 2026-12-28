@@ -90,7 +90,7 @@ def update_user_plan(user_email, plan_name, duration, isRecurring=False, from_or
         isRecurring (bool): Whether the plan is recurring
         from_order (str, optional): Order number that triggered this update (at most one grant per order)
         from_code (str, optional): Verification code that triggered this update
-        source (str): What granted it: zpay_order, code, stripe or admin
+        source (str): What granted it: waffo_order, code, stripe or admin
 
     Returns:
         dict: Updated plan data

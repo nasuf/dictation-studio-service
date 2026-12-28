@@ -1,11 +1,13 @@
 """Invite codes: binding, the first-order discount, the inviter's reward and the admin billing views."""
 import time
 
+import pytest
 from flask_jwt_extended import create_access_token
 
-from payments import entitlements, referrals, repository
-from payments import zpay_service as pz
+import config
+from payments import entitlements, orders, referrals, repository
 from conftest import TEST_EMAIL, get_plan, set_plan
+from test_waffo import _create, _options, api  # noqa: F401
 
 INVITER = 'inviter@example.test'
 ADMIN = 'admin@example.test'
@@ -22,23 +24,26 @@ def _lifetime(email):
               'status': 'active'}, email)
 
 
+@pytest.fixture(autouse=True)
+def shop(api, monkeypatch):  # noqa: F811
+    """Payment is open to everyone."""
+    monkeypatch.setattr(config, 'WAFFO_ENVIRONMENT', 'prod')
+    monkeypatch.setattr(config, 'WAFFO_OPEN', True)
+
+
 def _products(client, headers):
-    return {(p['plan'], p['duration']): p for p in client.get('/zpay/products', headers=headers).json['products']}
+    """{(plan, duration): what it costs with Alipay}"""
+    return {key[:2]: o for key, o in _options(client, headers).items() if key[2] == 'alipay'}
 
 
 def _buy(client, headers, plan='Premium', duration=365):
-    resp = client.post('/zpay/create-order', headers=headers, json={'plan': plan, 'duration': duration,
-                                                                    'payType': 'alipay'})
+    resp = _create(client, headers, plan, duration, 'alipay')
     assert resp.status_code == 200, resp.json
     return resp.json['orderId'], resp.json['amount']
 
 
 def _pay(client, order_id, money):
-    params = {'pid': 'testpid', 'trade_no': f'T{order_id}', 'out_trade_no': order_id, 'type': 'alipay',
-              'name': 'n', 'money': money, 'trade_status': 'TRADE_SUCCESS', 'param': ''}
-    params['sign'] = pz.generate_zpay_signature(params, 'testkey')
-    params['sign_type'] = 'MD5'
-    assert client.get('/zpay/notify', query_string=params).data == b'success'
+    assert orders.grant_paid_order(order_id, f'T{order_id}', money, 'webhook')['success']
 
 
 def _events(email=TEST_EMAIL):
@@ -185,11 +190,7 @@ def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, 
         real_update(*args, **kwargs)
         raise RuntimeError('boom')
     monkeypatch.setattr(referrals, 'update_user_plan', boom)
-    params = {'pid': 'testpid', 'trade_no': 'T', 'out_trade_no': order_id, 'type': 'alipay', 'name': 'n',
-              'money': amount, 'trade_status': 'TRADE_SUCCESS', 'param': ''}
-    params['sign'] = pz.generate_zpay_signature(params, 'testkey')
-    params['sign_type'] = 'MD5'
-    assert client.get('/zpay/notify', query_string=params).status_code == 500
+    assert not orders.grant_paid_order(order_id, 'T', amount, 'webhook')['success']
     assert repository.get_order(order_id)['status'] == 'pending'
 
     monkeypatch.undo()

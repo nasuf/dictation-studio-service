@@ -53,7 +53,7 @@ def env(redis, resource_redis, monkeypatch):
     with app.app_context():
         for email in (EMAIL, 'another@example.test'):
             redis.hset(f'user:{email}', mapping={'email': email, 'language': 'zh', 'role': 'User'})
-            entitlements.grant_ai(email, 30, 'zpay_order', order_id=email)
+            entitlements.grant_ai(email, 30, 'waffo_order', order_id=email)
             headers.append({'Authorization': 'Bearer ' + create_access_token(identity=email)})
     return app.test_client(), *headers
 

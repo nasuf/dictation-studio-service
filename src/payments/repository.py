@@ -1,6 +1,6 @@
 """Storage for payments.
 
-Postgres (billing schema, see migrations/001_billing.sql): plans, plan history, ZPAY orders, redeem codes,
+Postgres (billing schema, see migrations/001_billing.sql): plans, plan history, orders, redeem codes,
 and (007_referrals.sql) invite codes and referrals.
 Redis: the user hash (existence, public info), the dictation quota and the short-lived order locks.
 
@@ -15,7 +15,7 @@ from config import USER_PREFIX, VERIFICATION_CODE_EXPIRE_SECONDS
 from core import db
 from core.redis_manager import RedisManager
 
-ZPAY_CALLBACK_LOCK_PREFIX = "zpay_callback_lock:"
+ORDER_LOCK_PREFIX = "order_lock:"
 
 # Unpaid orders are kept long enough for a late payment to still be reconciled
 PENDING_ORDER_EXPIRE_SECONDS = 86400 * 2
@@ -318,7 +318,7 @@ def iter_verification_codes():
         yield row['code_part'], _code_data(row)
 
 
-# Orders of every payment provider (Postgres; the table is named after the first one)
+# Orders of every payment provider (Postgres; the table is named after the first one, which is gone)
 
 def _order_dict(row):
     """The order with unset columns left out, like the Redis hash it replaces."""
@@ -338,8 +338,6 @@ def save_order(order_id, order_data):
     """Insert or update the order; keys outside ORDER_COLUMNS are ignored."""
     values = {c: order_data.get(c) for c in ORDER_COLUMNS}
     values['order_id'] = order_id
-    values['provider'] = values['provider'] or 'zpay'
-    values['currency'] = values['currency'] or 'CNY'
     for c in JSON_ORDER_COLUMNS:
         if values[c] is not None:
             values[c] = Jsonb(values[c])
@@ -364,13 +362,6 @@ def expire_order_if_pending(order_id) -> str | None:
     return row['user_email'] if row else None
 
 
-def mark_order_failed_if_pending(order_id):
-    """Never downgrade an order that is already paid."""
-    with db.connection() as conn:
-        conn.execute("""update billing.zpay_orders set status = 'failed', updated_at = now()
-                        where order_id = %s and status = 'pending'""", (order_id,))
-
-
 def list_user_orders(user_email):
     """The user's orders, newest first."""
     with db.connection() as conn:
@@ -380,7 +371,7 @@ def list_user_orders(user_email):
     return rows
 
 
-def iter_pending_orders(provider='zpay'):
+def iter_pending_orders(provider):
     """Yield every pending order of a payment provider."""
     with db.connection() as conn:
         rows = conn.execute("""select order_id, created_at from billing.zpay_orders
@@ -444,12 +435,12 @@ def superseded_subscriptions(statuses, environment, lifetime_from, email=None):
 # Order locks (Redis)
 
 def acquire_order_lock(order_id, token):
-    return bool(redis_user_client.set(f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}", token,
+    return bool(redis_user_client.set(f"{ORDER_LOCK_PREFIX}{order_id}", token,
                                       nx=True, ex=ORDER_LOCK_SECONDS))
 
 
 def release_order_lock(order_id, token):
-    redis_user_client.eval(RELEASE_LOCK_SCRIPT, 1, f"{ZPAY_CALLBACK_LOCK_PREFIX}{order_id}", token)
+    redis_user_client.eval(RELEASE_LOCK_SCRIPT, 1, f"{ORDER_LOCK_PREFIX}{order_id}", token)
 
 
 # Referrals (Postgres, see migrations/007_referrals.sql)
@@ -585,6 +576,39 @@ def unclaim_referral_reward(invitee, order_id):
                         where invitee_email = %s and first_order_id = %s""", (invitee, order_id))
 
 
+# Payment methods an admin has switched (Postgres, see migrations/025_payment_methods.sql)
+
+def payment_method_states() -> dict:
+    """{method: {is_open, updated_at (ms), updated_by}}, without the ones never switched."""
+    with db.connection() as conn:
+        return {r['method']: r for r in conn.execute(
+            f"select method, is_open, {_ms('updated_at')} as updated_at, updated_by from billing.payment_methods")}
+
+
+def set_payment_method(method, is_open, actor):
+    with db.connection() as conn:
+        conn.execute("""insert into billing.payment_methods (method, is_open, updated_by) values (%s, %s, %s)
+                        on conflict (method) do update
+                            set is_open = excluded.is_open, updated_by = excluded.updated_by, updated_at = now()""",
+                     (method, is_open, actor))
+
+
+def changed_prices() -> list:
+    with db.connection() as conn:
+        return conn.execute(f"""select list, plan, duration, price, offer_price, {_ms('updated_at')} as updated_at, updated_by
+                                from billing.prices""").fetchall()
+
+
+def set_price(name, plan, duration, price, offer_price, actor):
+    with db.connection() as conn:
+        conn.execute("""insert into billing.prices (list, plan, duration, price, offer_price, updated_by)
+                        values (%s, %s, %s, %s, %s, %s)
+                        on conflict (list, plan, duration) do update
+                            set price = excluded.price, offer_price = excluded.offer_price,
+                                updated_by = excluded.updated_by, updated_at = now()""",
+                     (name, plan, duration, price, offer_price, actor))
+
+
 # Audit trail (Postgres, see migrations/023_billing_audit.sql)
 
 def save_audit_event(event, once=False):
@@ -623,7 +647,7 @@ def admin_audit_log(search=None, category=None, problems=False, limit=50, offset
 # Admin views of billing data (Postgres)
 
 def admin_list_orders(status=None, email=None, limit=50, offset=0):
-    """ZPAY orders newest first, with the total matching count; the signed parameters are left out."""
+    """Orders newest first, with the total matching count; the signed parameters are left out."""
     with db.connection() as conn:
         rows = conn.execute("""
             select order_id, user_email, plan_name, duration, amount, currency, pay_type, status, created_at, paid_at,

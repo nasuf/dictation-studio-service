@@ -37,9 +37,9 @@ def test_concurrent_grants_all_count():
 
 
 def test_an_order_grants_the_ai_pack_once():
-    entitlements.grant_ai(EMAIL, 30, 'zpay_order', order_id='O1')
+    entitlements.grant_ai(EMAIL, 30, 'waffo_order', order_id='O1')
     with pytest.raises(Exception):
-        entitlements.grant_ai(EMAIL, 30, 'zpay_order', order_id='O1')
+        entitlements.grant_ai(EMAIL, 30, 'waffo_order', order_id='O1')
     assert abs(entitlements.ai_expire_time(EMAIL) - entitlements._now_ms() - 30 * DAY_MS) < 60_000
 
 

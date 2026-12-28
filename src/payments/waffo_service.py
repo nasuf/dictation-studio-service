@@ -1,6 +1,6 @@
-"""Waffo orders: payments in USD on Waffo's hosted checkout (Waffo is the seller of record).
+"""Waffo orders: payments on Waffo's hosted checkout (Waffo is the seller of record).
 
-The orders, and how a paid one becomes a plan, are the same as ZPAY's: see zpay_service.grant_paid_order.
+How a paid order becomes a plan: see orders.grant_paid_order.
 The monthly and yearly products are subscriptions: see payments/subscriptions.py.
 """
 import json
@@ -11,22 +11,30 @@ from uuid import uuid4
 
 import config
 from core import waffo
-from payments import audit, entitlements, referrals, repository, subscriptions, zpay_service
+from payments import audit, entitlements, methods, orders, prices, referrals, repository, subscriptions
 from payments.errors import PaymentError
 
 logger = logging.getLogger(__name__)
 
 PROVIDER = 'waffo'
-CURRENCY = 'USD'
+# The price list of each way to pay (methods.py), and the currency it is charged in
+PRICES = {'subscription': 'USD_RENEWING', 'card': 'USD', 'alipay': 'CNY', 'wechat': 'CNY'}
+CURRENCY = {'subscription': 'USD', 'card': 'USD', 'alipay': 'CNY', 'wechat': 'CNY'}
 # The products in the Waffo store, the same in test and production. Only their names show at checkout:
 # every session carries its own price.
-PRODUCT_IDS = {
+SUBSCRIPTION_IDS = {
     ('Premium', 30): 'PROD_2C1XbldSy7EWWAiA4fGm5M',
     ('Premium', 365): 'PROD_198POhHVzCKRJhIf22qbpY',
-    zpay_service.LIFETIME_PLAN: 'PROD_5JWtLSNrcAd6EvhpVWwell',
-    (zpay_service.AI_PACK, 30): 'PROD_3AccqPwbvAQQbmHMuiublE',
-    (zpay_service.AI_PACK, 365): 'PROD_6ygHvygjIqpj4M5K34sLOU',
-    (zpay_service.AI_PACK, zpay_service.LIFETIME_DAYS): 'PROD_4p4DMGIZAbiPcqY2jlSF10',
+    (prices.AI_PACK, 30): 'PROD_3AccqPwbvAQQbmHMuiublE',
+    (prices.AI_PACK, 365): 'PROD_6ygHvygjIqpj4M5K34sLOU',
+}
+ONCE_IDS = {
+    ('Premium', 30): 'PROD_7YoyHQkIMsc4YrkYY2RVmZ',
+    ('Premium', 365): 'PROD_5TcXXf6o0tKJJXhhgrODhf',
+    prices.LIFETIME_PLAN: 'PROD_2kcJx8Wq4FsPT64rnRpuKb',
+    (prices.AI_PACK, 30): 'PROD_6y8AsZwUu5SYw7fOJ3H772',
+    (prices.AI_PACK, 365): 'PROD_3Ac4dw2B6WpHPdOKU4gRAy',
+    (prices.AI_PACK, prices.LIFETIME_DAYS): 'PROD_1J5nAxCLO7kdS0DXJl2uDs',
 }
 # The invite code discounts on the first payment of a subscription, by what is left to pay: coupons in the Waffo
 # store, for one period. Unlike products they are separate in test and production, so they are found by name
@@ -44,9 +52,13 @@ _COUPONS_QUERY = "query($store: String!) { coupons(storeId: $store) { id name st
 _PAID_QUERY = """query($ref: String!) {
   payments(filter: { orderMerchantExternalId: { eq: $ref }, status: { eq: "succeeded" } }) {
     id
-    snapshotAmountDetails { subtotal currency }
+    snapshotAmountDetails { subtotal total currency }
   }
 }"""
+
+
+class PriceChanged(PaymentError):
+    pass
 
 
 def available_to(email) -> bool:
@@ -62,13 +74,8 @@ def available_to(email) -> bool:
     return entitlements.is_admin(email)
 
 
-def products_for(email) -> dict:
-    """What the user can buy in USD, before tax, and the subscriptions they have:
-    {enabled, test, currency, products, subscriptions}."""
-    enabled = available_to(email)
-    return {'enabled': enabled, 'test': config.WAFFO_ENVIRONMENT != 'prod', 'currency': CURRENCY,
-            'products': zpay_service.products_for(email, currency=CURRENCY) if enabled else [],
-            'subscriptions': subscriptions.list_for(email)}
+def is_test() -> bool:
+    return config.WAFFO_ENVIRONMENT != 'prod'
 
 
 def _invite_coupon(discount) -> str:
@@ -82,27 +89,34 @@ def _invite_coupon(discount) -> str:
         raise PaymentError("Payment is temporarily unavailable", 503) from None
 
 
-def create_order(email, plan, duration, language=None) -> dict:
-    """Open a checkout session and store the pending order; payment_url is Waffo's checkout page."""
+def create_order(email, plan, duration, method, language=None, seen_price=None) -> dict:
+    """Open a checkout session and store the pending order; payment_url is Waffo's checkout page. seen_price is
+    what the buyer was shown: if the price has changed since, they are asked again."""
+    if method not in PRICES:
+        raise PaymentError("Invalid payment method", 400)
     if not available_to(email):
         raise PaymentError("Payment is temporarily unavailable", 503)
+    methods.require(method)
+    recurring = method == 'subscription'
     offer = referrals.offer_for(email)
-    product = next((p for p in zpay_service.products_for(email, offer, CURRENCY)
+    product = next((p for p in prices.products_for(email, offer, PRICES[method])
                     if p['plan'] == plan and p['duration'] == duration), None)
     if not product:
         raise PaymentError("This plan is not available for your account", 400)
-    recurring = bool(product.get('recurring'))
+    if seen_price is not None and not orders.amounts_match(product['price'], seen_price):
+        raise PriceChanged("The price has changed", 409)
     if recurring and subscriptions.is_renewing(email, plan):
         raise PaymentError("You already have a subscription. Cancel it first to change it", 409)
 
+    currency = CURRENCY[method]
     order_id = f"DS_WAFFO_{int(time.time())}_{secrets.token_hex(4).upper()}"
     session = {
-        'productId': PRODUCT_IDS[plan, duration],
-        'currency': CURRENCY,
-        # Tax, where the buyer's country has one, comes on top
+        'productId': (SUBSCRIPTION_IDS if recurring else ONCE_IDS)[plan, duration],
+        'currency': currency,
+        # Tax, where the buyer's country has one, comes on top; a price in CNY is what is paid
         # (a subscription's snapshot is what its renewals cost; the coupon takes the discount off once)
         'priceSnapshot': {'amount': product.get('regularPrice') or product['price'] if recurring else product['price'],
-                          'taxIncluded': False, 'taxCategory': 'saas'},
+                          'taxIncluded': currency == 'CNY', 'taxCategory': 'saas'},
         'orderMerchantExternalId': order_id,
         'successUrl': config.WAFFO_RETURN_URL,
         'expiresInSeconds': SESSION_SECONDS,
@@ -112,6 +126,9 @@ def create_order(email, plan, duration, language=None) -> dict:
         session['couponId'] = _invite_coupon(offer['discount'])
     else:
         session['allowPromotionCodes'] = False
+    if currency == 'CNY':
+        session['includePaymentMethods'] = [method]
+        session['billingDetail'] = {'country': 'CN', 'isBusiness': False}  # Saves the buyer a choice
     if len(email) <= MAX_BUYER_EMAIL:
         session['buyerEmail'] = email
     try:
@@ -120,31 +137,31 @@ def create_order(email, plan, duration, language=None) -> dict:
     except (waffo.WaffoError, KeyError) as e:
         logger.error(f"Waffo checkout failed for order {order_id}: {getattr(e, 'status', None)} {e}")
         audit.record('order.created', 'user', email=email, order_id=order_id, outcome='failed', provider=PROVIDER,
-                     plan=plan, days=duration, reason=f"Waffo opened no checkout: {getattr(e, 'status', None)} {e}")
+                     method=method, plan=plan, days=duration, reason=f"Waffo opened no checkout: {getattr(e, 'status', None)} {e}")
         raise PaymentError("Payment is temporarily unavailable", 503) from None
 
     order = {
         'order_id': order_id, 'user_email': email, 'plan_name': plan, 'duration': duration,
-        'amount': product['price'], 'currency': CURRENCY, 'provider': PROVIDER, 'pay_type': PROVIDER,
-        'status': zpay_service.ORDER_STATUS_PENDING, 'created_at': entitlements._now_ms(), 'payment_url': payment_url,
+        'amount': product['price'], 'currency': currency, 'provider': PROVIDER, 'pay_type': method,
+        'status': orders.ORDER_STATUS_PENDING, 'created_at': entitlements._now_ms(), 'payment_url': payment_url,
         'metadata': {'sessionId': reply.get('sessionId'), 'environment': config.WAFFO_ENVIRONMENT,
                      **(subscriptions.order_metadata(product) if recurring else {}),
-                     **zpay_service._referral_of(email, plan, duration, offer, CURRENCY)},
+                     **orders.referral_of(offer, product)},
     }
-    zpay_service.store_order(order_id, order)
-    zpay_service.audit_created(order, PROVIDER, CURRENCY)
+    orders.store_order(order_id, order)
+    orders.audit_created(order, PROVIDER, currency)
     logger.info(f"Created Waffo order {order_id}, plan: {plan}")
     return order
 
 
-def _paid_price(details, order_id):
-    """The price before tax that was paid, to compare with the order's. Some wallets charge USD orders in
-    their own currency; the session locked our price, so that one is taken as paid in full."""
+def _paid_price(details, order):
+    """The price that was paid, to compare with the order's: before tax in USD, with it in CNY. Some wallets
+    charge USD orders in their own currency; the session locked our price, so that one is taken as paid in full."""
     details = details or {}
-    if details.get('currency') == CURRENCY:
-        return details.get('subtotal')
-    logger.warning(f"Waffo order {order_id} was paid in {details.get('currency')}")
-    return repository.get_order(order_id).get('amount')
+    if details.get('currency') == order['currency']:
+        return details.get('total' if order['currency'] == 'CNY' else 'subtotal')
+    logger.warning(f"Waffo order {order['order_id']} was paid in {details.get('currency')}")
+    return order['amount']
 
 
 def query_order_status(order_id) -> dict | None:
@@ -168,18 +185,18 @@ def query_order_status(order_id) -> dict | None:
     if not payments:
         return {'status': 'pending'}
     return {'status': 'paid', 'trade_no': payments[0]['id'],
-            'money': _paid_price(payments[0].get('snapshotAmountDetails'), order_id)}
+            'money': _paid_price(payments[0].get('snapshotAmountDetails'), order)}
 
 
 def get_order_status(email, order_id) -> dict:
-    return zpay_service.get_order_status(email, order_id, query_order_status)
+    return orders.get_order_status(email, order_id, query_order_status)
 
 
 def reconcile_pending_orders() -> dict:
-    """Grant paid orders whose webhook was lost. Run by jobs/reconcile_zpay.py."""
+    """Grant paid orders whose webhook was lost. Run by jobs/reconcile_orders.py."""
     if not waffo.configured():
         return {'checked': 0, 'granted': 0}
-    result = zpay_service.reconcile_pending_orders(PROVIDER, query_order_status)
+    result = orders.reconcile_pending_orders(PROVIDER, query_order_status)
     subscriptions.refresh_due()
     subscriptions.cancel_superseded()
     return result
@@ -226,10 +243,10 @@ def _handle_event(event, data, order) -> tuple[str, int]:
     if event.get('eventType') != 'order.completed':
         return 'ignored', 200
 
-    price = _paid_price({**(data.get('listPrice') or {}), 'currency': data.get('currency')}, order_id)
-    result = zpay_service.grant_paid_order(order_id, data.get('paymentId'), price, 'webhook')
+    price = _paid_price({**(data.get('listPrice') or {}), 'currency': data.get('currency')}, order)
+    result = orders.grant_paid_order(order_id, data.get('paymentId'), price, 'webhook')
     if result['success']:
-        if order['duration'] == zpay_service.LIFETIME_DAYS:
+        if order['duration'] == prices.LIFETIME_DAYS:
             subscriptions.cancel_superseded(order['user_email'])
         return 'ok', 200
     logger.error(f"Failed to process Waffo payment for order {order_id}: {result['error']}")

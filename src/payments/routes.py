@@ -9,7 +9,7 @@ from flask_restx import Namespace, Resource, fields
 
 from config import VERIFICATION_CODE_EXPIRE_SECONDS
 from core.auth_helpers import admin_required
-from payments import admin_billing, codes, referrals, stripe_service
+from payments import admin_billing, checkout, codes, methods, orders, prices, referrals, stripe_service, waffo_service
 from payments.codes import DURATION_MAPPING
 from payments.errors import PaymentError
 
@@ -360,7 +360,7 @@ class AdminOrders(Resource):
     @payment_ns.doc(params={'status': 'pending, paid, failed or expired', 'email': 'Part of the email',
                             'limit': 'Page size (max 200)', 'offset': 'Rows to skip'})
     def get(self):
-        """ZPAY orders, newest first"""
+        """Orders, newest first"""
         args = request.args
         return _admin_view(lambda: admin_billing.list_orders(args.get('status'), args.get('email'),
                                                              args.get('limit', 50), args.get('offset', 0)))
@@ -432,3 +432,131 @@ class AdminAudit(Resource):
         return _admin_view(lambda: admin_billing.audit_log(args.get('search'), args.get('category'),
                                                            args.get('problems') == '1', args.get('limit', 50),
                                                            args.get('offset', 0)))
+
+
+@payment_ns.route('/admin/methods')
+class AdminPaymentMethods(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self):
+        """The ways to pay, and whether new orders can use them"""
+        return _admin_view(lambda: {"methods": methods.states()})
+
+    @jwt_required()
+    @admin_required()
+    @payment_ns.expect(payment_ns.model('PaymentMethodSwitch', {
+        'method': fields.String(required=True, enum=list(methods.METHODS)),
+        'isOpen': fields.Boolean(required=True)
+    }))
+    def put(self):
+        """Open or close a way to pay, at once. Orders and subscriptions that exist go on"""
+        data = request.get_json(silent=True) or {}
+        return _admin_view(lambda: {"methods": methods.switch(data.get('method'), data.get('isOpen'), get_jwt_identity())})
+
+
+@payment_ns.route('/admin/prices')
+class AdminPrices(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self):
+        """Every price, with who changed it and what it was to begin with"""
+        return _admin_view(prices.admin_list)
+
+    @jwt_required()
+    @admin_required()
+    @payment_ns.expect(payment_ns.model('PriceChange', {
+        'list': fields.String(required=True, enum=list(prices.DEFAULTS)),
+        'plan': fields.String(required=True, enum=['Premium', 'AI']),
+        'duration': fields.Integer(required=True, enum=[30, 365, 36500]),
+        'price': fields.String(required=True, example='4.99'),
+        'offerPrice': fields.String(description='Lifetime plans only: the price until the offer ends')
+    }))
+    def put(self):
+        """Set a price for new orders, at once. Orders and subscriptions that exist keep theirs"""
+        data = request.get_json(silent=True) or {}
+        return _admin_view(lambda: prices.change(data.get('list'), data.get('plan'), data.get('duration'), data.get('price'),
+                                                 data.get('offerPrice'), get_jwt_identity()))
+
+
+# The plans page
+
+@payment_ns.route('/prices')
+class Prices(Resource):
+    @payment_ns.doc(responses={200: 'Success', 500: 'Server Error'})
+    def get(self):
+        """The prices for everyone, signed in or not: the public pages show them"""
+        try:
+            return prices.public_list(), 200
+        except Exception as e:
+            logger.error(f"Error listing the prices: {type(e).__name__}: {e}")
+            return {"error": "An error occurred while listing the prices"}, 500
+
+
+
+@payment_ns.route('/plans')
+class Plans(Resource):
+    @jwt_required()
+    @payment_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """What the user can buy, every open way to pay each plan with its price, and their subscriptions"""
+        try:
+            return checkout.plans_for(get_jwt_identity()), 200
+        except Exception as e:
+            logger.error(f"Error listing plans: {type(e).__name__}: {e}")
+            return {"error": "An error occurred while listing plans"}, 500
+
+
+@payment_ns.route('/orders')
+class Orders(Resource):
+    @jwt_required()
+    @payment_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """The user's orders, newest first"""
+        try:
+            return {"orders": orders.list_user_orders(get_jwt_identity())}, 200
+        except Exception as e:
+            logger.error(f"Error listing a user's orders: {type(e).__name__}")
+            return {"error": "An error occurred while listing your orders"}, 500
+
+    @jwt_required()
+    @payment_ns.expect(payment_ns.model('Order', {
+        'plan': fields.String(required=True, enum=['Premium', 'AI']),
+        'duration': fields.Integer(required=True, enum=[30, 365, 36500]),
+        'method': fields.String(required=True, enum=list(methods.METHODS)),
+        'price': fields.String(description='The price the buyer was shown; 409 if it has changed'),
+        'language': fields.String(description='Interface language, for the payment page')
+    }))
+    @payment_ns.doc(responses={200: 'Success', 400: 'Invalid Input', 401: 'Unauthorized', 409: 'Already subscribed, or the price changed',
+                               503: 'Unavailable, or the method is closed'})
+    def post(self):
+        """Create an order; returns its id and the provider's payment page"""
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {"error": "Plan, duration and method are required"}, 400
+        try:
+            order = waffo_service.create_order(get_jwt_identity(), data.get('plan'), data.get('duration'), data.get('method'),
+                                               data.get('language'), data.get('price'))
+            return {"orderId": order['order_id'], "paymentUrl": order['payment_url'], "amount": order['amount'],
+                    "currency": order['currency']}, 200
+        except waffo_service.PriceChanged as e:
+            return {"error": e.message, "reason": "price_changed"}, e.status
+        except PaymentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error creating an order: {type(e).__name__}")
+            return {"error": "An error occurred while creating the order"}, 500
+
+
+@payment_ns.route('/orders/<string:order_id>')
+class OrderStatus(Resource):
+    @jwt_required()
+    @payment_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 404: 'Order not found'})
+    def get(self, order_id):
+        """The user's order, granted if its provider reports it paid"""
+        try:
+            return waffo_service.get_order_status(get_jwt_identity(), order_id), 200
+        except PaymentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error(f"Error getting an order: {type(e).__name__}")
+            return {"error": "An error occurred while getting the order"}, 500

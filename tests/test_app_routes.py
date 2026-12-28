@@ -12,7 +12,7 @@ def test_each_route_module_is_registered():
     assert '/dictation-studio/service/channel' in rules            # channel.py
     assert '/dictation-studio/service/transcript' in rules         # transcript.py
     assert '/dictation-studio/service/admin/stats' in rules        # admin_stats.py
-    assert '/dictation-studio/payment/zpay/notify' in rules        # payment_zpay.py
+    assert '/dictation-studio/payment/waffo/webhook' in rules      # payments/waffo.py
 
 
 def test_swagger_spec_builds():

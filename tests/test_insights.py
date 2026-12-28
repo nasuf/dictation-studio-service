@@ -513,7 +513,7 @@ def test_lifetime_member_gets_the_trial_until_they_buy_the_ai_pack(env):
     assert len(body['sentences']) == len(TRANSCRIPT)
     assert client.get('/ai/access', headers=user).json['source'] is None
 
-    entitlements.grant_ai(EMAIL, 30, 'zpay_order', order_id='O1')
+    entitlements.grant_ai(EMAIL, 30, 'waffo_order', order_id='O1')
     body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
     assert body['access']['full'] and body['overview']['summary'] == '概要' and all(body['sentences'])
     access = client.get('/ai/access', headers=user).json

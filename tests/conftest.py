@@ -3,10 +3,6 @@ import os
 
 # Must be set before config.py is imported by any module under test
 os.environ.setdefault('JWT_SECRET_KEY', 'test-secret-key-with-enough-length!!')
-os.environ.setdefault('ZPAY_PID', 'testpid')
-os.environ.setdefault('ZPAY_KEY', 'testkey')
-os.environ.setdefault('ZPAY_NOTIFY_URL', 'https://example.test/notify')
-os.environ.setdefault('ZPAY_RETURN_URL', 'https://example.test/')
 # Billing tests need a throwaway Postgres, e.g.
 #   docker run -d --name ds-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ds_test -p 5433:5432 postgres:15-alpine
 os.environ['DATABASE_URL'] = os.environ.get('TEST_DATABASE_URL',
@@ -24,7 +20,6 @@ redis_manager.RedisManager._get_client = classmethod(
         db, fakeredis.FakeRedis(server=_server, db=db, decode_responses=True)))
 
 from payments import waffo as payment_waffo  # noqa: E402
-from payments import zpay as payment_zpay  # noqa: E402
 from payments import routes as payment  # noqa: E402
 
 import psycopg  # noqa: E402
@@ -39,7 +34,7 @@ from flask_restx import Api  # noqa: E402
 TEST_EMAIL = 'user@example.test'
 
 
-BILLING_TABLES = ('billing.audit_events, billing.subscriptions, billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
+BILLING_TABLES = ('billing.payment_methods, billing.prices, billing.audit_events, billing.subscriptions, billing.plan_history, billing.user_plans, billing.zpay_orders, billing.redeem_codes, '
                   'billing.entitlements, billing.entitlement_history, billing.ai_usage, billing.ai_video_unlocks, billing.ai_glossary_unlocks, '
                   'billing.invite_codes, billing.referrals, billing.referral_events, ai.video_insights, '
                   'ai.semantic_sessions, ai.semantic_answers, ai.semantic_points, ai.coach_attempts, '
@@ -154,7 +149,6 @@ def app():
     flask_app.config['JWT_SECRET_KEY'] = 'test-secret-key-with-enough-length!!'
     JWTManager(flask_app)
     api = Api(flask_app)
-    api.add_namespace(payment_zpay.payment_zpay_ns, path='/zpay')
     api.add_namespace(payment_waffo.payment_waffo_ns, path='/waffo')
     api.add_namespace(payment.payment_ns, path='/payment')
     return flask_app

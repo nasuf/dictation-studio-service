@@ -43,7 +43,7 @@ def test_a_subscription_from_start_to_end(client, auth_headers, shop, send, trai
     assert by_name['subscription.cancel_requested']['source'] == 'user'
     assert by_name['subscription.canceled']['detail']['before'] == 'canceling'
     assert by_name['order.created']['detail'] == {
-        'provider': 'waffo', 'plan': 'Premium', 'days': 30, 'amount': '5.99', 'currency': 'USD'}
+        'provider': 'waffo', 'method': 'subscription', 'plan': 'Premium', 'days': 30, 'amount': '4.99', 'currency': 'USD'}
     assert _names(trail(search='PAY_2')) == ['order.paid', 'webhook.subscription.payment_succeeded']
     assert 'webhook.subscription.canceled' in _names(trail(search='ORD_1'))
 
@@ -55,7 +55,7 @@ def test_problems_stand_out_and_do_not_pile_up(client, auth_headers, shop, send,
         waffo_service.reconcile_pending_orders()
     problems = trail(problems='1')
     assert [(e['event'], e['outcome'], e['orderId']) for e in problems] == [('order.paid', 'refused', order_id)]
-    assert problems[0]['detail'] == {'reason': 'amount mismatch', 'expected': '5.99', 'received': '0.01', 'paymentId': 'PAY_1'}
+    assert problems[0]['detail'] == {'reason': 'amount mismatch', 'expected': '4.99', 'received': '0.01', 'paymentId': 'PAY_1'}
     assert send('payment_succeeded', order_id, 'PAY_1') == 503
     assert trail(problems='1')[0]['outcome'] == 'failed'
 

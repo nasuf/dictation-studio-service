@@ -2,14 +2,14 @@
 
 Waffo is asked what was paid (sync); its webhooks only say when to ask. The first payment pays the order that
 opened the checkout, and every renewal becomes an order of its own, so each one is granted exactly once by
-zpay_service.grant_paid_order, like any other order. billing.subscriptions keeps the state for the plans page.
+orders.grant_paid_order, like any other order. billing.subscriptions keeps the state for the plans page.
 """
 import logging
 from datetime import datetime
 
 import config
 from core import waffo
-from payments import audit, entitlements, repository, zpay_service
+from payments import audit, entitlements, orders, repository
 from payments.errors import PaymentError
 
 logger = logging.getLogger(__name__)
@@ -97,10 +97,10 @@ def _grant(order, paid, source) -> set:
         if payment['id'] in done:
             continue
         details = payment['snapshotAmountDetails']
-        if order['status'] != zpay_service.ORDER_STATUS_PAID:
+        if order['status'] != orders.ORDER_STATUS_PAID:
             # The checkout session had our price: anything else isn't what was sold
             price = order['metadata']['subscription']['price']
-            if details['currency'] == 'USD' and not zpay_service.amounts_match(price, details['subtotal']):
+            if details['currency'] == 'USD' and not orders.amounts_match(price, details['subtotal']):
                 logger.error(f"Subscription {order['order_id']}: expected {price}, received {details['subtotal']}")
                 audit.record('order.paid', source, email=order['user_email'], order_id=order['order_id'], once=True,
                              outcome='refused', reason='amount mismatch', expected=price, received=details['subtotal'],
@@ -109,12 +109,12 @@ def _grant(order, paid, source) -> set:
             target, amount = order['order_id'], order['amount']
         else:
             target, amount = _renewal(order, payment['id'], details)
-        result = zpay_service.grant_paid_order(target, payment['id'], amount, source)
+        result = orders.grant_paid_order(target, payment['id'], amount, source)
         if not result['success']:
             logger.error(f"Failed to grant payment {payment['id']} of {order['order_id']}: {result['error']}")
             continue
         done.add(payment['id'])
-        order = {**order, 'status': zpay_service.ORDER_STATUS_PAID}
+        order = {**order, 'status': orders.ORDER_STATUS_PAID}
     return done
 
 
@@ -123,9 +123,9 @@ def _renewal(order, payment_id, details):
     order_id = f"{order['order_id']}_{payment_id}"
     amount = _before_tax(details) if details['currency'] == 'USD' else order['metadata']['subscription']['price']
     if not repository.get_order(order_id):
-        zpay_service.store_order(order_id, {
+        orders.store_order(order_id, {
             **{k: order[k] for k in ('user_email', 'plan_name', 'duration', 'currency', 'provider', 'pay_type')},
-            'order_id': order_id, 'amount': amount, 'status': zpay_service.ORDER_STATUS_PENDING,
+            'order_id': order_id, 'amount': amount, 'status': orders.ORDER_STATUS_PENDING,
             'created_at': entitlements._now_ms(),
             'metadata': {'renewalOf': order['order_id'], 'grantDays': GRANT_DAYS[order['duration']],
                          'environment': config.WAFFO_ENVIRONMENT}})
