@@ -900,3 +900,77 @@ def summarize(report: dict, language: str, api_key: str | None = None, *, use_ai
     result = {key: value for key, value in report.items() if not key.startswith('_')}
     return {**result, 'views': views, 'focus': selected.get('focus', []), 'summary': summary,
             'tips': tips, 'strengths': selected.get('strengths', []), 'ai': ai}
+
+
+_TRANSLATE_SYSTEM = """Translate the prose in the supplied listening report from {source} to {target}.
+Keep every object key, skill key, number, percentage, evidence value and list length unchanged.
+Translate only summary, strengths, tips and focus note strings. Do not add claims or markdown.
+Return JSON with exactly the same shape as the supplied object."""
+
+
+def translate_content(content: dict, source: str, target: str) -> dict | None:
+    """Translate only report prose. The caller stores the returned small object as a cache."""
+    if target not in OUTPUT_LANGUAGES or target == source:
+        return None
+    key = os.getenv('DEEPSEEK_API_KEY')
+    if not key:
+        return None
+    prose = {
+        'summary': content.get('summary', ''),
+        'strengths': content.get('strengths', []),
+        'tips': content.get('tips', []),
+        'views': {
+            mode: {
+                'summary': view.get('summary', ''),
+                'strengths': view.get('strengths', []),
+                'tips': view.get('tips', []),
+                'focus': [{'key': item.get('key'), 'note': item.get('note')}
+                          for item in view.get('focus', []) if isinstance(item, dict)]
+            }
+            for mode, view in (content.get('views') or {}).items() if isinstance(view, dict)
+        },
+    }
+    try:
+        parsed, _ = generator._chat(
+            key,
+            _TRANSLATE_SYSTEM.format(source=OUTPUT_LANGUAGES.get(source, source), target=OUTPUT_LANGUAGES[target]),
+            json.dumps(prose, ensure_ascii=False), retries=0, max_tokens=1800,
+        )
+        if not isinstance(parsed, dict):
+            return None
+        if not isinstance(parsed.get('summary'), str) or not all(
+                isinstance(item, str) for item in parsed.get('strengths', []) + parsed.get('tips', [])):
+            return None
+        for value in (parsed.get('views') or {}).values():
+            if not isinstance(value, dict) or not isinstance(value.get('summary'), str):
+                return None
+            if not all(isinstance(item, str) for item in value.get('strengths', []) + value.get('tips', [])):
+                return None
+            if not all(isinstance(item, dict) and isinstance(item.get('key'), str)
+                       and isinstance(item.get('note'), str) for item in value.get('focus', [])):
+                return None
+        return parsed
+    except (generator.GenerationError, ValueError, TypeError, KeyError, OSError) as exc:
+        logger.warning("Could not translate listening report: %s", type(exc).__name__)
+        return None
+
+
+def with_translation(content: dict, translation: dict) -> dict:
+    """Overlay cached prose on the immutable measured report."""
+    result = dict(content)
+    for key in ('summary', 'strengths', 'tips'):
+        if key in translation:
+            result[key] = translation[key]
+    views = {}
+    for mode, base in (content.get('views') or {}).items():
+        value = translation.get('views', {}).get(mode, {})
+        views[mode] = {**base, **{key: value[key] for key in ('summary', 'strengths', 'tips') if key in value}}
+        if isinstance(value.get('focus'), list):
+            notes = {item.get('key'): item.get('note') for item in value['focus'] if isinstance(item, dict)}
+            views[mode]['focus'] = [{**item, 'note': notes[item.get('key')]}
+                                    if item.get('key') in notes else item for item in base.get('focus', [])]
+    if views:
+        result['views'] = views
+        selected = views.get(content.get('mode'), {})
+        result['focus'] = selected.get('focus', result.get('focus', []))
+    return result

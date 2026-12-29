@@ -401,7 +401,7 @@ class RetryListeningReport(Resource):
 class ListeningReport(Resource):
     @jwt_required()
     def get(self, report_id):
-        return _listening_call(listening_reports.detail, report_id)
+        return _listening_call(listening_reports.detail, report_id, request.args.get('language'))
 
 
 @ai_ns.route('/listening-reports/<int:report_id>/read')

@@ -302,11 +302,22 @@ def get(email: str, report_id: int) -> dict:
     return row
 
 
-def detail(email: str, report_id: int) -> dict:
+def detail(email: str, report_id: int, language: str | None = None) -> dict:
     row = get(email, report_id)
+    content = row['content']
+    requested = language if language in analysis.OUTPUT_LANGUAGES else row['explanationLanguage']
+    if requested != row['explanationLanguage']:
+        cached = repo.translation(email, report_id, requested)
+        if cached is None:
+            cached = analysis.translate_content(content, row['explanationLanguage'], requested)
+            if cached:
+                repo.save_translation(email, report_id, requested, cached)
+        if cached:
+            content = analysis.with_translation(content, cached)
     return {
         **_meta(row),
-        'content': row['content'],
+        'explanationLanguage': requested,
+        'content': content,
         'completedDays': row['completedDays'],
         'completedDaysByView': row['completedDaysByView'],
     }

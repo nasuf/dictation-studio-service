@@ -235,6 +235,26 @@ def ready(email: str, report_id: int) -> dict | None:
             """, (email, report_id)).fetchone()
 
 
+def translation(email: str, report_id: int, language: str) -> dict | None:
+    """Return a cached prose translation without loading the whole report twice."""
+    with db.connection() as conn:
+        row = conn.execute("""
+            select content->'translations'->%s as translation
+            from ai.listening_reports where email=%s and id=%s and content is not null
+            """, (language, email, report_id)).fetchone()
+    return row['translation'] if row and isinstance(row['translation'], dict) else None
+
+
+def save_translation(email: str, report_id: int, language: str, value: dict) -> None:
+    """Cache one language while preserving the measured report and other translations."""
+    with db.connection() as conn:
+        conn.execute("""
+            update ai.listening_reports
+            set content=jsonb_set(coalesce(content, '{}'::jsonb), ARRAY['translations', %s], %s, true)
+            where email=%s and id=%s and content is not null
+            """, (language, Jsonb(value), email, report_id))
+
+
 def mark_read(email: str, report_id: int) -> bool:
     with db.connection() as conn:
         return conn.execute("""
