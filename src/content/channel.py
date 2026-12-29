@@ -158,6 +158,21 @@ class YouTubeVideoListByChannel(Resource):
         videos = video_service.list_channel_videos(channel_id, visibility, transcripts=bool(email and is_admin(email)))
         return {"channel_id": channel_id, "videos": videos}, 200
 
+
+@ns.route('/video-list/by-id/<string:video_id>')
+class YouTubeVideoById(Resource):
+    @jwt_required()
+    @admin_required()
+    def get(self, video_id):
+        """Find an admin video by ID across all channels."""
+        try:
+            return video_service.find_video_by_id(video_id), 200
+        except ContentError as e:
+            return {"error": e.message}, e.status
+        except Exception as e:
+            logger.error("Error finding video %s: %s", video_id, type(e).__name__)
+            return {"error": "Error finding video"}, 500
+
 def _user_progress(email):
     """{"<channel_id>:<video_id>": completion} for the user."""
     raw = user_repository.get_user_data(email).get('dictation_progress') or '{}'

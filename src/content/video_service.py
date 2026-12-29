@@ -377,6 +377,21 @@ def list_channel_videos(channel_id, visibility=VISIBILITY_ALL, *, transcripts=Tr
     return videos
 
 
+def find_video_by_id(video_id):
+    """Find one admin video across all channels without requiring a channel or language filter."""
+    wanted = str(video_id).strip()
+    if not wanted:
+        raise ContentError('Video ID is required', 400)
+    for channel_id, channel in repository.iter_channels():
+        if not repository.video_exists(channel_id, wanted):
+            continue
+        videos = list_channel_videos(channel_id, VISIBILITY_ALL, transcripts=False)
+        video = next((item for item in videos if item.get('video_id') == wanted), None)
+        if video:
+            return {'channel_id': channel_id, 'channel': channel, 'video': video}
+    raise ContentError(f'Video {wanted} not found', 404)
+
+
 # What the lists across channels need of a video: everything but its transcripts
 LIST_FIELDS = ('video_id', 'title', 'link', 'visibility', 'created_at', 'updated_at', 'transcript_source',
                'is_refined', 'refined_at', 'refine_version', 'refine_method', 'tags', 'difficulty', 'audio_metrics')
