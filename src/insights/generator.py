@@ -48,7 +48,11 @@ _TEACHING = {
            'language. Use dictionary forms for lemma.'),
     'ko': ('TOPIK 2', '"topik":"TOPIK 1 to TOPIK 6"',
            'Prefer TOPIK 2+ vocabulary, particles or endings. Give pos in the explanation language and the dictionary '
-           'form (verbs and adjectives in -다, nouns without particles) for lemma. Never add romanization.'),
+           'form (verbs and adjectives in -다, nouns without particles) for lemma. Never add romanization. '
+           # Read as the negation it is written with: 제일 중요한 거잖아요 came out as 不是最重要的嘛
+           'The ending -잖아(요) is affirmative: it reminds the listener of something both know. In translation and '
+           'meaning state it plainly without any negative word (in Chinese ……嘛, never 不是……嘛 or 不是……吗); only a '
+           'negative stem stays negative (없잖아요 is 没有嘛).'),
     'de': ('B1', _CEFR, _WESTERN_TERMS + 'For a noun give the singular as lemma. For a separable verb give the full '
                         'infinitive as lemma even when its prefix stands at the end of the line.'),
     'es': ('B1', _CEFR, _WESTERN_TERMS + 'Use the infinitive (with -se for reflexive verbs) or the singular as lemma.'),

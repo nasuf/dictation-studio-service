@@ -735,6 +735,14 @@ def test_english_prompts_ask_for_english_explanations(monkeypatch):
         generator.generate('V', TRANSCRIPT, 'en', 'xx', api_key='k')
 
 
+def test_korean_prompts_say_that_janayo_is_affirmative():
+    """음식이 제일 중요한 거잖아요 was explained as 食物不是最重要的嘛, the opposite of what it says."""
+    for output in generator.OUTPUT_LANGUAGES:
+        assert 'The ending -잖아(요) is affirmative' in generator.PROMPTS['ko', output][1]
+    assert not any('잖아' in prompt for (language, _), prompts in generator.PROMPTS.items() if language != 'ko'
+                   for prompt in prompts)
+
+
 def test_browsing_never_buys_generation_and_unready_unlock_does_not_spend_trial(env, generated, pg, monkeypatch):
     client, user, _ = env
     url = f'/ai/insights/{CH}/{VID}'
