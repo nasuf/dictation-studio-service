@@ -1,4 +1,5 @@
-"""Grant paid orders whose webhook was lost, and refresh subscriptions. Run from host cron:
+"""Grant paid orders whose webhook was lost, refresh subscriptions, and reward inviters whose friends' refund period is
+over. Run from host cron:
 docker exec dictation-studio-service python -m jobs.reconcile_orders
 """
 import logging

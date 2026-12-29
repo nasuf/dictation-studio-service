@@ -57,6 +57,11 @@ _PAID_QUERY = """query($ref: String!) {
 }"""
 
 
+_REFUND_QUERY = """query($ref: String!) {
+  payments(filter: { orderMerchantExternalId: { eq: $ref } }) { id refundStatus }
+}"""
+
+
 class PriceChanged(PaymentError):
     pass
 
@@ -188,17 +193,29 @@ def query_order_status(order_id) -> dict | None:
             'money': _paid_price(payments[0].get('snapshotAmountDetails'), order)}
 
 
+def refund_state(order) -> str | None:
+    """'none', 'pending', 'refunded' (also in part) or 'failed' for the payment of a paid order, or None if it can't be
+    asked or found."""
+    try:
+        payments = waffo.post('/v1/graphql', {'query': _REFUND_QUERY, 'variables': {'ref': order['order_id']}})['payments']
+        return next(p['refundStatus'] for p in payments if p['id'] == order['trade_no'])
+    except (waffo.WaffoError, KeyError, StopIteration) as e:
+        logger.error(f"Waffo refund state of order {order.get('order_id')} unavailable: {type(e).__name__} {e}")
+        return None
+
+
 def get_order_status(email, order_id) -> dict:
     return orders.get_order_status(email, order_id, query_order_status)
 
 
 def reconcile_pending_orders() -> dict:
-    """Grant paid orders whose webhook was lost. Run by jobs/reconcile_orders.py."""
+    """Grant paid orders whose webhook was lost, and give the inviters' rewards that are due. Run by jobs/reconcile_orders.py."""
     if not waffo.configured():
         return {'checked': 0, 'granted': 0}
     result = orders.reconcile_pending_orders(PROVIDER, query_order_status)
     subscriptions.refresh_due()
     subscriptions.cancel_superseded()
+    result['rewarded'] = referrals.release_due(refund_state)
     return result
 
 

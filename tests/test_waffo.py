@@ -221,7 +221,7 @@ def test_status_check_and_reconcile_cover_a_lost_webhook(client, auth_headers, a
     api['payments'] = [{'id': 'PAY_9', 'snapshotAmountDetails': {'subtotal': '79.00', 'currency': 'USD'}}]
     status = client.get(path, headers=auth_headers).json
     assert status['status'] == 'paid' and status['currency'] == 'USD' and status['userInfo']['plan']['name'] == 'Premium'
-    assert waffo_service.reconcile_pending_orders() == {'checked': 1, 'granted': 1}
+    assert waffo_service.reconcile_pending_orders() == {'checked': 1, 'granted': 1, 'rewarded': 0}
     assert order_field(second, 'paid_source') == 'reconcile'
 
 

@@ -236,7 +236,7 @@ def test_lifetime_ai_ends_the_ai_subscription_only(client, auth_headers, shop, s
 
 
 @pytest.mark.parametrize('lifetime, first, coupon', [(False, '4.00', '0.80'), (True, '3.50', '0.70')])
-def test_invite_discount_is_for_the_first_payment(client, auth_headers, shop, send, lifetime, first, coupon):
+def test_invite_discount_is_for_the_first_payment(client, auth_headers, shop, send, pg, lifetime, first, coupon):
     if lifetime:
         plans.update_user_plan(INVITER, 'Premium', 36500)
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'link')
@@ -253,16 +253,23 @@ def test_invite_discount_is_for_the_first_payment(client, auth_headers, shop, se
     amounts = {o['order_id']: o['amount'] for o in repository.list_user_orders(TEST_EMAIL)}
     assert amounts == {order['orderId']: first, f"{order['orderId']}_PAY_2": '4.99'}
     # The inviter is rewarded for the first payment, not for renewals
+    _refund_period_over(pg)
     assert repository.admin_list_referrals(TEST_EMAIL)[0]['firstOrderId'] == order['orderId']
     rewards = [e for e in repository.admin_list_referral_events(TEST_EMAIL) if e['event'] == 'rewarded']
     assert [r['detail'] for r in rewards] == [{'rewardType': 'ai' if lifetime else 'membership', 'rewardDays': 7}]
 
 
-def test_a_friend_who_pays_for_a_year_earns_a_month(client, auth_headers, shop, send):
+def _refund_period_over(pg):
+    pg.execute("update billing.referrals set paid_at = now() - interval '7 days'")
+    assert referrals.release_due(lambda order: 'none') == 1
+
+
+def test_a_friend_who_pays_for_a_year_earns_a_month(client, auth_headers, shop, send, pg):
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'link')
     order_id = _create(client, auth_headers, duration=365).json['orderId']
     shop['subscription']['payments'] = [_payment(1, '32.00', discount='6.40')]
     assert send('payment_succeeded', order_id, 'PAY_1') == 200
+    _refund_period_over(pg)
     assert repository.admin_list_referrals(TEST_EMAIL)[0]['rewardDays'] == 30
     assert _days_left(get_plan(INVITER)['expireTime']) == 30
     summary = referrals.summary_for(INVITER)

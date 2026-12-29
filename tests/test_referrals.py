@@ -5,7 +5,7 @@ import pytest
 from flask_jwt_extended import create_access_token
 
 import config
-from payments import entitlements, orders, referrals, repository
+from payments import entitlements, orders, referrals, repository, waffo_service
 from conftest import TEST_EMAIL, get_plan, set_plan
 from test_waffo import _create, _options, api  # noqa: F401
 
@@ -44,6 +44,12 @@ def _buy(client, headers, plan='Premium', duration=365):
 
 def _pay(client, order_id, money):
     assert orders.grant_paid_order(order_id, f'T{order_id}', money, 'webhook')['success']
+
+
+def _release(pg, state='none', days=7):
+    """The job, `days` after every payment so far."""
+    pg.execute("update billing.referrals set paid_at = now() - make_interval(days => %s) where rewarded_at is null", (days,))
+    return referrals.release_due(lambda order: state)
 
 
 def _events(email=TEST_EMAIL):
@@ -96,7 +102,7 @@ def test_invite_codes_are_for_accounts_that_never_were_members(app, client, redi
     assert referrals.offer_for(TEST_EMAIL) is None
 
 
-def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, redis, auth_headers):
+def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, redis, auth_headers, pg):
     code = referrals.get_or_create_code(INVITER)
     referrals.bind(TEST_EMAIL, code, 'manual')
 
@@ -111,6 +117,10 @@ def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, red
     assert amount == '191.20'
     _pay(client, order_id, amount)
     assert get_plan()['name'] == 'Premium'
+    # Not before the refund period is over
+    assert _release(pg, days=6) == 0 and get_plan(INVITER) is None
+    assert _events() == ['bound', 'first_order_paid']
+    assert _release(pg) == 1
     inviter_plan = get_plan(INVITER)
     assert inviter_plan['name'] == 'Basic'
     assert abs(inviter_plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
@@ -126,22 +136,24 @@ def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, red
     assert 'discount' not in _products(client, auth_headers)[('Premium', 365)]
     # A repeated callback changes nothing
     _pay(client, order_id, amount)
+    assert _release(pg) == 0
     assert get_plan(INVITER)['expireTime'] == inviter_plan['expireTime']
     assert _events() == ['bound', 'first_order_paid', 'rewarded']
 
 
-def test_a_paid_member_inviter_keeps_their_tier(client, redis, auth_headers):
+def test_a_paid_member_inviter_keeps_their_tier(client, redis, auth_headers, pg):
     set_plan({'name': 'Premium', 'expireTime': int(time.time() * 1000) + 10 * DAY_MS, 'isRecurring': False,
               'status': 'active'}, INVITER)
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
     order_id, amount = _buy(client, auth_headers)
     _pay(client, order_id, amount)
+    assert _release(pg) == 1
     plan = get_plan(INVITER)
     assert plan['name'] == 'Premium'
     assert abs(plan['expireTime'] - (time.time() * 1000 + 40 * DAY_MS)) < 60_000
 
 
-def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, redis, auth_headers):
+def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, redis, auth_headers, pg):
     _lifetime(INVITER)
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'signup')
     products = _products(client, auth_headers)
@@ -151,11 +163,12 @@ def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, 
     order_id, amount = _buy(client, auth_headers)
     assert amount == '167.30'
     _pay(client, order_id, amount)
+    assert _release(pg) == 1
     assert abs(entitlements.ai_expire_time(INVITER) - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
     assert repository.admin_list_referrals(TEST_EMAIL)[0]['rewardType'] == 'ai'
 
 
-def test_a_lifetime_inviter_with_lifetime_ai_gets_no_reward(client, redis, auth_headers):
+def test_a_lifetime_inviter_with_lifetime_ai_gets_no_reward(client, redis, auth_headers, pg):
     _lifetime(INVITER)
     entitlements.grant_ai(INVITER, 36500, 'test')
     ai_expire = entitlements.ai_expire_time(INVITER)
@@ -163,25 +176,28 @@ def test_a_lifetime_inviter_with_lifetime_ai_gets_no_reward(client, redis, auth_
     order_id, amount = _buy(client, auth_headers)
     assert amount == '167.30'
     _pay(client, order_id, amount)
+    assert _release(pg) == 1
     assert entitlements.ai_expire_time(INVITER) == ai_expire
     referral = repository.admin_list_referrals(TEST_EMAIL)[0]
     assert referral['rewardType'] == 'none' and referral['rewardDays'] == 0
 
 
-def test_two_open_discounted_orders_reward_once(client, redis, auth_headers):
+def test_two_open_discounted_orders_reward_once(client, redis, auth_headers, pg):
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
     first, amount = _buy(client, auth_headers)
     second, _ = _buy(client, auth_headers)
     _pay(client, first, amount)
     _pay(client, second, amount)
+    assert _release(pg) == 1
     plan = get_plan(INVITER)
     assert abs(plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
-    assert _events() == ['bound', 'first_order_paid', 'rewarded', 'extra_discounted_order']
+    assert _events() == ['bound', 'first_order_paid', 'extra_discounted_order', 'rewarded']
 
 
-def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, monkeypatch):
+def test_a_failed_reward_is_retried_by_the_next_run(client, redis, auth_headers, monkeypatch, pg):
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
     order_id, amount = _buy(client, auth_headers)
+    _pay(client, order_id, amount)
 
     # The grant goes through, then something after it fails
     real_update = referrals.update_user_plan
@@ -190,15 +206,46 @@ def test_a_failed_reward_is_retried_with_the_order(client, redis, auth_headers, 
         real_update(*args, **kwargs)
         raise RuntimeError('boom')
     monkeypatch.setattr(referrals, 'update_user_plan', boom)
-    assert not orders.grant_paid_order(order_id, 'T', amount, 'webhook')['success']
-    assert repository.get_order(order_id)['status'] == 'pending'
-
-    monkeypatch.undo()
-    _pay(client, order_id, amount)
+    assert _release(pg) == 0
+    monkeypatch.setattr(referrals, 'update_user_plan', real_update)
+    assert _release(pg) == 1
     # Granted once, not again on the retry
     plan = get_plan(INVITER)
     assert plan['name'] == 'Basic' and abs(plan['expireTime'] - (time.time() * 1000 + 30 * DAY_MS)) < 60_000
     assert _events() == ['bound', 'first_order_paid', 'rewarded']
+
+
+def test_a_refunded_payment_earns_nothing(client, redis, auth_headers, pg):
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    order_id, amount = _buy(client, auth_headers, duration=30)
+    _pay(client, order_id, amount)
+    summary = referrals.summary_for(INVITER)
+    assert (summary['paid'], summary['waiting'], summary['rewardAfterDays']) == (1, 1, 7)
+    assert abs(summary['nextRewardAt'] - (time.time() * 1000 + 7 * DAY_MS)) < 60_000
+    # A refund that isn't decided, or Waffo being down, only delays it
+    for state in ('pending', None):
+        assert _release(pg, state) == 0 and _events() == ['bound', 'first_order_paid']
+    for _ in range(2):
+        assert _release(pg, 'refunded') == 0
+    assert _release(pg) == 0 and get_plan(INVITER) is None
+    assert _events() == ['bound', 'first_order_paid', 'reward_cancelled']
+    summary = referrals.summary_for(INVITER)
+    assert (summary['paid'], summary['waiting'], summary['nextRewardAt']) == (0, 0, None)
+    listed = repository.admin_list_referrals(TEST_EMAIL)[0]
+    assert listed['refundedAt'] and listed['rewardDueAt'] is None and listed['rewardType'] is None
+
+
+def test_the_job_asks_waffo_about_the_payment(client, redis, auth_headers, pg, monkeypatch):
+    referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'manual')
+    order_id, amount = _buy(client, auth_headers, duration=30)
+    _pay(client, order_id, amount)
+    pg.execute("update billing.referrals set paid_at = now() - interval '8 days'")
+    answer = [{'id': 'another', 'refundStatus': 'refunded'}]
+    monkeypatch.setattr(waffo_service.waffo, 'post', lambda path, body, **k: {'payments': answer})
+    assert waffo_service.reconcile_pending_orders()['rewarded'] == 0
+    answer.append({'id': f'T{order_id}', 'refundStatus': 'none'})
+    assert waffo_service.reconcile_pending_orders()['rewarded'] == 1
+    assert abs(get_plan(INVITER)['expireTime'] - (time.time() * 1000 + 7 * DAY_MS)) < 60_000
 
 
 def test_login_applies_an_invite_code_without_blocking_on_a_bad_one(redis):
@@ -226,15 +273,19 @@ def test_login_applies_an_invite_code_without_blocking_on_a_bad_one(redis):
     assert 'invite' not in login_service.login('plain@example.test', 'p', 'a.png')
 
 
-def test_invite_summary(app, client, redis, auth_headers):
+def test_invite_summary(app, client, redis, auth_headers, pg):
     inviter = _headers(app, INVITER)
     summary = client.get('/payment/invite', headers=inviter).json
     assert summary['discount'] == '0.80' and summary['reward'] == 'membership' and summary['canApply']
     referrals.bind(TEST_EMAIL, summary['code'], 'manual')
     order_id, amount = _buy(client, auth_headers)
     _pay(client, order_id, amount)
+    summary = client.get('/payment/invite', headers=inviter).json
+    assert (summary['paid'], summary['waiting'], summary['membershipDays']) == (1, 1, 0)
+    assert _release(pg) == 1
 
     summary = client.get('/payment/invite', headers=inviter).json
+    assert summary['waiting'] == 0 and summary['nextRewardAt'] is None
     assert (summary['invited'], summary['paid'], summary['membershipDays']) == (1, 1, 30)
     mine = client.get('/payment/invite', headers=auth_headers).json
     assert mine['applied'] == {'code': summary['code'], 'used': True, 'discount': None}
@@ -245,7 +296,7 @@ def test_invite_summary(app, client, redis, auth_headers):
     assert summary['discount'] == '0.70' and summary['reward'] == 'ai'
 
 
-def test_admin_billing_views(app, client, redis, auth_headers):
+def test_admin_billing_views(app, client, redis, auth_headers, pg):
     redis.hset(f'user:{ADMIN}', mapping={'role': 'Admin'})
     redis.hset(f'user:{TEST_EMAIL}', mapping={'username': 'Tester'})
     admin = _headers(app, ADMIN)
@@ -256,6 +307,9 @@ def test_admin_billing_views(app, client, redis, auth_headers):
     order_id, amount = _buy(client, auth_headers)
     _buy(client, _headers(app, 'pending@example.test'))
     _pay(client, order_id, amount)
+    waiting = client.get('/payment/admin/referrals', headers=admin).json['referrals'][0]
+    assert waiting['rewardDueAt'] == waiting['paidAt'] + 7 * DAY_MS and waiting['currency'] == 'CNY'
+    assert _release(pg) == 1
 
     overview = client.get('/payment/admin/overview', headers=admin).json
     assert overview['paid_orders'] == 1 and overview['revenue'] == '191.20'

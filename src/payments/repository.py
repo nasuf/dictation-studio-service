@@ -518,6 +518,13 @@ def bind_referral(invitee, inviter, code, source):
             {'invitee': invitee, 'inviter': inviter, 'code': code, 'source': source}).fetchone()['bound'] > 0
 
 
+# The refund period we promise (REFUND_DAYS in the website's server/policies.mjs)
+REWARD_HOLD_DAYS = 7
+# When a paid first order's reward is added, unless it was already, or never will be
+_REWARD_DUE = f"""case when rewarded_at is null and refunded_at is null
+    then {_ms(f"(paid_at + interval '{REWARD_HOLD_DAYS} days')")} end"""
+
+
 def referral_state(email):
     """In one round trip: the user's own invite code, whether they ever were a member, their binding (as an
     invitee) with the inviter's plan, their plan and AI expiry, and the people they invited."""
@@ -536,7 +543,8 @@ def referral_state(email):
                 (select expire_time from billing.entitlements where email = %(email)s and feature = 'ai') as ai_expire,
                 (select coalesce(json_agg(json_build_object(
                             'email', invitee_email, 'boundAt', {_ms('bound_at')},
-                            'paidAt', {_ms('paid_at')}, 'rewardType', reward_type, 'rewardDays', reward_days)
+                            'paidAt', {_ms('paid_at')}, 'refundedAt', {_ms('refunded_at')},
+                            'rewardDueAt', {_REWARD_DUE}, 'rewardType', reward_type, 'rewardDays', reward_days)
                         order by bound_at desc), '[]'::json)
                  from billing.referrals where inviter_email = %(email)s) as invitees""",
             {'email': email}).fetchone()
@@ -574,12 +582,36 @@ def complete_referral_order(invitee, order_id, discount, regular_amount, paid_am
              'regular': regular_amount, 'paid': paid_amount}).fetchone()
 
 
+def due_rewards():
+    """First orders whose inviter is still to be rewarded, paid at least REWARD_HOLD_DAYS ago, oldest first."""
+    with db.connection() as conn:
+        return conn.execute("""select invitee_email as invitee, inviter_email as inviter, code, first_order_id as order_id
+                               from billing.referrals
+                               where first_order_id is not null and rewarded_at is null and refunded_at is null
+                                 and paid_at <= now() - make_interval(days => %s)
+                               order by paid_at""", (REWARD_HOLD_DAYS,)).fetchall()
+
+
+def cancel_referral_reward(invitee, order_id):
+    """No reward for this first order, as it was refunded. Recorded once."""
+    with db.connection() as conn:
+        conn.execute("""
+            with cancelled as (
+                update billing.referrals set refunded_at = now()
+                where invitee_email = %s and first_order_id = %s and rewarded_at is null and refunded_at is null
+                returning invitee_email, inviter_email, code, first_order_id
+            )
+            insert into billing.referral_events (event, invitee_email, inviter_email, code, order_id)
+            select 'reward_cancelled', invitee_email, inviter_email, code, first_order_id from cancelled""",
+                     (invitee, order_id))
+
+
 def claim_referral_reward(invitee, order_id, reward_type, reward_days):
     """Record the inviter's reward for this first order. Only one caller wins; returns True if it did."""
     with db.connection() as conn:
         return conn.execute("""
             update billing.referrals set reward_type = %s, reward_days = %s, rewarded_at = now()
-            where invitee_email = %s and first_order_id = %s and rewarded_at is null
+            where invitee_email = %s and first_order_id = %s and rewarded_at is null and refunded_at is null
             returning 1""", (reward_type, reward_days, invitee, order_id)).fetchone() is not None
 
 
@@ -729,8 +761,10 @@ def admin_member_detail(email):
 _REFERRAL_JSON = f"""json_build_object(
     'invitee', r.invitee_email, 'inviter', r.inviter_email, 'code', r.code, 'bindSource', r.bind_source,
     'boundAt', {_ms('r.bound_at')}, 'firstOrderId', r.first_order_id, 'discount', r.discount,
-    'regularAmount', r.regular_amount, 'paidAmount', r.paid_amount, 'paidAt', {_ms('r.paid_at')},
-    'rewardType', r.reward_type, 'rewardDays', r.reward_days, 'rewardedAt', {_ms('r.rewarded_at')})"""
+    'regularAmount', r.regular_amount, 'paidAmount', r.paid_amount,
+    'currency', (select currency from billing.zpay_orders where order_id = r.first_order_id), 'paidAt', {_ms('r.paid_at')},
+    'rewardType', r.reward_type, 'rewardDays', r.reward_days, 'rewardedAt', {_ms('r.rewarded_at')},
+    'refundedAt', {_ms('r.refunded_at')}, 'rewardDueAt', {_REWARD_DUE})"""
 
 
 def admin_list_referrals(email=None):
