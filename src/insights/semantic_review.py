@@ -13,7 +13,7 @@ from insights import coach, coach_repository, moderation, semantic, semantic_rep
 from payments import entitlements
 from users import explanation_language
 
-LIMITS = {'trial': 20, 'full': 100, 'perSentence': 2}
+LIMITS = dict(zip(('trial', 'full'), entitlements.AI_LIMITS['report_retry']), perSentence=2)
 log = logging.getLogger(__name__)
 _LINE = """email=%(email)s and channel_id=%(ch)s and video_id=%(vid)s
            and transcript_hash=%(version)s and sentence_index=%(idx)s"""
@@ -83,7 +83,7 @@ def _claim(params: dict) -> tuple[int, object | None, dict | None]:
             counts = conn.execute(
                 f"""
                 select count(*) filter(where {_LINE} and {_LIVE}) as per_line,
-                       count(*) filter(where started_at>=now()-interval '30 days' and {_LIVE}) as account,
+                       count(*) filter(where trial=%(trial)s and started_at>=%(since)s and {_LIVE}) as account,
                        count(*) filter(where started_at>=now()-interval '1 hour' and state='failed') as failed,
                        count(*) filter(where state='pending' and {_LIVE}) as queued
                 from ai.listening_retries where email=%(email)s and model_used""",
@@ -99,10 +99,10 @@ def _claim(params: dict) -> tuple[int, object | None, dict | None]:
         job = conn.execute(
             """
             insert into ai.listening_retries(email,channel_id,video_id,transcript_hash,sentence_index,
-                                             signature,state,model_used)
-            values (%(email)s,%(ch)s,%(vid)s,%(version)s,%(idx)s,%(signature)s,'pending',%(model)s)
+                                             signature,state,model_used,trial)
+            values (%(email)s,%(ch)s,%(vid)s,%(version)s,%(idx)s,%(signature)s,'pending',%(model)s,%(trial)s)
             on conflict(email,channel_id,video_id,transcript_hash,sentence_index,signature)
-            do update set started_at=now(), state='pending',model_used=excluded.model_used, result=null
+            do update set started_at=now(), state='pending',model_used=excluded.model_used, trial=excluded.trial, result=null
             returning id,started_at""",
             params,
         ).fetchone()
@@ -224,6 +224,7 @@ def submit(email: str, report_id: int, data: dict) -> dict:
     cached = semantic_repository.find_scored(
         ch, vid, language, [dict(sentence_index=idx, original=original, retelling=text)]
     ).get(idx)
+    account = entitlements.Account(email)
     params = dict(
         email=email,
         ch=ch,
@@ -235,7 +236,9 @@ def submit(email: str, report_id: int, data: dict) -> dict:
         report=report_id,
         signature=signature,
         model=not cached,
-        limit=LIMITS['full' if entitlements.has_ai(email) else 'trial'],
+        limit=LIMITS['trial' if account.trial else 'full'],
+        trial=account.trial,
+        since=account.since,
     )
     if not cached:
         moderation.refuse_blocked(email, 'retelling', [text])

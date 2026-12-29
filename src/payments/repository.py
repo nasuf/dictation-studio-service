@@ -211,49 +211,63 @@ def grant_entitlement(email, feature, days, now_ms, source, order_id=None, code=
                                       'order_id': order_id, 'code': code, 'source': source}).fetchone()['expire_time']
 
 
-def count_ai_usage(email, kind, since):
-    """Units of `kind` the user used since the given datetime."""
-    with db.connection() as conn:
-        return conn.execute("""select coalesce(sum(units), 0) as used from billing.ai_usage
-                               where email = %s and kind = %s and created_at >= %s""",
-                            (email, kind, since)).fetchone()['used']
-
-
-def record_ai_usage(email, kind, units=1):
-    with db.connection() as conn:
-        conn.execute("insert into billing.ai_usage (email, kind, units) values (%s, %s, %s)", (email, kind, units))
-
-
-def ai_video_unlock_status(email, channel_id, video_id, since):
-    """(unlocked, used) without unlocking anything."""
+def ai_account(email, channel_id, video_id):
+    """Everything entitlements.Account needs, in one round trip: {plan, pack_ends, plan_grants, pack_grants,
+    trial_used: {kind: units}, recent: {kind: [[seconds, units]]} with full access in the last 30 days,
+    ai_videos: free AI videos taken, unlocked: whether this video is one}. A report's retries are kept with their
+    answers: only what was graded, or is being graded, counts."""
     with db.connection() as conn:
         row = conn.execute("""
-            select exists (select 1 from billing.ai_video_unlocks
-                           where email = %(email)s and channel_id = %(channel)s and video_id = %(video)s) as unlocked,
-                   (select count(*) from billing.ai_video_unlocks
-                    where email = %(email)s and unlocked_at >= %(since)s) as used""",
-            {'email': email, 'channel': channel_id, 'video': video_id, 'since': since}).fetchone()
-    return row['unlocked'], row['used']
+            with used as (
+                select kind, units, trial, created_at from billing.ai_usage where email = %(email)s
+                union all
+                select 'report_retry', 1, trial, started_at from ai.listening_retries
+                where email = %(email)s and model_used and (state = 'ready' or
+                      (state = 'pending' and started_at >= now() - interval '3 minutes'))),
+            videos as (select channel_id, video_id from billing.ai_video_unlocks where email = %(email)s)
+            select (select plan from billing.user_plans where email = %(email)s) as plan,
+                   (select expire_time from billing.entitlements where email = %(email)s and feature = 'ai') as pack_ends,
+                   (select jsonb_agg(jsonb_build_array(granted_at, days_added, source) order by granted_at, id)
+                    from billing.plan_history where email = %(email)s) as plan_grants,
+                   (select jsonb_agg(jsonb_build_array(granted_at, days_added, source) order by granted_at, id)
+                    from billing.entitlement_history where email = %(email)s and feature = 'ai') as pack_grants,
+                   (select jsonb_object_agg(kind, n) from (select kind, sum(units) as n from used where trial
+                                                           group by kind) t) as trial_used,
+                   (select jsonb_object_agg(kind, uses) from (
+                        select kind, jsonb_agg(jsonb_build_array(extract(epoch from created_at), units)) as uses
+                        from used where not trial and created_at >= now() - interval '30 days' group by kind) r) as recent,
+                   (select count(*) from videos) as ai_videos,
+                   exists (select 1 from videos where channel_id = %(channel)s and video_id = %(video)s) as unlocked""",
+            {'email': email, 'channel': channel_id, 'video': video_id}).fetchone()
+    return {**row, **{key: row[key] or [] for key in ('plan_grants', 'pack_grants')},
+            **{key: row[key] or {} for key in ('trial_used', 'recent')}}
 
 
-def unlock_ai_video(email, channel_id, video_id, since, limit):
-    """(unlocked, used): True if the video was already unlocked, or fewer than `limit` videos were
-    unlocked since `since` and this one now is. `used` counts unlocks since `since` afterwards."""
+def record_ai_usage(email, kind, units=1, trial=False):
+    with db.connection() as conn:
+        conn.execute("insert into billing.ai_usage (email, kind, units, trial) values (%s, %s, %s, %s)",
+                     (email, kind, units, trial))
+
+
+def unlock_ai_video(email, channel_id, video_id, limit):
+    """True if the video was already one of the free AI videos, or fewer than `limit` were taken and it now is one."""
     with db.connection() as conn, conn.transaction():
         conn.execute("select pg_advisory_xact_lock(hashtext('ai_unlock:' || %s))", (email,))
         row = conn.execute("""
-            select exists (select 1 from billing.ai_video_unlocks
-                           where email = %(email)s and channel_id = %(channel)s and video_id = %(video)s) as unlocked,
-                   (select count(*) from billing.ai_video_unlocks
-                    where email = %(email)s and unlocked_at >= %(since)s) as used""",
-            {'email': email, 'channel': channel_id, 'video': video_id, 'since': since}).fetchone()
-        if row['unlocked']:
-            return True, row['used']
-        if row['used'] >= limit:
-            return False, row['used']
-        conn.execute("insert into billing.ai_video_unlocks (email, channel_id, video_id) values (%s, %s, %s)",
+            insert into billing.ai_video_unlocks (email, channel_id, video_id)
+            select %(email)s, %(channel)s, %(video)s
+            where (select count(*) from billing.ai_video_unlocks where email = %(email)s) < %(limit)s
+               or exists (select 1 from billing.ai_video_unlocks
+                          where email = %(email)s and channel_id = %(channel)s and video_id = %(video)s)
+            on conflict (email, channel_id, video_id) do update set email = excluded.email
+            returning email""", {'email': email, 'channel': channel_id, 'video': video_id, 'limit': limit}).fetchone()
+    return row is not None
+
+
+def lock_ai_video(email, channel_id, video_id):
+    with db.connection() as conn:
+        conn.execute("delete from billing.ai_video_unlocks where email = %s and channel_id = %s and video_id = %s",
                      (email, channel_id, video_id))
-        return True, row['used'] + 1
 
 
 def unlock_glossary_words(email, words, limit):

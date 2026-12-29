@@ -43,15 +43,15 @@ def release(email: str, token: str) -> None:
 
 
 def finish(email: str, fingerprint: str, channel: str, video: str, title: str, language: str,
-           content: dict, token: str) -> bool:
+           content: dict, token: str, *, trial: bool) -> bool:
     """Only the owner of a live claim can save. Usage and content land in the same statement."""
     with db.connection() as conn:
         row = conn.execute("""
             with owner as (delete from ai.report_leases where email=%s and token=%s returning email),
             saved as (insert into ai.coach_reports(email,fingerprint,channel_id,video_id,title,language,content)
                       select email,%s,%s,%s,%s,%s,%s from owner on conflict do nothing returning email)
-            insert into billing.ai_usage(email,kind) select email,'dictation_summary' from saved returning id
-            """, (email, token, fingerprint, channel, video, title, language, Jsonb(content))).fetchone()
+            insert into billing.ai_usage(email,kind,trial) select email,'dictation_summary',%s from saved returning id
+            """, (email, token, fingerprint, channel, video, title, language, Jsonb(content), trial)).fetchone()
     return row is not None
 
 

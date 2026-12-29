@@ -52,9 +52,9 @@ def test_what_a_new_user_can_buy(client, auth_headers):
         ('Premium', 30, 'alipay'): '39.00', ('Premium', 30, 'wechat'): '39.00',
         ('Premium', 365, 'subscription'): '32.00', ('Premium', 365, 'card'): '45.00',
         ('Premium', 365, 'alipay'): '239.00', ('Premium', 365, 'wechat'): '239.00',
-        ('Premium', 36500, 'card'): '59.00', ('Premium', 36500, 'alipay'): '369.00', ('Premium', 36500, 'wechat'): '369.00'}
+        ('Premium', 36500, 'card'): '79.00', ('Premium', 36500, 'alipay'): '499.00', ('Premium', 36500, 'wechat'): '499.00'}
     lifetime = _options(client, auth_headers)['Premium', 36500, 'alipay']
-    assert lifetime == {'method': 'alipay', 'currency': 'CNY', 'price': '369.00', 'priceAfter': '499.00',
+    assert lifetime == {'method': 'alipay', 'currency': 'CNY', 'price': '499.00', 'priceAfter': '599.00',
                         'endsAt': prices.LIFETIME_PROMO_ENDS_MS}
     assert client.get('/payment/plans', headers=auth_headers).json['lifetime'] is False
     for plan, duration in (('AI', 365), ('Basic', 30), ('Premium', 90)):
@@ -66,9 +66,9 @@ def test_what_a_lifetime_member_can_buy(client, auth_headers):
     set_plan(LIFETIME)
     assert _prices(client, auth_headers) == {
         ('AI', 30, 'subscription'): '2.49', ('AI', 30, 'card'): '3.99', ('AI', 30, 'alipay'): '19.00', ('AI', 30, 'wechat'): '19.00',
-        ('AI', 365, 'subscription'): '10.00', ('AI', 365, 'card'): '15.00',
-        ('AI', 365, 'alipay'): '79.00', ('AI', 365, 'wechat'): '79.00',
-        ('AI', 36500, 'card'): '29.00', ('AI', 36500, 'alipay'): '169.00', ('AI', 36500, 'wechat'): '169.00'}
+        ('AI', 365, 'subscription'): '18.00', ('AI', 365, 'card'): '25.00',
+        ('AI', 365, 'alipay'): '129.00', ('AI', 365, 'wechat'): '129.00',
+        ('AI', 36500, 'card'): '39.00', ('AI', 36500, 'alipay'): '259.00', ('AI', 36500, 'wechat'): '259.00'}
     assert client.get('/payment/plans', headers=auth_headers).json['lifetime'] is True
     assert _create(client, auth_headers, 'Premium', 365, 'alipay').status_code == 400
 
@@ -78,12 +78,12 @@ def test_the_lifetime_offer_ends_at_the_end_of_february_beijing_time(client, aut
         datetime(2027, 2, 28, 16, tzinfo=timezone.utc)
     monkeypatch.setattr(prices, '_now_ms', lambda: prices.LIFETIME_PROMO_ENDS_MS)
     options = _options(client, auth_headers)
-    assert options['Premium', 36500, 'alipay'] == {'method': 'alipay', 'currency': 'CNY', 'price': '499.00'}
-    assert options['Premium', 36500, 'card']['price'] == '79.00'
-    assert order_field(_order(client, auth_headers, duration=36500), 'amount') == '499.00'
+    assert options['Premium', 36500, 'alipay'] == {'method': 'alipay', 'currency': 'CNY', 'price': '599.00'}
+    assert options['Premium', 36500, 'card']['price'] == '99.00'
+    assert order_field(_order(client, auth_headers, duration=36500), 'amount') == '599.00'
     set_plan(LIFETIME)
     options = _options(client, auth_headers)
-    assert (options['AI', 36500, 'alipay']['price'], options['AI', 36500, 'card']['price']) == ('229.00', '39.00')
+    assert (options['AI', 36500, 'alipay']['price'], options['AI', 36500, 'card']['price']) == ('299.00', '49.00')
 
 
 def test_a_closed_way_to_pay_takes_no_new_orders(client, auth_headers, redis):
@@ -131,11 +131,11 @@ def test_an_admin_changes_a_price_for_new_orders(client, auth_headers, redis):
     row = next(p for p in reply.json['prices'] if (p['list'], p['plan'], p['duration']) == ('CNY', 'Premium', 30))
     assert (row['price'], row['defaultPrice'], row['updatedBy']) == ('45.00', '39.00', TEST_EMAIL) and row['updatedAt']
     assert _change(client, auth_headers, list='USD_RENEWING', price=5.49).status_code == 200
-    assert _change(client, auth_headers, duration=36500, price='599', offerPrice='399.5').status_code == 200
+    assert _change(client, auth_headers, duration=36500, price='699', offerPrice='399.5').status_code == 200
     shown = _options(client, auth_headers)
     assert (shown['Premium', 30, 'alipay']['price'], shown['Premium', 30, 'subscription']['price']) == ('45.00', '5.49')
     lifetime = shown['Premium', 36500, 'wechat']
-    assert (lifetime['price'], lifetime['priceAfter']) == ('399.50', '599.00')
+    assert (lifetime['price'], lifetime['priceAfter']) == ('399.50', '699.00')
     assert shown['Premium', 30, 'card']['price'] == '6.99'
     assert order_field(_order(client, auth_headers, duration=30), 'amount') == '45.00'
     # The order from before is still paid with its own price
@@ -149,8 +149,8 @@ def test_an_admin_changes_a_price_for_new_orders(client, auth_headers, redis):
     assert [e['detail'] for e in log][::-1] == [
         {'list': 'CNY', 'plan': 'Premium', 'days': 30, 'priceFrom': '39.00', 'priceTo': '45.00'},
         {'list': 'USD_RENEWING', 'plan': 'Premium', 'days': 30, 'priceFrom': '4.99', 'priceTo': '5.49'},
-        {'list': 'CNY', 'plan': 'Premium', 'days': 36500, 'priceFrom': '499.00', 'priceTo': '599.00',
-         'offerFrom': '369.00', 'offerTo': '399.50'}]
+        {'list': 'CNY', 'plan': 'Premium', 'days': 36500, 'priceFrom': '599.00', 'priceTo': '699.00',
+         'offerFrom': '499.00', 'offerTo': '399.50'}]
 
 
 def test_a_buyer_never_pays_another_price_than_the_one_shown(client, auth_headers):
@@ -202,10 +202,10 @@ def test_plan_update_failure_keeps_order_pending_for_retry(client, auth_headers,
 def test_lifetime_offer_retry_grants_only_what_failed(client, auth_headers):
     order_id = _order(client, auth_headers, duration=36500)
     with mock.patch.object(orders.entitlements, 'grant_ai', side_effect=RuntimeError('boom')):
-        assert not _pay(order_id, '369.00')
+        assert not _pay(order_id, '499.00')
     assert order_field(order_id, 'status') == 'pending' and entitlements.is_lifetime(get_plan())
     expire_time = get_plan()['expireTime']
-    assert _pay(order_id, '369.00')
+    assert _pay(order_id, '499.00')
     # The plan wasn't extended a second time
     assert get_plan()['expireTime'] == expire_time and entitlements.has_lifetime_ai(TEST_EMAIL)
     # Everything is lifetime now: nothing left to buy
@@ -216,9 +216,9 @@ def test_lifetime_offer_retry_grants_only_what_failed(client, auth_headers):
 def test_ai_pack_leaves_the_membership_alone(client, auth_headers):
     set_plan(LIFETIME)
     order_id = _order(client, auth_headers, 'AI')
-    assert _pay(order_id, '79.00') and _pay(order_id, '79.00')
+    assert _pay(order_id, '129.00') and _pay(order_id, '129.00')
     assert _days_left(entitlements.ai_expire_time(TEST_EMAIL)) == 365 and get_plan() == LIFETIME
-    assert _options(client, auth_headers)['AI', 365, 'alipay']['price'] == '79.00'  # the second year costs the same
+    assert _options(client, auth_headers)['AI', 365, 'alipay']['price'] == '129.00'  # the second year costs the same
 
 
 def test_order_status_is_for_its_owner(client, auth_headers, redis, app):

@@ -38,7 +38,8 @@ def overview(email: str) -> tuple[list[dict], list[dict]]:
         return sources.fetchall(), history.fetchall()
 
 
-def badge(email: str, idle_minutes: int = 0) -> dict:
+def badge(email: str, idle_minutes: int = 0, fewest: int = 5) -> dict:
+    """due: a report may be. fewest: the videos a first one can do with; whether it is enough is for the caller."""
     with db.connection() as conn:
         result = conn.execute("""
             select exists(select from ai.listening_reports where email=%(email)s and content is not null
@@ -53,10 +54,10 @@ def badge(email: str, idle_minutes: int = 0) -> dict:
                               select distinct on (language,video_id) language,video_id,complete
                               from ai.listening_coverage where email=%(email)s and qualified_at is not null
                               order by language,video_id,qualified_at,sentences desc,channel_id,transcript_hash
-                          ) s group by s.language having sum(complete)>=50 and count(*) >= 5 + coalesce(
-                              (select max(milestone) from ai.listening_reports r
-                               where r.email=%(email)s and r.language=s.language),0)) as due
-            """, {'email': email, 'stale': STALE, 'idle': idle_minutes}).fetchone()
+                          ) s group by s.language having sum(complete)>=50 and count(*) >= coalesce(
+                              (select max(milestone) + 5 from ai.listening_reports r
+                               where r.email=%(email)s and r.language=s.language),%(fewest)s)) as due
+            """, {'email': email, 'stale': STALE, 'idle': idle_minutes, 'fewest': fewest}).fetchone()
         assert result is not None
         return result
 

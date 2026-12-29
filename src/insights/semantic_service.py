@@ -2,8 +2,9 @@
 BATCH at a time (insights/semantic.py), and summarized once at least half the video was retold.
 
 The quota is per video ('semantic_dictation'): a video the user hasn't practised yet this way needs a use
-left to start, and its first successful scoring counts the use. After that the video's scoring and its
-summaries are free. The client polls the session while answers are being scored or the summary written.
+left to start, and its first successful scoring counts the use. After that the video's scoring is free. Without
+full AI access it takes one of the free videos instead (entitlements.Account). A summary counts as an AI
+summary, like those of word-by-word dictation. The client polls the session while answers are being scored or the summary written.
 """
 import hashlib
 import json
@@ -21,6 +22,7 @@ from core import waffo
 from insights import coach, coach_repository, moderation, semantic, semantic_repository as repository
 from users import explanation_language as explanations
 from insights.generator import GenerationError
+from insights.summary import SummaryQuotaError
 from payments import entitlements
 
 logger = logging.getLogger(__name__)
@@ -88,11 +90,14 @@ def _level(video):
     return ((grade or {}).get('grade') or {}).get('level')
 
 
-def _quota(email, session):
-    """The quota as it stands, with whether this video may be practised (it was charged already, or a use is left)."""
-    quota = entitlements.ai_quota(email, QUOTA_KIND)
-    charged = bool(session and session['charged'])
-    return {**quota, 'videoUnlocked': charged, 'canProceed': charged or quota['canProceed']}
+def _quotas(email, channel_id, video_id, session):
+    """(the quota of videos as it stands, with whether this one may be practised: it was charged already, or a use is
+    left; that of AI summaries)."""
+    account = entitlements.Account(email, channel_id, video_id)
+    quota = account.quota(QUOTA_KIND)
+    charged = bool(session and session['charged']) or (account.trial and account.video_access()['allowed'])
+    return ({**quota, 'videoUnlocked': charged, 'canProceed': charged or quota['canProceed']},
+            account.quota('dictation_summary'))
 
 
 def _summary_needed(total):
@@ -100,11 +105,12 @@ def _summary_needed(total):
 
 
 def get_session(email, channel_id, video_id, *, joint_view=False):
-    """{answers: [{index, retelling, attempts, result, scoring, checking}], blocked, summary, quota, total,
+    """{answers: [{index, retelling, attempts, result, scoring, checking}], blocked, summary, quota, summaryQuota, total,
     summaryFrom}. blocked: the sentences whose retelling the safety check refused; they count as not answered."""
     video, sentences, _, session = _video(email, channel_id, video_id)
     answers = _checked_answers(email, channel_id, video_id, sentences) if session else []
     summary = None
+    quota, summary_quota = _quotas(email, channel_id, video_id, session)
     if session and session['summary_status'] and (
             session['summary_status'] != 'ready' or session['summary_language'] in (None, explanations.for_email(email))):
         status = session['summary_status']
@@ -119,7 +125,8 @@ def get_session(email, channel_id, video_id, *, joint_view=False):
                      **((a['paired_snapshot'] or {}) if joint_view else {})} for a in answers if not a['blocked']],
         'blocked': [a['sentence_index'] for a in answers if a['blocked']],
         'summary': summary,
-        'quota': _quota(email, session),
+        'quota': quota,
+        'summaryQuota': summary_quota,
         'total': len(sentences),
         'summaryFrom': _summary_needed(len(sentences)),
         'batch': BATCH,
@@ -203,6 +210,8 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
     A sentence the model left out of its reply is tried once more in the next batch, then left for a
     later run."""
     tried = set()
+    account = entitlements.Account(email, channel_id, video_id)
+    trial, opened_now = account.trial, False
     while True:
         if claimed is None:
             if full_batches_only and repository.count_pending(email, channel_id, video_id) < BATCH:
@@ -217,8 +226,13 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
             return False
         token = None
         if not session['charged']:
-            limit = _quota(email, session)['limit']
-            token = repository.reserve(email, channel_id, video_id, limit)
+            if trial:
+                was_open = account.video_access()['allowed']
+                is_open = was_open or entitlements.unlock_video(email, channel_id, video_id)
+                opened_now = is_open and not was_open
+                token = repository.reserve(email, channel_id, video_id) if is_open else None
+            else:
+                token = repository.reserve(email, channel_id, video_id, entitlements.AI_LIMITS[QUOTA_KIND][1], account.since)
             if not token:
                 repository.complete_batch(email, channel_id, video_id, claimed, {}, None)
                 return False
@@ -228,10 +242,15 @@ def _score(email, channel_id, video_id, sentences, video_language, explanation_l
             to_grade = [c for c in claimed if c['sentence_index'] not in results]
             if to_grade:
                 results.update(_grade(email, channel_id, video_id, to_grade, sentences, video_language, explanation_language))
-            saved = repository.complete_batch(email, channel_id, video_id, claimed, results, token, explanation_language)
+            saved = repository.complete_batch(email, channel_id, video_id, claimed, results, token, explanation_language, trial=trial)
         except Exception:
             repository.complete_batch(email, channel_id, video_id, claimed, {}, token)
+            if opened_now:
+                entitlements.release_video(email, channel_id, video_id)
             raise
+        if opened_now and not saved:
+            entitlements.release_video(email, channel_id, video_id)
+        opened_now = False
         observations = []
         for c in claimed:
             index = c['sentence_index']
@@ -299,7 +318,7 @@ def save_answer(email, channel_id, video_id, index, retelling, explanation_langu
         raise SemanticInputError("No such sentence")
     if session and session['transcript_hash'] is None:
         _checked_answers(email, channel_id, video_id, sentences)
-    quota = _quota(email, session)
+    quota, _ = _quotas(email, channel_id, video_id, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     if repository.save_answer(email, channel_id, video_id, index, sentences[index], retelling, MAX_ATTEMPTS,
@@ -323,13 +342,15 @@ def request_summary(email, channel_id, video_id, explanation_language):
     answers = [a for a in answers if not a['blocked']]
     if len(answers) < _summary_needed(len(sentences)):
         raise SemanticInputError("Retell at least half the sentences first")
-    quota = _quota(email, session)
+    quota, summaries = _quotas(email, channel_id, video_id, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     unscored = any(a['result'] is None for a in answers)
     if session and not unscored and session['summary_status'] == 'ready' and (
             session['summary_scored'] == len(answers) and session['summary_language'] == explanation_language):
         return get_session(email, channel_id, video_id)
+    if not summaries['canProceed']:
+        raise SummaryQuotaError(summaries)
     started_at = repository.claim_summary(email, channel_id, video_id)
     if started_at is None:
         return get_session(email, channel_id, video_id)
@@ -366,7 +387,7 @@ def request_summary(email, channel_id, video_id, explanation_language):
                                                         video_language, explanation_language)
                 summary = moderation.clear_output(email, 'semantic_summary', summary, fingerprint, ('summary',))
             repository.save_summary(email, channel_id, video_id, started_at, summary, len(scored),
-                                    explanation_language, title, fingerprint)
+                                    explanation_language, title, fingerprint, trial=not entitlements.has_ai(email))
         except Exception as e:
             logger.error(f"Semantic summary failed for {channel_id}/{video_id}: {type(e).__name__}: {e}")
             repository.fail_summary(email, channel_id, video_id, started_at)
@@ -384,14 +405,12 @@ def seen_indexes(email: str, channel: str, video: str, version: str) -> set[int]
 
 def joint(email: str, channel: str, video_id: str, data: dict, language: str) -> dict:
     """One blind batch, submitted after typing. Uses normal semantic grading and its per-video meter."""
-    if not entitlements.has_ai(email):
-        raise ContentError("Full AI access required", 403)
     answers, version = data.get('answers'), data.get('transcriptVersion')
     retry = data.get('retry') is True
     if not isinstance(version, str) or (not retry and (not isinstance(answers, list) or not 1 <= len(answers) <= BATCH)):
         raise SemanticInputError("Invalid joint attempt")
     video, sentences, lang, session = _video(email, channel, video_id, expected=version, saving=True)
-    quota = _quota(email, session)
+    quota, _ = _quotas(email, channel, video_id, session)
     if not quota['canProceed']:
         raise SemanticQuotaError(quota)
     seen = seen_indexes(email, channel, video_id, version)

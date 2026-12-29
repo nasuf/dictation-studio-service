@@ -19,24 +19,24 @@ DEFAULTS = {
     'CNY': {
         ('Premium', 30): ('39.00', '39.00'),
         ('Premium', 365): ('239.00', '239.00'),
-        LIFETIME_PLAN: ('369.00', '499.00'),
+        LIFETIME_PLAN: ('499.00', '599.00'),
         (AI_PACK, 30): ('19.00', '19.00'),
-        (AI_PACK, 365): ('79.00', '79.00'),
-        (AI_PACK, LIFETIME_DAYS): ('169.00', '229.00'),
+        (AI_PACK, 365): ('129.00', '129.00'),
+        (AI_PACK, LIFETIME_DAYS): ('259.00', '299.00'),
     },
     'USD': {
         ('Premium', 30): ('6.99', '6.99'),
         ('Premium', 365): ('45.00', '45.00'),
-        LIFETIME_PLAN: ('59.00', '79.00'),
+        LIFETIME_PLAN: ('79.00', '99.00'),
         (AI_PACK, 30): ('3.99', '3.99'),
-        (AI_PACK, 365): ('15.00', '15.00'),
-        (AI_PACK, LIFETIME_DAYS): ('29.00', '39.00'),
+        (AI_PACK, 365): ('25.00', '25.00'),
+        (AI_PACK, LIFETIME_DAYS): ('39.00', '49.00'),
     },
     'USD_RENEWING': {
         ('Premium', 30): ('4.99', '4.99'),
         ('Premium', 365): ('32.00', '32.00'),
         (AI_PACK, 30): ('2.49', '2.49'),
-        (AI_PACK, 365): ('10.00', '10.00'),
+        (AI_PACK, 365): ('18.00', '18.00'),
     },
 }
 # A slip of the keyboard shouldn't sell a year for a cent, or for a fortune

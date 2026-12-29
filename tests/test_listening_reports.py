@@ -193,6 +193,41 @@ def test_atomic_trial_claim_with_two_languages(client_info):
     assert claim('ja' if winner['language'] == 'en' else 'en')
 
 
+def _opened(redis, *videos):
+    redis.hset(f'user:{EMAIL}', 'quota', json.dumps({'history': list(videos)}))
+
+
+def test_five_free_videos_in_several_languages_are_enough_for_the_report(client_info, redis):
+    client, headers, _, calls = client_info
+    progress = lambda number, lang='en': client.get(f'/ai/listening-reports/progress/ch-{lang}/v{number}', headers=headers).json
+    _opened(redis, 'ch-en:v1', 'ch-en:v2', 'ch-en:v3', 'ch-ja:v1')
+    for number in (1, 2, 3):
+        record(client_info, number, range(20))
+    # A fifth video could still be in either language
+    assert progress(1)['next'] == 5 and not calls
+    _opened(redis, 'ch-en:v1', 'ch-en:v2', 'ch-en:v3', 'ch-ja:v1', 'ch-ja:v2')
+    assert progress(1)['next'] == 3 and progress(1, 'ja')['next'] == 5
+    record(client_info, 1, range(20), 'ja')
+    client.get('/ai/listening-reports/badge?left=1', headers=headers)
+    data = client.get(BASE, headers=headers).json
+    assert data['trialUsed'] and [(r['language'], r['milestone']) for r in data['history']] == [('en', 3)] and len(calls) == 1
+    # Only the one
+    record(client_info, 2, range(20), 'ja')
+    assert len(client.get(BASE, headers=headers).json['history']) == 1
+
+
+def test_four_free_videos_of_one_language_all_count(client_info, redis):
+    client, headers, _, calls = client_info
+    _opened(redis, *(f'ch-en:v{i}' for i in range(1, 5)), 'ch-ja:v1')
+    for number in (1, 2, 3):
+        record(client_info, number, range(20))
+    client.get(BASE, headers=headers)
+    assert not calls
+    record(client_info, 4, range(20))
+    client.get(BASE, headers=headers)
+    assert client.get(BASE, headers=headers).json['history'][0]['milestone'] == 4
+
+
 def test_no_model_on_refresh_or_pending(client_info,monkeypatch):
     c,h,_,calls=client_info
     jobs=[]

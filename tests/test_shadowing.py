@@ -103,7 +103,7 @@ def test_utterance_streams_partials_and_counts_one_use(token):
         return ready, started, partials, final, upstreams[0].language
 
     ready, started, partials, final, language = run(scenario)
-    assert ready['type'] == 'ready' and ready['quota']['used'] == 0 and ready['quota']['period'] == 'day'
+    assert ready['type'] == 'ready' and ready['quota']['used'] == 0 and ready['quota']['period'] == 'total'
     assert started == {'type': 'started'} and language == 'ja'
     assert [p['text'] for p in partials] == ['word1', 'word2']
     assert final['type'] == 'final' and final['text'] == 'word1 word2' and final['quota']['used'] == 1
@@ -153,7 +153,8 @@ def test_paid_members_get_the_monthly_quota(token):
         await ws.close()
         return ready
 
-    assert run(scenario)['quota'] == {'used': 0, 'limit': 1500, 'canProceed': True, 'period': 'month'}
+    quota = run(scenario)['quota']
+    assert (quota['used'], quota['limit'], quota['period']) == (0, 1500, 'month') and quota['resetsAt'] > time.time() * 1000
 
 
 def test_bad_tokens_and_revoked_tokens_are_rejected(token, redis):

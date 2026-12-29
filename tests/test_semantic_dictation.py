@@ -21,6 +21,7 @@ from payments import entitlements
 
 CH = 'ch1'
 EMAIL = 'a@x'
+LIFETIME = {'name': 'Premium', 'expireTime': 9999999999999}
 PAID = {'name': 'Premium', 'expireTime': int(time.time() * 1000) + 365 * 86400000}
 SENTENCES = [f'Sentence number {n} says something.' for n in range(10)]
 
@@ -249,6 +250,7 @@ def test_a_changed_answer_is_scored_again_and_re_answering_is_capped(env, monkey
 
 def test_a_failed_scoring_charges_nothing_and_is_retried(env, monkeypatch):
     client, headers = env
+    set_plan(LIFETIME, EMAIL)
     monkeypatch.setattr(semantic, '_chat', FakeChat(fail=True))
     for i in range(5):
         body = _answer(client, headers, i).json
@@ -291,28 +293,51 @@ def test_bad_input_is_rejected(env, monkeypatch):
 
 # Quota
 
-def test_trial_users_get_two_videos_and_ai_users_a_hundred(env, monkeypatch):
+def test_free_users_retell_the_videos_they_opened_and_members_eighty(env, redis, monkeypatch):
     client, headers = env
     monkeypatch.setattr(semantic, '_chat', FakeChat())
-    trial_limit, full_limit = entitlements.AI_LIMITS[semantic_service.QUOTA_KIND]
-    assert trial_limit == 2 and full_limit == 100
-    for video in ('v1', 'v2'):
-        for i in range(5):
-            assert _answer(client, headers, i, video=video).status_code == 200
+    assert entitlements.AI_LIMITS[semantic_service.QUOTA_KIND] == (5, 80)
+    opened = [f'{CH}:v1', *(f'{CH}:other{i}' for i in range(4))]
+    redis.hset(f'user:{EMAIL}', 'quota', json.dumps({'history': opened}))
+    # All five are taken, by whichever kind of dictation: the ones that are open can still be retold
+    quota = client.get(f'/ai/semantic/{CH}/v1', headers=headers).json['quota']
+    assert quota == {'used': 5, 'limit': 5, 'canProceed': True, 'period': 'total', 'resetsAt': None, 'videoUnlocked': True}
+    for i in range(6):
+        assert _answer(client, headers, i).status_code == 200
     resp = _answer(client, headers, 0, video='v3')
-    assert resp.status_code == 403
-    assert resp.json['quota']['used'] == 2 and resp.json['quota']['canProceed'] is False
-    # A video already charged goes on
-    assert _answer(client, headers, 5, video='v1').status_code == 200
+    assert resp.status_code == 403 and resp.json['quota']['canProceed'] is False
 
     set_plan(PAID, EMAIL)
-    assert client.get('/ai/semantic-quota', headers=headers).json == {
-        'used': 2, 'limit': full_limit, 'canProceed': True, 'period': 'month'}
-    assert _answer(client, headers, 0, video='v3').status_code == 200
+    quota = client.get('/ai/semantic-quota', headers=headers).json
+    assert (quota['used'], quota['limit'], quota['period']) == (0, 80, 'month')
+    for i in range(5):
+        assert _answer(client, headers, i, video='v3').status_code == 200
+    assert client.get('/ai/semantic-quota', headers=headers).json['used'] == 1
+
+
+def test_either_kind_of_summary_uses_one_of_the_ai_summaries(env, monkeypatch):
+    client, headers = env
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    for i in range(6):
+        _answer(client, headers, i)
+    entitlements.repository.record_ai_usage(EMAIL, 'dictation_summary', 4, trial=True)
+    ask = lambda: client.post(f'/ai/semantic/{CH}/v1/summary', headers=headers)
+    assert ask().json['summary']['status'] == 'ready'
+    assert entitlements.ai_quota(EMAIL, 'dictation_summary')['used'] == 5
+    # The one that is there can still be read, but no new one
+    assert ask().status_code == 200
+    _answer(client, headers, 6)
+    resp = ask()
+    assert resp.status_code == 403 and resp.json['summaryQuota']['used'] == 5 and 'quota' not in resp.json
+    assert client.get(f'/ai/semantic/{CH}/v1', headers=headers).json['summary']['status'] == 'ready'
 
 
 def test_videos_started_at_once_cannot_share_the_last_use(env, monkeypatch):
     client, headers = env
+    set_plan(LIFETIME, EMAIL)
+    for i in range(3):
+        entitlements.unlock_video(EMAIL, CH, f'other{i}')
     chat = FakeChat()
     monkeypatch.setattr(semantic, '_chat', chat)
     # Each video's first batch is claimed before any of them is scored
@@ -325,7 +350,7 @@ def test_videos_started_at_once_cannot_share_the_last_use(env, monkeypatch):
     for work in pending:
         work()
     assert len(chat.scoring_calls) == 2
-    assert client.get('/ai/semantic-quota', headers=headers).json['used'] == 2
+    assert client.get('/ai/semantic-quota', headers=headers).json['used'] == 5
     third = client.get(f'/ai/semantic/{CH}/v3', headers=headers).json
     assert all(a['result'] is None and not a['scoring'] for a in third['answers'])
     assert third['quota']['canProceed'] is False
@@ -372,6 +397,9 @@ def test_a_failed_summary_is_reported(env, monkeypatch):
 
 def test_summary_needs_the_video_charged_or_a_use_left(env, monkeypatch):
     client, headers = env
+    set_plan(LIFETIME, EMAIL)
+    for i in range(3):
+        entitlements.unlock_video(EMAIL, CH, f'other{i}')
     monkeypatch.setattr(semantic, '_chat', FakeChat())
     for video in ('v1', 'v2'):
         for i in range(5):

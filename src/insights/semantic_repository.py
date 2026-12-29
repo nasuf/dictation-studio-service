@@ -93,8 +93,10 @@ def save_answer(email, channel_id, video_id, index, original, retelling, max_att
                    or (ai.semantic_answers.result is null and ai.semantic_answers.scoring_since is null))
             returning attempts""", params).fetchone()
         if row:
-            conn.execute(f"""update ai.semantic_sessions set summary_status=null, summary=null, summary_scored=0,
-                             summary_started_at=null where {_KEY} and summary_status is not null""", params)
+            # The summary is out of date, but stays readable: a new one uses one of the AI summaries
+            conn.execute(f"""update ai.semantic_sessions set summary_started_at=null, summary_scored=0,
+                                 summary_status=case when summary is null then null else 'ready' end
+                             where {_KEY} and summary_status is not null""", params)
             return row['attempts']
         current = conn.execute(f"""select attempts, retelling from ai.semantic_answers
                                    join ai.semantic_sessions using (email, channel_id, video_id)
@@ -144,28 +146,29 @@ def claim_pending(email, channel_id, video_id, limit):
             _key(email, channel_id, video_id, limit=limit, stale=STALE_CLAIM)).fetchall()
 
 
-def reserve(email: str, channel: str, video: str, limit: int) -> str | None:
-    """Serialize only first-use reservations. Never hold the DB connection during inference."""
+def reserve(email: str, channel: str, video: str, limit: int | None = None, since=None) -> str | None:
+    """Serialize only first-use reservations. Never hold the DB connection during inference. limit: a member's videos
+    since the given time; None for a free video, which was unlocked before."""
     token = str(uuid4())
     with db.connection() as conn, conn.transaction():
         conn.execute("select pg_advisory_xact_lock(hashtext(%s), 1421)", (email,))
         row = conn.execute(f"""
             update ai.semantic_sessions set reservation=%(token)s,reserved_until=now()+interval '5 minutes'
             where {_KEY} and not charged and (reserved_until is null or reserved_until<now())
-              and (select coalesce(sum(units),0) from billing.ai_usage
-                   where email=%(email)s and kind='semantic_dictation' and created_at>=now()-interval '30 days')
+              and (%(limit)s::int is null or (select coalesce(sum(units),0) from billing.ai_usage
+                   where email=%(email)s and kind='semantic_dictation' and not trial and created_at>=%(since)s)
                 + (select count(*) from ai.semantic_sessions where email=%(email)s and not charged
-                   and reserved_until>=now()) < %(limit)s
-            returning reservation""", _key(email,channel,video,token=token,limit=limit)).fetchone()
+                   and reserved_until>=now()) < %(limit)s)
+            returning reservation""", _key(email,channel,video,token=token,limit=limit,since=since)).fetchone()
         return token if row else None
 
 
 def complete_batch(email: str, channel: str, video: str, claimed: list, results: dict,
-                   token: str | None, language: str | None = None) -> set[int]:
+                   token: str | None, language: str | None = None, *, trial: bool = False) -> set[int]:
     """Apply only still-current claims and debit a newly scored video in the very same transaction."""
     rows = [dict(idx=c['sentence_index'], stamp=c['scoring_since'].isoformat(),
                  result=results.get(c['sentence_index'])) for c in claimed]
-    params = _key(email, channel, video, rows=Jsonb(rows), token=token, language=language)
+    params = _key(email, channel, video, rows=Jsonb(rows), token=token, language=language, trial=trial)
     with db.connection() as conn, conn.transaction():
         if token:
             owner = conn.execute(f"""select 1 from ai.semantic_sessions where {_KEY}
@@ -186,8 +189,8 @@ def complete_batch(email: str, channel: str, video: str, claimed: list, results:
                 with released as (
                     update ai.semantic_sessions set charged=%(success)s,reservation=null,reserved_until=null
                     where {_KEY} and reservation=%(token)s and not charged returning email,charged)
-                insert into billing.ai_usage(email,kind)
-                select email,'semantic_dictation' from released where charged
+                insert into billing.ai_usage(email,kind,trial)
+                select email,'semantic_dictation',%(trial)s from released where charged
                 """, {**params,'success':bool(indexes)})
         return indexes
 
@@ -202,17 +205,19 @@ def claim_summary(email, channel_id, video_id):
     return row['summary_started_at'] if row else None
 
 
-def save_summary(email, channel_id, video_id, started_at, summary, scored, language, title, fingerprint):
-    """Archive only a report that still corresponds to the learner's answers."""
+def save_summary(email, channel_id, video_id, started_at, summary, scored, language, title, fingerprint, *, trial):
+    """Archive only a report that still corresponds to the learner's answers. A new one uses one of the AI summaries."""
     with db.connection() as conn:
         conn.execute(f"""
             with accepted as (
                 update ai.semantic_sessions set summary_status='ready', summary=%(summary)s, summary_scored=%(scored)s,
                     summary_at=now(), summary_language=%(language)s
-                where {_KEY} and summary_started_at=%(started)s returning email,channel_id,video_id)
-            insert into ai.coach_reports(email,fingerprint,channel_id,video_id,title,language,content)
+                where {_KEY} and summary_started_at=%(started)s returning email,channel_id,video_id),
+            saved as (insert into ai.coach_reports(email,fingerprint,channel_id,video_id,title,language,content)
             select email,%(fingerprint)s,channel_id,video_id,%(title)s,%(language)s,%(content)s from accepted
-            on conflict do nothing""", _key(email, channel_id, video_id, summary=Jsonb(summary), scored=scored,
+            on conflict do nothing returning email)
+            insert into billing.ai_usage(email,kind,trial) select email,'dictation_summary',%(trial)s from saved
+            """, _key(email, channel_id, video_id, summary=Jsonb(summary), scored=scored, trial=trial,
                                            started=started_at, language=language, title=title, fingerprint=fingerprint,
                                            content=Jsonb({**summary, 'mode': 'semantic'})))
 

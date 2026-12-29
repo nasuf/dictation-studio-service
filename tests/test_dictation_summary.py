@@ -75,7 +75,7 @@ def test_summary_is_written_in_the_explanation_language_and_counts_one_use(env, 
     assert resp.status_code == 200, resp.json
     body = resp.json
     assert body['summary'] == '你听得很仔细。' and body['tips'] == ['注意过去式 -ed']
-    assert body['quota'] == {'used': 1, 'limit': 3, 'canProceed': True, 'period': 'month'}
+    assert body['quota'] == {'used': 1, 'limit': 5, 'canProceed': True, 'period': 'total', 'resetsAt': None}
     assert 'Simplified Chinese' in calls[0]['system']
     assert 'They went to the store.' in calls[0]['user'] and 'word endings' in calls[0]['user']
 
@@ -115,24 +115,26 @@ def test_summary_works_without_the_left_out_counts(env, resource_redis, monkeypa
     assert 'Words left out' not in calls[0]['user'] and '- word endings (such as plural, tense, gender or case endings): 2' in calls[0]['user']
 
 
-def test_trial_gets_three_summaries_per_30_days_and_ai_users_a_hundred(env, resource_redis, monkeypatch):
+def test_free_users_get_five_summaries_and_members_a_hundred(env, resource_redis, monkeypatch):
     client, headers = env
     _add_video(resource_redis, CH, VID, level=3)
     calls = []
     monkeypatch.setattr(summary, '_chat', _fake_chat(calls))
     trial_limit, full_limit = entitlements.AI_LIMITS['dictation_summary']
+    assert (trial_limit, full_limit) == (5, 100)
     for i in range(trial_limit):
         different = [{**WRONG[0], 'typed': f'answer {i}'}]
         assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers,
                            json={'wrong': different}).status_code == 200
     resp = client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG})
     assert resp.status_code == 403
-    assert resp.json['quota'] == {'used': trial_limit, 'limit': trial_limit, 'canProceed': False, 'period': 'month'}
+    assert resp.json['quota'] == {'used': trial_limit, 'limit': trial_limit, 'canProceed': False, 'period': 'total',
+                                  'resetsAt': None}
     assert len(calls) == trial_limit
 
     set_plan(PAID, EMAIL)
     quota = client.get('/ai/dictation-summary-quota', headers=headers).json
-    assert quota == {'used': trial_limit, 'limit': full_limit, 'canProceed': True, 'period': 'month'}
+    assert (quota['used'], quota['limit'], quota['period']) == (0, full_limit, 'month')
     assert client.post(f'/ai/dictation-summary/{CH}/{VID}', headers=headers, json={'wrong': WRONG}).status_code == 200
 
 

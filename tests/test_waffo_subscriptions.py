@@ -135,7 +135,7 @@ def test_yearly_and_ai_pack(client, auth_headers, shop, send):
 def test_ai_pack_subscription_for_lifetime_members(client, auth_headers, shop, send):
     plans.update_user_plan(TEST_EMAIL, 'Premium', 36500)
     options = _options(client, auth_headers)
-    assert (options['AI', 30, 'subscription']['price'], options['AI', 365, 'subscription']['price']) == ('2.49', '10.00')
+    assert (options['AI', 30, 'subscription']['price'], options['AI', 365, 'subscription']['price']) == ('2.49', '18.00')
     before = get_plan()
     _subscribe(client, auth_headers, shop, send, plan='AI', price='2.49')
     assert _days_left(entitlements.ai_expire_time(TEST_EMAIL)) == 34
@@ -156,7 +156,7 @@ def test_what_waffo_does_not_confirm_is_not_granted(client, auth_headers, shop, 
 
 def test_events_never_fit_a_single_payment(client, auth_headers, shop, send):
     order_id = _create(client, auth_headers).json['orderId']
-    shop['subscription']['payments'] = [_payment(1, '59.00')]
+    shop['subscription']['payments'] = [_payment(1, '79.00')]
     assert send('payment_succeeded', order_id, 'PAY_1') == 200
     assert get_plan() is None
 

@@ -131,7 +131,7 @@ def test_quota_reads_without_using_any(env):
     client, headers = env
     limit = entitlements.AI_LIMITS['shadowing'][0]
     assert client.get('/ai/voice-quota', headers=headers).get_json() == {
-        'used': 0, 'limit': limit, 'canProceed': True, 'period': 'day'}
+        'used': 0, 'limit': limit, 'canProceed': True, 'period': 'total', 'resetsAt': None}
     with mock.patch.object(tokens.requests, 'post', return_value=_response()):
         client.post('/ai/voice-token', headers=headers)
     assert client.get('/ai/voice-quota', headers=headers).get_json()['used'] == 1

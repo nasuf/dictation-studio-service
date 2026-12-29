@@ -57,7 +57,7 @@ def _options(client, headers):
     return {(p['plan'], p['duration'], o['method']): o for p in plans for o in p['options']}
 
 
-def _event(order_id, subtotal='59.00', kind='order.completed', **changes):
+def _event(order_id, subtotal='79.00', kind='order.completed', **changes):
     data = {'orderMerchantExternalId': order_id, 'currency': 'USD', 'paymentId': 'PAY_1', 'chargedAmount': '64.90',
             'listPrice': {'subtotal': subtotal, 'taxAmount': '5.90', 'total': '64.90'}}
     data.update(changes.pop('data', {}))
@@ -160,9 +160,9 @@ def test_a_month_by_card_is_paid_once(client, auth_headers, api, admin):
 
 def test_order_locks_our_price_and_is_stored_in_usd(client, auth_headers, api, admin):
     reply = _create(client, auth_headers)
-    assert reply.status_code == 200 and reply.json['currency'] == 'USD' and reply.json['amount'] == '59.00'
+    assert reply.status_code == 200 and reply.json['currency'] == 'USD' and reply.json['amount'] == '79.00'
     _, session, headers, _ = api['sent'][0]
-    assert session['priceSnapshot'] == {'amount': '59.00', 'taxIncluded': False, 'taxCategory': 'saas'}
+    assert session['priceSnapshot'] == {'amount': '79.00', 'taxIncluded': False, 'taxCategory': 'saas'}
     assert session['orderMerchantExternalId'] == reply.json['orderId']
     assert session['language'] == 'zh-Hans' and session['allowPromotionCodes'] is False
     assert reply.json['orderId'] in headers['X-Idempotency-Key']
@@ -218,7 +218,7 @@ def test_status_check_and_reconcile_cover_a_lost_webhook(client, auth_headers, a
     first, second = (_create(client, auth_headers).json['orderId'] for _ in range(2))
     path = f'/payment/orders/{first}'
     assert client.get(path, headers=auth_headers).json['status'] == 'pending'
-    api['payments'] = [{'id': 'PAY_9', 'snapshotAmountDetails': {'subtotal': '59.00', 'currency': 'USD'}}]
+    api['payments'] = [{'id': 'PAY_9', 'snapshotAmountDetails': {'subtotal': '79.00', 'currency': 'USD'}}]
     status = client.get(path, headers=auth_headers).json
     assert status['status'] == 'paid' and status['currency'] == 'USD' and status['userInfo']['plan']['name'] == 'Premium'
     assert waffo_service.reconcile_pending_orders() == {'checked': 1, 'granted': 1}
@@ -235,6 +235,6 @@ def test_revenue_keeps_the_currencies_apart(client, auth_headers, api, admin, wa
     order_id = _create(client, auth_headers).json['orderId']
     _send(client, waffo_env, _event(order_id))
     overview = repository.admin_billing_overview()
-    assert (overview['paid_orders'], overview['revenue'], float(overview['revenue_usd'])) == (1, '0', 59.0)
+    assert (overview['paid_orders'], overview['revenue'], float(overview['revenue_usd'])) == (1, '0', 79.0)
     member = repository.admin_list_members()[0]
-    assert (float(member['paid_total']), float(member['paid_total_usd'])) == (0, 59.0)
+    assert (float(member['paid_total']), float(member['paid_total_usd'])) == (0, 79.0)

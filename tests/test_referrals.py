@@ -104,8 +104,8 @@ def test_first_order_is_20_percent_off_and_gives_the_inviter_30_days(client, red
     assert products[('Premium', 365)] == {**products[('Premium', 365)], 'price': '191.20', 'regularPrice': '239.00',
                                           'discount': '0.80'}
     # On top of the lifetime offer price
-    assert products[('Premium', 36500)]['price'] == '295.20' and products[('Premium', 36500)]['regularPrice'] == '369.00'
-    assert products[('Premium', 36500)]['priceAfter'] == '399.20'
+    assert products[('Premium', 36500)]['price'] == '399.20' and products[('Premium', 36500)]['regularPrice'] == '499.00'
+    assert products[('Premium', 36500)]['priceAfter'] == '479.20'
 
     order_id, amount = _buy(client, auth_headers)
     assert amount == '191.20'
@@ -146,7 +146,7 @@ def test_a_lifetime_inviter_gives_30_percent_off_and_gets_30_days_of_ai(client, 
     referrals.bind(TEST_EMAIL, referrals.get_or_create_code(INVITER), 'signup')
     products = _products(client, auth_headers)
     assert products[('Premium', 365)]['price'] == '167.30'
-    assert products[('Premium', 36500)]['price'] == '258.30'
+    assert products[('Premium', 36500)]['price'] == '349.30'
 
     order_id, amount = _buy(client, auth_headers)
     assert amount == '167.30'

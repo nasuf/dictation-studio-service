@@ -76,6 +76,14 @@ Reply with a JSON object with exactly these keys:
 Write every value in {language}. Keep it concise and warm, never condescending. Do not use markdown."""
 
 
+class SummaryQuotaError(Exception):
+    """The AI summaries of either kind of dictation are used up."""
+
+    def __init__(self, quota):
+        super().__init__("Dictation summary quota used up")
+        self.quota = quota
+
+
 def _build_user_message(title, level, wrong, weak_points, left_out=None, written_wrong=None,
                         weak_points_left_out=None, evidence=None):
     lines = []

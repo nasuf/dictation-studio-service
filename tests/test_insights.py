@@ -60,7 +60,8 @@ def env(redis, resource_redis, generated):
     JWTManager(flask_app)
     Api(flask_app).add_namespace(ai_ns, path='/ai')
     # Chinese interface, so they read Chinese explanations
-    redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User', 'language': 'zh'})
+    redis.hset(f'user:{EMAIL}', mapping={'email': EMAIL, 'role': 'User', 'language': 'zh',
+                                          'quota': json.dumps({'history': [f'{CH}:{VID}', f'{CH}:g1']})})
     redis.hset(f'user:{ADMIN}', mapping={'email': ADMIN, 'role': 'Admin', 'language': 'zh'})
     resource_redis.hset(f'channel:{CH}', mapping={'id': CH, 'language': 'en'})
     resource_redis.hset(f'video:{CH}:{VID}', mapping={'video_id': VID, 'title': 'V', 'visibility': 'public',
@@ -481,12 +482,13 @@ def test_unsupported_channel_language_generates_nothing(env, generated, resource
     assert generated == []
 
 
-def test_hourly_cap_stops_new_generations(env, generated, resource_redis, monkeypatch):
+def test_hourly_cap_stops_new_generations(env, generated, redis, resource_redis, monkeypatch):
     client, user, _ = env
     monkeypatch.setattr(service, 'GENERATIONS_PER_HOUR', 1)
     assert client.get(f'/ai/insights/{CH}/{VID}', headers=user).json['status'] == 'ready'
     resource_redis.hset(f'video:{CH}:v2', mapping={'video_id': 'v2', 'title': 'V2', 'visibility': 'public',
                                                    'transcript': json.dumps(TRANSCRIPT)})
+    redis.hset(f'user:{EMAIL}', 'quota', json.dumps({'history': [f'{CH}:v2']}))
     assert client.get(f'/ai/insights/{CH}/v2', headers=user).json == {'status': 'unavailable'}
     assert len(generated) == 1
 
@@ -502,20 +504,24 @@ def test_paid_membership_sees_everything(env):
     assert client.get('/ai/access', headers=user).json['source'] == 'membership'
 
 
-def test_lifetime_member_gets_the_trial_until_they_buy_the_ai_pack(env):
+def test_lifetime_member_chooses_videos_for_ai_until_they_buy_the_ai_pack(env, generated):
     client, user, _ = env
     set_plan(LIFETIME, EMAIL)
-    _store()
-    body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
-    assert body['access']['full'] is False
-    assert body['overview'] is None
-    assert [bool(s) for s in body['sentences']][:4] == [True, True, True, False]
-    assert len(body['sentences']) == len(TRANSCRIPT)
+    url = f'/ai/insights/{CH}/{VID}'
+    # Opening the page of a video neither generates nor spends anything
+    body = client.get(url, headers=user).json
+    assert body['status'] == 'locked' and not generated
+    assert body['access'] == {'full': False, 'overview': {'allowed': False, 'used': 0, 'limit': 5}, 'sentenceLimit': 0}
+    assert body['overview'] is None and body['sentences'] == []
     assert client.get('/ai/access', headers=user).json['source'] is None
 
+    client.post(url + '/unlock-overview', headers=user)
+    body = client.get(url, headers=user).json
+    assert len(generated) == 1 and body['access']['overview'] == {'allowed': True, 'used': 1, 'limit': 5}
+    assert body['overview']['summary'] == '概要' and all(body['sentences']) and len(body['sentences']) == len(TRANSCRIPT)
+
     entitlements.grant_ai(EMAIL, 30, 'waffo_order', order_id='O1')
-    body = client.get(f'/ai/insights/{CH}/{VID}', headers=user).json
-    assert body['access']['full'] and body['overview']['summary'] == '概要' and all(body['sentences'])
+    assert client.get(url, headers=user).json['access']['full']
     access = client.get('/ai/access', headers=user).json
     assert access['source'] == 'ai_pack' and access['aiPackExpireTime'] > 0
 
@@ -527,30 +533,24 @@ def test_admins_have_full_access(env):
     assert client.get('/ai/access', headers=admin).json['source'] == 'admin'
 
 
-def test_trial_unlocks_a_limited_number_of_overviews(env, resource_redis):
+def test_free_ai_videos_run_out(env, resource_redis):
     client, user, _ = env
-    _store()
-    for i in range(entitlements.TRIAL_OVERVIEW_VIDEOS + 1):
+    set_plan(LIFETIME, EMAIL)
+    for i in range(6):
         resource_redis.hset(f'video:{CH}:v{i}', mapping={'video_id': f'v{i}', 'title': 'V', 'visibility': 'public',
                                                          'transcript': json.dumps(TRANSCRIPT)})
         repository.save_insight(CH, f'v{i}', transcript_hash(json.dumps(TRANSCRIPT)), 'en', 'm',
                                 _overview(), _sentences(), {})
-
-    for i in range(entitlements.TRIAL_OVERVIEW_VIDEOS):
+    for i in range(5):
         resp = client.post(f'/ai/insights/{CH}/v{i}/unlock-overview', headers=user)
-        assert resp.status_code == 200, resp.json
-        assert resp.json['overview']['summary'] == '概要'
+        assert resp.status_code == 200 and all(resp.json['sentences']), resp.json
         # Reopening an unlocked video is free
         assert client.get(f'/ai/insights/{CH}/v{i}', headers=user).json['overview'] is not None
-
-    last = entitlements.TRIAL_OVERVIEW_VIDEOS
-    resp = client.post(f'/ai/insights/{CH}/v{last}/unlock-overview', headers=user)
-    assert resp.status_code == 403 and resp.json['overview'] is None
-    assert resp.json['access']['overview'] == {'allowed': False, 'used': entitlements.TRIAL_OVERVIEW_VIDEOS,
-                                               'limit': entitlements.TRIAL_OVERVIEW_VIDEOS}
-    # Reading a locked video never spends a trial
-    assert client.get(f'/ai/insights/{CH}/v{last}', headers=user).json['access']['overview']['used'] == \
-        entitlements.TRIAL_OVERVIEW_VIDEOS
+    for resp in (client.post(f'/ai/insights/{CH}/v5/unlock-overview', headers=user),
+                 client.get(f'/ai/insights/{CH}/v5', headers=user)):
+        assert resp.json['overview'] is None and resp.json['sentences'] == []
+        assert resp.json['access']['overview'] == {'allowed': False, 'used': 5, 'limit': 5}
+    assert client.post(f'/ai/insights/{CH}/v5/unlock-overview', headers=user).status_code == 403
 
 
 # Glossary
@@ -584,17 +584,20 @@ def test_glossary_explains_notebook_words_from_analyzed_videos(env, resource_red
     assert 'unknown' not in body['entries'] and body['locked'] == []
 
 
-def test_glossary_trial_explains_the_first_words_only(env, resource_redis):
+def test_glossary_trial_explains_the_first_words_only(env, resource_redis, monkeypatch):
+    assert entitlements.FREE_GLOSSARY_WORDS == 50
+    monkeypatch.setattr(entitlements, 'FREE_GLOSSARY_WORDS', 3)
     client, user, _ = env
     _store_words(resource_redis, 'g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
     body = client.post('/ai/glossary', json={'words': ['zzz', 'alpha', 'beta', 'gamma', 'delta']}, headers=user).json
-    assert body['access'] == {'full': False, 'wordLimit': entitlements.TRIAL_GLOSSARY_WORDS}
+    assert body['access'] == {'full': False, 'wordLimit': entitlements.FREE_GLOSSARY_WORDS}
     assert list(body['entries']) == ['alpha', 'beta', 'gamma'] and body['locked'] == ['delta']
     assert client.post('/ai/glossary', json={'words': 'alpha'}, headers=user).status_code == 400
     assert client.post('/ai/glossary', json={'words': []}, headers=user).json['entries'] == {}
 
 
-def test_glossary_trial_counts_words_across_requests(env, resource_redis):
+def test_glossary_trial_counts_words_across_requests(env, resource_redis, monkeypatch):
+    monkeypatch.setattr(entitlements, 'FREE_GLOSSARY_WORDS', 3)
     client, user, _ = env
     _store_words(resource_redis, 'g1', [[_word(w, w, w + '的意思')] for w in ('alpha', 'beta', 'gamma', 'delta')])
     glossary = lambda words: client.post('/ai/glossary', json={'words': words}, headers=user).json
@@ -743,26 +746,20 @@ def test_korean_prompts_say_that_janayo_is_affirmative():
                    for prompt in prompts)
 
 
-def test_browsing_never_buys_generation_and_unready_unlock_does_not_spend_trial(env, generated, pg, monkeypatch):
+def test_browsing_never_buys_a_generation(env, generated, pg, monkeypatch):
     client, user, _ = env
     url = f'/ai/insights/{CH}/{VID}'
     for _ in range(2):
-        pending = client.get(url + '?cachedOnly=1', headers=user).json
-        assert pending['status'] == 'idle' and pending['access']['overview']['used'] == 0
+        assert client.get(url + '?cachedOnly=1', headers=user).json['status'] == 'idle'
     assert not generated and pg.execute('select count(*) as n from ai.video_insights').fetchone()['n'] == 0
     queued = []
     monkeypatch.setattr(service, '_spawn', queued.append)
     assert client.get(url, headers=user).json['status'] == 'generating'
     assert client.get(url + '?cachedOnly=1', headers=user).json['status'] == 'generating'
-    unlock = client.post(url + '/unlock-overview', headers=user)
-    assert unlock.status_code == 202 and unlock.json['access']['overview']['used'] == 0
     assert len(queued) == 1
     queued.pop()()
     cached = client.get(url + '?cachedOnly=1', headers=user).json
-    assert cached['status'] == 'ready' and cached['overview'] is None
-    assert len(generated) == 1
-    assert client.post(url + '/unlock-overview', headers=user).json['access']['overview']['used'] == 1
-    assert len(generated) == 1
+    assert cached['status'] == 'ready' and cached['overview'] and len(generated) == 1
 
 
 def test_saved_insights_are_checked_afterwards(env, sift, pg):

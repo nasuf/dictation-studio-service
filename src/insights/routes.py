@@ -9,6 +9,7 @@ from content.errors import ContentError
 from insights import coach, semantic_service, service, summary
 from insights import listening_reports, listening_repository, semantic_review
 from insights.generator import GenerationError
+from insights.summary import SummaryQuotaError
 from payments import entitlements
 from shadowing import tokens
 from users import explanation_language
@@ -45,10 +46,10 @@ class VideoInsights(Resource):
 @ai_ns.route('/insights/<string:channel_id>/<string:video_id>/unlock-overview')
 class UnlockOverview(Resource):
     @jwt_required()
-    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 403: 'Trial used up', 404: 'Video not found',
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 403: 'Free videos used up', 404: 'Video not found',
                           500: 'Server Error'})
     def post(self, channel_id, video_id):
-        """Spend one trial overview on this video (free if already unlocked or with full AI access)."""
+        """Spend one of the free videos on this one (free if it is open already, or with full AI access)."""
         try:
             email = get_jwt_identity()
             result: dict = service.get_video_insights(email, channel_id, video_id, _explanation_language(email),
@@ -115,7 +116,7 @@ class DictationSummary(Resource):
             email = get_jwt_identity()
             return service.summarize_dictation(email, channel_id, video_id, examples, weak_points,
                                                _explanation_language(email), mistakes, body), 200
-        except service.SummaryQuotaError as e:
+        except SummaryQuotaError as e:
             return {"error": "Dictation summary quota used up", "quota": e.quota}, 403
         except ContentError as e:
             return {"error": e.message}, e.status
@@ -141,6 +142,8 @@ class DictationSummaryQuota(Resource):
 
 
 def _semantic_error(e):
+    if isinstance(e, SummaryQuotaError):
+        return {"error": "Dictation summary quota used up", "summaryQuota": e.quota}, 403
     if isinstance(e, semantic_service.SemanticQuotaError):
         return {"error": "Semantic dictation quota used up", "quota": e.quota}, 403
     if isinstance(e, semantic_service.SemanticInputError):
@@ -163,8 +166,6 @@ class SemanticSession(Resource):
             result = semantic_service.get_session(email, channel_id, video_id,
                                                   joint_view=request.args.get('joint') == '1')
             if request.args.get('joint') == '1':
-                if not entitlements.has_ai(email):
-                    return {'error': 'Full AI access required'}, 403
                 result['seen'] = sorted(semantic_service.seen_indexes(email, channel_id, video_id,
                                                                      result['transcriptVersion']))
             return result, 200
@@ -212,7 +213,7 @@ class SemanticQuota(Resource):
     @jwt_required()
     @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
     def get(self):
-        """The semantic dictation quota (videos per 30 days) as it stands, without using any."""
+        """The semantic dictation quota (videos) as it stands, without using any."""
         try:
             return entitlements.ai_quota(get_jwt_identity(), semantic_service.QUOTA_KIND), 200
         except Exception as e:
@@ -233,11 +234,23 @@ class AiAccess(Resource):
                     "reportReview": semantic_review.LIMITS,
                     "aiPackExpireTime": entitlements.ai_expire_time(email),
                     "limits": {k: {"trial": v[0], "full": v[1]} for k, v in entitlements.AI_LIMITS.items()},
-                    "trial": {"overviewVideos": entitlements.TRIAL_OVERVIEW_VIDEOS,
-                              "analyzedSentences": entitlements.TRIAL_ANALYZED_SENTENCES,
-                              "glossaryWords": entitlements.TRIAL_GLOSSARY_WORDS}}, 200
+                    "trial": {"videos": entitlements.FREE_DICTATION_LIMIT,
+                              "glossaryWords": entitlements.FREE_GLOSSARY_WORDS}}, 200
         except Exception as e:
             logger.error(f"Error getting AI access: {str(e)}")
+            return {"error": "An error occurred"}, 500
+
+
+@ai_ns.route('/usage')
+class AiUsage(Resource):
+    @jwt_required()
+    @ai_ns.doc(responses={200: 'Success', 401: 'Unauthorized', 500: 'Server Error'})
+    def get(self):
+        """What the user has used of every AI allowance, and when it starts again."""
+        try:
+            return entitlements.ai_usage(get_jwt_identity()), 200
+        except Exception as e:
+            logger.error(f"Error getting the AI usage: {type(e).__name__}: {e}")
             return {"error": "An error occurred"}, 500
 
 

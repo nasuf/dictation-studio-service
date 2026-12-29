@@ -65,9 +65,10 @@ def test_entitlement_and_validation(env, resource_redis):
     assert not c.get('/ai/coach/profile', headers=h).json['full']
     assert c.get('/ai/coach/profile?days=8', headers=h).status_code == 400
     assert c.get('/ai/coach/drills', headers=h).status_code == 403
-    assert c.get(f'/ai/semantic/{CH}/v1?joint=1', headers=h).status_code == 403
-    assert c.post(f'/ai/semantic/{CH}/v1/joint', headers=h, json={}).status_code == 403
-    assert c.get('/ai/access', headers=h).json['limits']['semantic_dictation'] == dict(trial=2, full=100)
+    # Retelling and dictating together is open to everyone, in the videos they have
+    assert c.get(f'/ai/semantic/{CH}/v1?joint=1', headers=h).json['seen'] == []
+    assert c.post(f'/ai/semantic/{CH}/v1/joint', headers=h, json={}).status_code == 400
+    assert c.get('/ai/access', headers=h).json['limits']['semantic_dictation'] == dict(trial=5, full=80)
     url = f'/ai/coach/attempts/{CH}/v1'
     version = transcript_hash(resource_redis.hget(f'video:{CH}:v1', 'transcript'))
     assert c.post(url, headers=h, json=dict(events=[event()], transcriptVersion="old")).status_code == 409
@@ -142,7 +143,8 @@ def test_joint_uses_one_existing_video_and_both_dimensions(ready, monkeypatch):
     assert first['semantic']['details'] == 67 and first['accuracy'] == 75
     assert c.post(url+'/summary', headers=h).json['summary']['status'] == 'ready'
     c.post(url+'/answers', headers=h, json=dict(index=1, retelling='corrected'))
-    assert c.get(url,headers=h).json['summary'] is None
+    # The summary of the answers before stays readable, marked as out of date
+    assert c.get(url,headers=h).json['summary']['scored'] == 0
     assert c.post(url+'/summary', headers=h).json['summary']['status'] == 'ready'
     assert c.get(url,headers=h).json['answers'][1]['pairedScore'] is None
     assert c.get(url+"?joint=1",headers=h).json["answers"][1]["pairedScore"] == 75

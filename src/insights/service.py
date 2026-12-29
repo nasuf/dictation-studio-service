@@ -4,7 +4,7 @@ Insights are generated on demand: the first user to open a video in an explanati
 generation in the background, and others on that transcript version share the result. The rows fill in batch by
 batch, so the client polls while the status is 'generating'. Explanations are in Chinese, English, Japanese or Korean;
 Traditional Chinese is converted from the Chinese ones (OpenCC), with no extra generation.
-Trial users see the first TRIAL_ANALYZED_SENTENCES sentences and the overviews of the videos they unlocked.
+Without full AI access only the user's free videos have them (entitlements.Account).
 The glossary reuses the analyzed words to explain the words in a user's missed-words notebook.
 """
 import hashlib
@@ -106,7 +106,7 @@ def _may_generate(email, video):
     if repository.count_generations_since(timedelta(hours=1)) >= GENERATIONS_PER_HOUR:
         logger.warning("Hourly insight generation cap reached")
         return False
-    return True
+    return entitlements.may_generate(email)
 
 
 def _settled(insight):
@@ -141,6 +141,7 @@ def _current_insight(email, channel_id, video_id, out, video, cached_only):
         return None
     claim = repository.claim_generation(channel_id, video_id, out, current, language)
     if claim is not None:
+        entitlements.record_ai_usage(email, entitlements.GENERATION_KIND)
         title = video.get('title') or video_id
         _spawn(lambda: _generate(claim, title, transcript, language))
     # Read back: our claim, or whichever generation got there first
@@ -153,22 +154,23 @@ def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_ove
     if not video:
         raise ContentError("Video not found", 404)
     video = for_learner(email, channel_id, video_id, video, bind=not cached_only)
-    insight = _current_insight(email, channel_id, video_id, out, video, cached_only)
+    account = entitlements.Account(email, channel_id, video_id)
+    full_access, access = not account.trial, account.video_access()
+    # A video that isn't open to the user must not set off a paid generation
+    insight = _current_insight(email, channel_id, video_id, out, video,
+                               cached_only or not (access['allowed'] or unlock_overview))
     if not insight:
         return {'status': 'unavailable'}
+    if unlock_overview and not access['allowed']:
+        entitlements.unlock_video(email, channel_id, video_id)
+        access = entitlements.Account(email, channel_id, video_id).video_access()
+    shown = {'full': full_access, 'overview': access, 'sentenceLimit': -1 if access['allowed'] else 0}
+    if not access['allowed']:
+        return {'status': 'locked', 'access': shown, 'overview': None, 'sentences': [],
+                'transcriptVersion': insight['transcript_hash'], 'language': insight['language'], 'outputLanguage': out}
     if insight['status'] == 'failed':
         return {'status': 'failed'}
-
-    full_access = entitlements.has_ai(email)
-    # A failed or half-written generation must not spend a trial overview.
-    unlock = unlock_overview and insight['status'] == 'ready' and bool(insight['overview'])
-    overview_access = entitlements.overview_access(email, channel_id, video_id, unlock=unlock,
-                                                   full_access=full_access)
-    sentences = insight['sentences']
-    sentence_limit = -1 if full_access else entitlements.TRIAL_ANALYZED_SENTENCES
-    if not full_access:
-        sentences = sentences[:sentence_limit] + [None] * max(0, len(sentences) - sentence_limit)
-    overview = insight['overview'] if overview_access['allowed'] else None
+    overview, sentences = insight['overview'], insight['sentences']
     if overview or any(sentences):
         rows = json.loads(video['transcript'])
         if overview:
@@ -181,7 +183,7 @@ def get_video_insights(email, channel_id, video_id, ui_language='zh', unlock_ove
         overview, sentences = to_traditional(overview), to_traditional(sentences)
     return {
         'status': insight['status'],
-        'access': {'full': full_access, 'overview': overview_access, 'sentenceLimit': sentence_limit},
+        'access': shown,
         'overview': overview,
         'sentences': sentences,
         'transcriptVersion': insight['transcript_hash'],
@@ -209,7 +211,7 @@ def _pick_entry(word, rows):
 
 def get_glossary(email, words, ui_language='zh', include_contexts=False):
     """Meanings for the notebook words that appear among the words analyzed in the user's explanation
-    language, keyed by the word as sent. Without full AI access TRIAL_GLOSSARY_WORDS words are explained in
+    language, keyed by the word as sent. Without full AI access FREE_GLOSSARY_WORDS words are explained in
     all, the first ones found, and stay explained; the rest are 'locked'."""
     out = output_language(ui_language)
     requested = [(w, _normalize(w)) for w in words[:MAX_GLOSSARY_WORDS] if isinstance(w, str) and _normalize(w)]
@@ -226,7 +228,7 @@ def get_glossary(email, words, ui_language='zh', include_contexts=False):
         if row['lemma'] and row['lemma'] != row['word']:
             by_key.setdefault(row['lemma'], []).append(row)
 
-    limit = -1 if full_access else entitlements.TRIAL_GLOSSARY_WORDS
+    limit = -1 if full_access else entitlements.FREE_GLOSSARY_WORDS
     if not full_access:
         found = list(dict.fromkeys(n for _, n in requested if n in by_key))
         allowed = entitlements.glossary_access(email, found)
@@ -256,12 +258,6 @@ def get_glossary(email, words, ui_language='zh', include_contexts=False):
 
 
 SUMMARY_KIND = 'dictation_summary'
-
-
-class SummaryQuotaError(Exception):
-    def __init__(self, quota):
-        super().__init__("Dictation summary quota used up")
-        self.quota = quota
 
 
 def _evidence(data, transcript, wrong):
@@ -336,7 +332,7 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
         if cached:
             return {**cached, 'quota': quota, 'cached': True}
         if not quota['canProceed']:
-            raise SummaryQuotaError(quota)
+            raise summary.SummaryQuotaError(quota)
         title = video.get('title', '')[:300]
         # Without evidence the "correct" sentences come from the client too
         moderation.require_clear(email, SUMMARY_KIND, [w.get(key) or '' for w in wrong for key in
@@ -347,7 +343,8 @@ def summarize_dictation(email, channel_id, video_id, wrong, weak_points, ui_lang
                                                         evidence=evidence, **mistakes)
             content = {key: result[key] for key in ('summary', 'tips', 'encouragement', 'coaching')}
             content = moderation.clear_output(email, SUMMARY_KIND, content, fingerprint, ('summary',))
-            if not coach_repository.finish(email, fingerprint, channel_id, video_id, title, ui_language, content, lease):
+            if not coach_repository.finish(email, fingerprint, channel_id, video_id, title, ui_language, content, lease,
+                                           trial=not entitlements.has_ai(email)):
                 raise ContentError("Report in progress", 409)
             return content
 

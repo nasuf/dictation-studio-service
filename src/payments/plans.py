@@ -219,10 +219,10 @@ def init_quota(user_email):
     return quota
 
 
-def check_dictation_quota(user_id, channel_id, video_id):
+def check_dictation_quota(user_id, channel_id, video_id, plan=None):
     """Whether the user may dictate the video: {used, limit, canProceed, notifyQuota}. limit is -1 with a paid
-    plan. notifyQuota: opening it would use one of the free videos."""
-    if has_unlimited_dictation(repository.get_plan(user_id)):
+    plan. notifyQuota: opening it would use one of the free videos. plan: the user's, if already known."""
+    if has_unlimited_dictation(plan if plan is not None else repository.get_plan(user_id)):
         return {"used": 0, "limit": -1, "canProceed": True, "notifyQuota": False}
     opened = _free_videos(repository.get_user_data(user_id))
     is_open = f"{channel_id}:{video_id}" in opened

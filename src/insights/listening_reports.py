@@ -3,7 +3,7 @@ import json
 import logging
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from itertools import islice, zip_longest
 
@@ -11,12 +11,15 @@ from content import repository as videos
 from content.errors import ContentError
 from insights import coach, listening_analysis as analysis, listening_repository as repo, moderation
 from insights import listening_history, semantic_skills, semantic_review
-from payments import entitlements
+from payments import entitlements, plans
 from users import explanation_language, repository as users
 
 log = logging.getLogger(__name__)
 
 INTERVAL = 5
+# A free account opens as many videos as a report needs. If they are in several languages none could ever reach it, so
+# with all of them open, the ones of one language are enough, from this many
+FEWEST_VIDEOS = 3
 MIN_SENTENCES = 50
 MIN_PER_VIDEO = 5
 # A report waits until the learner leaves the video, finishes it or pauses this long: it should cover the
@@ -110,10 +113,25 @@ def _last(rows: list, language: str) -> dict | None:
     return max((r for r in rows if r['language'] == language), key=lambda r: r['milestone'], default=None)
 
 
+def _first_needs(email: str, full: bool, history: list) -> dict[str, int]:
+    """{language: videos its first report needs} where that is fewer than INTERVAL."""
+    opened = None if full or _trial_taken(history) else plans.opened_videos(email)
+    if opened is None or len(opened) < plans.FREE_DICTATION_LIMIT:
+        return {}
+    channels = Counter(key.split(':', 1)[0] for key in opened)
+    languages: Counter = Counter()
+    for channel, count in channels.items():
+        languages[(videos.get_channel(channel) or {}).get('language') or 'en'] += count
+    return {language: count for language, count in languages.items() if FEWEST_VIDEOS <= count < INTERVAL}
+
+
 def _schedule(email: str, grouped: dict, history: list, *, only: str | None = None,
               full: bool | None = None, retry: bool = False) -> bool:
     """One new milestone per qualified language. Never buy a backlog on enrollment or upgrade."""
     triggered = False
+    if full is None:
+        full = entitlements.has_ai(email)
+    needs = _first_needs(email, full, history)
     # A single trial across languages goes to the strongest eligible cohort, not alphabetical order.
     for language, records in sorted(grouped.items(), key=lambda pair: (
             -len(_qualified(pair[1])), -sum(r['sentences'] for r in _qualified(pair[1])), pair[0])):
@@ -131,11 +149,9 @@ def _schedule(email: str, grouped: dict, history: list, *, only: str | None = No
             old = previous
         if old:
             milestone = old['milestone']
-        elif (milestone < (previous['milestone'] if previous else 0) + INTERVAL
+        elif (milestone < (previous['milestone'] + INTERVAL if previous else needs.get(language, INTERVAL))
               or sum(s['complete'] for s in qualified) < MIN_SENTENCES):
             continue
-        if full is None:
-            full = entitlements.has_ai(email)
         if not full and _trial_taken(history) and not (old and old['trial']):
             continue
         snapshot = _snapshot(qualified)
@@ -171,7 +187,8 @@ def on_measurement(email: str, language: str, *, finished: bool = False) -> bool
 def badge(email: str, args=None) -> dict:
     left = bool(args) and args.get('left') == '1'
     importing = listening_history.ensure(email)
-    flags = repo.badge(email, IDLE_MINUTES)
+    used_up = len(plans.opened_videos(email) or ()) >= plans.FREE_DICTATION_LIMIT
+    flags = repo.badge(email, IDLE_MINUTES, FEWEST_VIDEOS if used_up else INTERVAL)
     if importing != 'done':
         return {'unread': flags['unread'], 'pending': importing == 'pending' or flags['pending']}
     if flags['stale'] or (flags['due'] and (left or flags['idle'])):
@@ -200,9 +217,9 @@ def _snapshot(records: list[dict]) -> list[dict]:
                  video_rank=i) for i, s in enumerate(records, 1)]
 
 
-def _next(last: dict | None) -> int:
+def _next(last: dict | None, first: int = INTERVAL) -> int:
     """How many qualifying videos the next report needs."""
-    return last['milestone'] + (INTERVAL if last['visible'] else 0) if last else INTERVAL
+    return last['milestone'] + (INTERVAL if last['visible'] else 0) if last else first
 
 
 def progress(email: str, channel: str, video: str) -> dict:
@@ -214,19 +231,21 @@ def progress(email: str, channel: str, video: str) -> dict:
     sources, history = repo.overview(email)
     records = _by_language(sources).get(language, [])
     qualified, last = _qualified(records), _last(history, language)
-    return dict(language=language, videos=len(qualified), next=_next(last), first=last is None,
+    full = entitlements.has_ai(email)
+    first = _first_needs(email, full, history).get(language, INTERVAL)
+    return dict(language=language, videos=len(qualified), next=_next(last, first), first=last is None,
                 complete=sum(r['complete'] for r in qualified), minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO,
                 here=next((r['sentences'] for r in records if r['video_id'] == video), 0),
-                locked=not entitlements.has_ai(email) and _trial_taken(history))
+                locked=not full and _trial_taken(history))
 
 
-def _progress(email: str, language: str, records: list, durations: dict, history: list, ready: bool) -> dict:
+def _progress(email: str, language: str, records: list, durations: dict, history: list, ready: bool, first: int = INTERVAL) -> dict:
     eligible = _qualified(records)
     units = sum(r['units'] for r in records)
     times = [(durations.get(s['channel_id'], {}).get('videos') or {}).get(s['video_id']) for s in records]
     seconds = [v for v in times if isinstance(v, (float, int)) and not isinstance(v, bool) and v >= 0]
     last = _last(history, language)
-    target = _next(last)
+    target = _next(last, first)
     retold = [r for r in eligible if r['semantic'] >= MIN_PER_VIDEO]
     semantic_count = sum(r['semantic'] for r in retold)
     preview = None
@@ -265,9 +284,11 @@ def overview(email: str, retry_language: str | None = None) -> dict:
     failed = {r['language'] for r in issues}
     exhausted = [r['language'] for r in issues if r['attempts'] >= repo.MAX_ATTEMPTS]
     countdown = {r['language']: r['cooldown'] for r in issues}
+    needs = _first_needs(email, full, history)
     return dict(historyPending=importing == 'pending', historyFailed=importing == 'failed',
                 full=full, trialUsed=_trial_taken(history), history=[_meta(r) for r in history if r['visible']],
-                languages=[_progress(email, lang, rows, durations, history, importing == 'done') for lang, rows in grouped.items()],
+                languages=[_progress(email, lang, rows, durations, history, importing == 'done',
+                                    needs.get(lang, INTERVAL)) for lang, rows in grouped.items()],
                 pending=sorted(pending), failed=sorted(failed - pending),
                 exhausted=exhausted, retryAfterSeconds=countdown,
                 minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO, interval=INTERVAL,
