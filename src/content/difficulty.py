@@ -2,14 +2,16 @@
 a level a model estimated from the title and subtitles is used, when the video has one (ESTIMATE).
 
 Four measures, each scaled to [0, 1] over the range seen in our English videos (5th-95th percentile,
-December 2026), weighted by how much they lowered our users' dictation accuracy:
-- words_per_sentence: how much one dictation step asks the learner to hold (the strongest effect)
+December 2026):
+- words_per_sentence: words in a sentence as it was written, up to its full stop. Not words per dictation
+  step: steps are cut to suit the level, so their length says nothing about the video
 - wpm: speaking rate. From the audio when known (the video's audio_metrics, see jobs.regrade_difficulty:
   words Whisper heard over the time they take, music and long silences left out). Otherwise the median
   of the sentences' rates, scaled to the audio measure, so one pause or song doesn't slow a whole video
 - rare_ratio: share of rare words, names left out
 - clarity: share of the words Whisper heard (accent, noise, overlapping voices, music); unknown is typical
-The level cutoffs split our videos' scores into fifths.
+The level cutoffs keep the share of videos each level had when they were set. Levels compare English videos
+with each other: level 1 is the easiest we have, not a beginner's course.
 """
 import hashlib
 import json
@@ -18,17 +20,20 @@ import statistics
 
 from wordfreq import zipf_frequency
 
-VERSION = 2
+VERSION = 3
 # The video hash field with the estimated level of a video that is not in English: "1" to "5"
 ESTIMATE = 'level_estimate'
 WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+SENTENCE_END = re.compile(r'(?:(?<=[.?!…])|(?<=[.?!…]["”’»)\]]))\s+')
+# Longer than this is text without punctuation, whose sentences cannot be told apart
+MAX_SENTENCE_WORDS = 40
 # Below this Zipf frequency a word is rare for a learner (vocabulary=3.8, syllable=3.3)
 RARE_ZIPF = 3.5
 # (easiest, hardest): clarity runs backwards, a higher share heard is easier
-RANGES = {'words_per_sentence': (11.5, 18.5), 'wpm': (137, 202), 'rare_ratio': (0.013, 0.09),
+RANGES = {'words_per_sentence': (9.6, 23.3), 'wpm': (137, 202), 'rare_ratio': (0.013, 0.09),
           'clarity': (0.997, 0.957)}
-WEIGHTS = {'words_per_sentence': 0.35, 'wpm': 0.30, 'rare_ratio': 0.20, 'clarity': 0.15}
-LEVEL_CUTOFFS = (0.334, 0.405, 0.466, 0.573)
+WEIGHTS = {'words_per_sentence': 0.25, 'wpm': 0.35, 'rare_ratio': 0.25, 'clarity': 0.15}
+LEVEL_CUTOFFS = (0.319, 0.378, 0.426, 0.526)
 # The median sentence rate of a transcript times this is about the rate measured on the audio
 TEXT_TO_AUDIO_WPM = 1.04
 TYPICAL_CLARITY = 0.985
@@ -42,27 +47,25 @@ def transcript_hash(transcript_json):
 
 
 def _features(transcript):
-    words = content_words = rare = sentences = 0
+    words = 0
     rates = []
     for item in transcript:
         found = WORD.findall(item.get('transcript', ''))
-        if not found:
-            continue
-        sentences += 1
         words += len(found)
         seconds = float(item.get('end', 0)) - float(item.get('start', 0))
         if len(found) >= RATE_MIN_WORDS and seconds >= RATE_MIN_SECONDS:
             rates.append(len(found) / seconds * 60)
-        for i, word in enumerate(found):
-            if i > 0 and word[0].isupper():  # most likely a name
-                continue
-            content_words += 1
-            if zipf_frequency(word.lower(), 'en') < RARE_ZIPF:
-                rare += 1
-    if words < MIN_WORDS or not rates or not content_words:
+
+    # The rest is read from the whole text, so cutting it into other steps changes nothing
+    text = ' '.join(item.get('transcript', '') for item in transcript)
+    sentences = [found for part in SENTENCE_END.split(text) if (found := WORD.findall(part))]
+    content = [word for found in sentences for i, word in enumerate(found)
+               if i == 0 or not word[0].isupper()]  # a capital inside a sentence is most likely a name
+    if words < MIN_WORDS or not rates or not content:
         return None
-    return {'text_wpm': statistics.median(rates), 'words_per_sentence': words / sentences,
-            'rare_ratio': rare / content_words}
+    rare = sum(zipf_frequency(word.lower(), 'en') < RARE_ZIPF for word in content)
+    return {'text_wpm': statistics.median(rates), 'words_per_sentence': min(words / len(sentences), MAX_SENTENCE_WORDS),
+            'rare_ratio': rare / len(content)}
 
 
 def _scaled(value, low, high):

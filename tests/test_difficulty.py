@@ -36,6 +36,24 @@ def test_a_long_pause_in_one_sentence_does_not_slow_the_whole_video():
     assert difficulty.grade(paused, 'en')['wpm'] == difficulty.grade(steady, 'en')['wpm']
 
 
+def test_cutting_the_same_text_into_other_steps_changes_neither_sentences_nor_rare_words():
+    sentences = ['We walked down to the river with Xylophonia and sat on the bank.', 'She asked, "Why?" Nobody knew the answer.']
+    whole = [{'start': i * 8, 'end': i * 8 + 8, 'transcript': text} for i, text in enumerate(sentences * 4)]
+    halves = []
+    for item in whole:
+        words = item['transcript'].split()
+        for n, part in enumerate((words[:4], words[4:])):
+            halves.append({'start': item['start'] + n * 4, 'end': item['start'] + n * 4 + 4, 'transcript': ' '.join(part)})
+    one, two = difficulty.grade(whole, 'en'), difficulty.grade(halves, 'en')
+    assert one['words_per_sentence'] == two['words_per_sentence'] == 6.7
+    assert one['rare_ratio'] == two['rare_ratio'] == 0
+
+
+def test_text_without_full_stops_is_one_long_sentence_not_an_error():
+    graded = difficulty.grade(_transcript('and then we walked down to the river', 4), 'en')
+    assert graded['words_per_sentence'] == difficulty.MAX_SENTENCE_WORDS
+
+
 def test_audio_metrics_replace_the_text_rate_and_hard_to_hear_audio_is_harder():
     transcript = _transcript('We walked down to the river and sat on the bank for a while.', 5)
     text_only = difficulty.grade(transcript, 'en')
