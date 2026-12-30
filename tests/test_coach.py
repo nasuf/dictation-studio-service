@@ -151,6 +151,24 @@ def test_joint_uses_one_existing_video_and_both_dimensions(ready, monkeypatch):
     assert c.get('/ai/semantic-quota',headers=h).json['used'] == 1
 
 
+def test_pairs_sent_one_at_a_time_are_scored_together(ready, monkeypatch):
+    c, h, version = ready
+    chat = FakeChat()
+    monkeypatch.setattr(semantic, '_chat', chat)
+    url = f'/ai/semantic/{CH}/v1'
+    for i in range(5):
+        r = c.post(url+'/joint', headers=h, json=dict(transcriptVersion=version, answers=[
+            dict(index=i, retelling='a claim', measurement=event(i))]))
+        assert r.status_code == 200, r.json
+        assert r.json['answers'][i]['pairedScore'] == 75
+        assert len(chat.scoring_calls) == (1 if i == 4 else 0)
+    assert r.json['quota']['used'] == 1
+    # Mixed with a plain retelling, which carries no second score
+    assert c.post(url+'/answers', headers=h, json=dict(index=6, retelling='another', transcriptVersion=version)).status_code == 200
+    answers = {a['index']: a for a in c.get(url, headers=h).json['answers']}
+    assert answers[0]['result'] and answers[6]['pairedScore'] is None
+
+
 def test_joint_protects_exposure_and_recovers_failed_batch(ready, redis, monkeypatch):
     c, h, version = ready
     redis.hset(f'user:{EMAIL}', 'dictation_progress', json.dumps({f'{CH}:v1':{'userInput':{'4':'old'}}}))

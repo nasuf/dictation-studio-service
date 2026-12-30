@@ -1,5 +1,5 @@
-"""AI scoring for semantic dictation: the learner retells what each sentence means, in the video's language
-or their explanation language, and the model judges the meaning only. Each sentence is broken into its
+"""AI scoring for semantic dictation: the learner retells what each sentence means, in any
+language, and the model judges the meaning only. Each sentence is broken into its
 meaning points, each point marked covered / partial / missed / wrong (a partial or wrong one with the
 words of the original behind it), then graded 0-3 on three dimensions. The 0-100 score is worked out
 here from the grades, so it means the same thing every time.
@@ -26,10 +26,10 @@ MAX_CUE = 80
 _APOSTROPHES = str.maketrans({'\u2019': "'", '\u2018': "'"})
 
 SCORE_SYSTEM = """You grade a listening exercise. A learner listened to a video in {video_language}, one sentence
-at a time, and wrote down what each sentence means in their own words. The retelling may be in
-{video_language} or in {language}, and it may be a paraphrase, a summary or a translation. You judge only
-whether the learner understood the MEANING of the sentence. You never judge wording, grammar, spelling,
-word order or style.
+at a time, and wrote down what each sentence means in their own words. The retelling may be in any
+language, or mix several, and it may be a paraphrase, a summary or a translation. The language it is in
+never changes a grade. You judge only whether the learner understood the MEANING of the sentence. You
+never judge wording, grammar, spelling, word order or style.
 
 You get a JSON object. "items" holds the sentences to grade in video order, each with its number "i" (its
 position in the video, so consecutive numbers are consecutive sentences), the "original" sentence and the

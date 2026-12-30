@@ -404,7 +404,8 @@ def seen_indexes(email: str, channel: str, video: str, version: str) -> set[int]
 
 
 def joint(email: str, channel: str, video_id: str, data: dict, language: str) -> dict:
-    """One blind batch, submitted after typing. Uses normal semantic grading and its per-video meter."""
+    """Sentences retold and then written word for word before the original was shown. Uses normal semantic
+    grading and its per-video meter."""
     answers, version = data.get('answers'), data.get('transcriptVersion')
     retry = data.get('retry') is True
     if not isinstance(version, str) or (not retry and (not isinstance(answers, list) or not 1 <= len(answers) <= BATCH)):
@@ -436,7 +437,9 @@ def joint(email: str, channel: str, video_id: str, data: dict, language: str) ->
     moderation.refuse_blocked(email, 'retelling', [row['retelling'] for row in rows])
     candidate = repository.save_joint(email, channel, video_id, version, lang, coach.level_of(video),
                                       language, rows, events)
-    _score_in_background(email, channel, video_id, sentences, lang, language)
+    # One sentence at a time waits for a full batch, as any retelling does
+    if len(rows) > 1 or repository.count_pending(email, channel, video_id) >= BATCH:
+        _score_in_background(email, channel, video_id, sentences, lang, language)
     response = {**get_session(email, channel, video_id, joint_view=True), 'seen': sorted(seen)}
     if candidate:
         from insights import listening_reports
