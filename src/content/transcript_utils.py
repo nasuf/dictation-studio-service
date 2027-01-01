@@ -8,6 +8,18 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 logger = logging.getLogger(__name__)
 
+_OVERRIDE = re.compile(r'\{\\[^{}]*\}')  # {\an2}, {\i1}
+_STYLE = re.compile(r'</?(?:[biu]|font(?:\s[^<>]*)?)>', re.I)
+_BREAK = re.compile(r'\\[hNn]')  # a hard space or a line break
+_INVISIBLE = re.compile('[\u200b\u200e\u200f\u2060\ufeff]')
+
+
+def clean_caption(text: str) -> str:
+    """Caption text without what belongs to the subtitle format: styling, hard spaces and invisible characters."""
+    text = _STYLE.sub('', _OVERRIDE.sub('', text))
+    return re.sub(r'\s+', ' ', _INVISIBLE.sub('', _BREAK.sub(' ', text))).strip()
+
+
 def get_video_id(url):
     """Extract the video ID from a YouTube URL."""
     video_id = None
@@ -48,7 +60,7 @@ def download_transcript_from_youtube_transcript_api(video_id):
             formatted_entry = {
                 "start": round(entry['start'], 2),
                 "end": round(entry['start'] + entry['duration'], 2),
-                "transcript": entry['text']
+                "transcript": clean_caption(entry['text'])
             }
             formatted_transcript.append(formatted_entry)
 
@@ -97,9 +109,7 @@ def parse_srt_file(file_path):
             end_seconds = convert_time_to_seconds(end_time)
             
             # Join all lines after the time line as the transcript text
-            transcript_text = ' '.join(lines[2:]).replace('\n', ' ')
-            # Remove multiple spaces and leading and trailing spaces
-            transcript_text = re.sub(r'\s+', ' ', transcript_text).strip()
+            transcript_text = clean_caption(' '.join(lines[2:]))
             
             formatted_transcript.append({
                 "start": start_seconds,
