@@ -373,10 +373,10 @@ class ReportBadge(Resource):
         return _listening_call(listening_reports.badge, request.args)
 
 
-@ai_ns.route('/listening-reports/progress/<string:channel_id>/<string:video_id>')
+@ai_ns.route('/listening-reports/progress', '/listening-reports/progress/<string:channel_id>/<string:video_id>')
 class ReportProgress(Resource):
     @jwt_required()
-    def get(self, channel_id, video_id):
+    def get(self, channel_id=None, video_id=None):
         return _listening_call(listening_reports.progress, channel_id, video_id)
 
 

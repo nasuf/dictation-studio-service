@@ -169,18 +169,22 @@ def test_last_five_comparison_excludes_unknown_difficulty_and_avoids_cherry_pick
     assert aggregate([dict(r, level=None) for r in rows], 10)['comparison'] is None
 
 
-def test_long_term_comparison_uses_disjoint_windows_and_localized_measurements():
-    rows = [event(i, j, 60 if i <= 25 else 80 if i <= 40 else 90) for i in range(1, 51) for j in range(5)]
-    report = aggregate(rows, 50)
-    assert report['_longTerm'][50]['previous'] == 60
-    assert report['_longTerm'][20]['previous'] == 80
-    assert report['_longTerm'][20]['current'] == 90
-    complete = analysis.summarize(report, 'zh', use_ai=False)
-    assert '_longTerm' not in complete and not complete['ai']
-    assert '最近 20 个视频' in complete['summary'] and '最近 50 个视频' in complete['summary']
-    assert '60%' in complete['summary'] and '90%' in complete['summary']
-    unknown = aggregate([dict(r, level=None) for r in rows], 20)
-    assert '样本不足' in analysis.summarize(unknown, 'zh')['summary']
+def test_progress_is_judged_at_the_same_difficulty_and_said_in_plain_words():
+    """Harder videos lower the raw score of a steady learner. That is no step back."""
+    def report(rows):
+        measured = aggregate(rows, 15)
+        return measured, analysis.summarize(measured, 'zh', use_ai=False)['summary']
+    steady, text = report([event(i, j, 85 + (i + j) % 3) for i in range(1, 16) for j in range(10)])
+    assert steady['change']['changed'] is False and '和之前差不多' in text
+    better, text = report([event(i, j, (60 if i <= 10 else 92) + (i + j) % 3) for i in range(1, 16) for j in range(10)])
+    assert better['change']['changed'] and '你在进步' in text and f"之前大约 {better['change']['previous']}%" in text
+    assert better['change']['previous'] in (60, 61, 62)
+    harder = [event(i, j, (86 if i <= 10 else 81) + (i + j) % 3, level=2 if i <= 10 else 3) for i in range(1, 16) for j in range(10)]
+    measured, text = report(harder)
+    assert measured['change']['changed'] is False and '没之前好' not in text
+    assert measured['change']['previous'] < 86
+    unknown, text = report([dict(r, level=None) for r in harder])
+    assert unknown['change'] is unknown['level'] is None and '之前' not in text
 
 
 def test_trends_use_utc_calendar_days_and_do_not_fill_gaps_or_blend_attempts():
@@ -200,15 +204,15 @@ def test_trends_use_utc_calendar_days_and_do_not_fill_gaps_or_blend_attempts():
     assert analysis.trend([], 30) == []
 
 
-@pytest.mark.parametrize(('language', 'token'), [('zh', '视频'), ('zhTraditional', '影片'), ('en', 'videos'),
-                                                ('ja', '動画'), ('ko', '동영상')])
+@pytest.mark.parametrize(('language', 'token'), [('zh', '你最弱的是'), ('zhTraditional', '最弱的是'), ('en', 'You are weakest at'),
+                                                ('ja', '苦手'), ('ko', '약한')])
 def test_rule_only_report_supports_all_explanation_languages(language, token):
     report = aggregate(cohort(5), 5)
     for result in (analysis.summarize(report, language, api_key='unused', use_ai=False),
                    analysis.summarize(report, language)):
         assert result['ai'] is False and token in result['summary']
         assert result['tips'] and result['strengths'] and len(result['plan']) == 7
-        assert '_longTerm' not in result and 'summary' not in report
+        assert '_standing' not in result and 'summary' not in report
     assert not analysis.summarize(aggregate([], 5), language, api_key='unused')['ai']
 
 
@@ -264,8 +268,8 @@ def test_one_bounded_model_request_never_sends_identity_or_raw_attempts(monkeypa
     result = analysis.summarize(report, 'en', 'test')
     assert result['ai'] and result['accuracy'] == 98
     assert result['focus'][0]['note'].startswith('Retell')
-    assert 'note' not in report['focus'][0] and '_longTerm' not in result
-    assert 'level 2' in result['summary']
+    assert 'note' not in report['focus'][0] and '_standing' not in result
+    assert result['summary'].endswith('Your last 5 videos went about as well as before.')
     assert len(calls) == 1 and calls[0]['max_tokens'] == 850 and calls[0]['thinking']['type'] == 'disabled'
     payload = calls[0]['messages'][1]['content']
     assert 'fifteen' in payload and len(payload) < 2000
@@ -298,7 +302,8 @@ def test_unfinished_sentences_are_counted_apart_and_lower_no_skill():
     assert (gap['key'], gap['sentences'], gap['videos']) == ('gap', 12, 6)
     assert report['plan'][0]['cause'] == 'gap' and report['plan'][0]['skill'] is None
     text = analysis.summarize(report, 'zh', use_ai=False)['summary']
-    assert '60 句中，你完整作答了 48 句' in text and '50 句' in text and '建议先练' not in text
+    assert text.startswith('你最常见的问题：整段没写出来。写错的 18 句里，有 12 句是这样。')
+    assert '写完 50 句' in text and '你最弱的是' not in text
 
 
 def test_a_skill_is_named_only_when_clearly_weaker_than_the_others():
@@ -310,7 +315,7 @@ def test_a_skill_is_named_only_when_clearly_weaker_than_the_others():
     even = [measured(r, words=3, ok=3 - len(r['errors'])) for r in rows]
     report = analysis.aggregate(even, 10)
     assert report['stage'] == 'full' and report['focus'] == []
-    assert '没有哪一项明显弱于' in analysis.summarize(report, 'zh', use_ai=False)['summary']
+    assert '没有哪类词明显比别的更弱' in analysis.summarize(report, 'zh', use_ai=False)['summary']
     for i, row in enumerate(rows):
         row['errors'] = ['longWords'] if i % 3 == 0 else []
     weak = analysis.aggregate([measured(r, words=12, ok=12 - len(r['errors'])) for r in rows], 10)
@@ -367,3 +372,74 @@ def test_one_unusable_note_or_tip_does_not_discard_the_comment(monkeypatch, capl
     reply['summary'] = 'You misheard it.'
     assert not analysis.summarize(aggregate(cohort(5), 5), 'en', 'test')['ai']
     assert 'summary has a number or an unsupported claim' in caplog.text
+
+
+def test_each_problem_shows_what_was_written_for_what():
+    """Only sentences with one kind of problem supply the pair, so it cannot illustrate another one."""
+    rows = cohort(6)
+    for row in rows:
+        if row['score'] < 100:
+            row['wrong_words'] = [{'word': f"fifteen{row['video_rank']}", 'typed': 'fifty'}]
+            if row['video_rank'] == 6:
+                row['extra'] = dict(causes=['weak', 'ending'])
+                row['wrong_words'] = [{'word': 'mixed', 'typed': 'up'}]
+            if row['video_rank'] == 5:
+                row['wrong_words'] = [{'word': 'left'}]
+    report = aggregate(rows, 6)
+    weak = next(c for c in report['diagnosis']['causes'] if c['key'] == 'weak')
+    assert [(p['word'], p.get('typed')) for p in weak['pairs']] == [
+        ('fifteen4', 'fifty'), ('fifteen3', 'fifty'), ('fifteen2', 'fifty')]
+    assert weak['pairs'][0]['videoId'] == 'vid4'
+    assert next(c for c in report['diagnosis']['causes'] if c['key'] == 'ending')['pairs'] == []
+
+
+def test_weak_spots_say_what_became_of_them_since_the_last_report():
+    def report(wrong, count):
+        rows = [event(rank, i, 80) for rank in range(1, count + 1) for i in range(20)]
+        for i, row in enumerate(rows):
+            row['skills'] = ['numbers', 'longWords', 'functionWords']
+            row['errors'] = [wrong(row)] if i % 3 == 0 and wrong(row) else []
+        return analysis.aggregate([measured(r, words=12, ok=12 - len(r['errors'])) for r in rows], count)
+    before = report(lambda row: 'numbers', 10)
+    assert [f['key'] for f in before['focus']] == ['numbers']
+    stored = analysis.summarize(before, 'en', use_ai=False)
+    still = report(lambda row: 'numbers', 15)
+    analysis.compare_focus(still, stored)
+    assert still['focus'][0]['since'] == 'still' and still['views']['words']['focus'] == still['focus'] and not still['improved']
+    later = report(lambda row: 'numbers' if row['video_rank'] <= 5 else 'longWords', 40)
+    analysis.compare_focus(later, stored)
+    assert [(f['key'], f['since']) for f in later['focus']] == [('longWords', 'new')]
+    assert [(i['key'], i['previous'] < i['current']) for i in later['improved']] == [('numbers', True)]
+    # The first report, and one that was not yet allowed to name any, leave nothing to compare with
+    for previous in (None, {**stored, 'stage': 'collecting'}):
+        alone = report(lambda row: 'numbers', 15)
+        analysis.compare_focus(alone, previous)
+        assert 'since' not in alone['focus'][0] and alone['improved'] == []
+
+
+@pytest.mark.parametrize(('language', 'jargon'), [
+    ('zh', '样本|首答|匹配|核实|加权|跨视频|跨期|差异|语义|维度'), ('zhTraditional', '樣本|首答|比對|核實|加權|跨影片|差異|語意|維度'),
+    ('en', r'sample|first attempt|verified|weighted|difference|token|recurring'), ('ja', 'サンプル|一致率|差異|傾向|集計'),
+    ('ko', '표본|일치율|차이|집계|가중'), ('es', 'muestra|verificad|ponderad|coincidencia'),
+    ('fr', 'échantillon|vérifié|pondéré|correspondance'), ('de', 'Stichprobe|geprüfte|gewichtet|Abweichung')])
+def test_fixed_sentences_avoid_analyst_language(language, jargon):
+    import re
+    at = analysis._LANGS.index(language)
+    for table in (analysis._COPY, analysis._LABELS, analysis._CAUSES):
+        for key, texts in table.items():
+            assert not re.search(jargon, re.sub(r'{\w+}', '', texts[at]), re.I), (key, texts[at])
+
+
+def test_japanese_and_korean_problems_have_their_own_names():
+    def summary(language):
+        return analysis.summarize(aggregate([{**r, 'language': language} for r in cohort(12)], 12), 'zh', use_ai=False)
+    assert '助词漏写或写错' in summary('ja')['summary'] and '助词漏写或写错' in summary('ko')['summary']
+    assert '助词很短' in summary('ja')['tips'][0]
+    assert '小词漏写或写错' in summary('fr')['summary'] and '助词' not in str(summary('fr'))
+
+
+def test_the_model_words_known_methods_and_never_makes_up_its_own():
+    facts = json.loads(analysis._message(aggregate(cohort(12), 12), 'en'))
+    assert facts['methods'] == [analysis._COPY['tip_weak'][0], analysis._COPY['transfer'][0]]
+    # Nothing to compare with: the model must not be led to talk about progress
+    assert 'progress' not in json.loads(analysis._message(aggregate(cohort(5), 5), 'en'))

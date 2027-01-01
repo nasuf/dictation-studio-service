@@ -24,7 +24,7 @@ def client_info(env, resource_redis, monkeypatch):
         assert EMAIL not in user and 'fifty' not in user and 'video_id' not in user
         calls.append((system, user))
         return {'summary': '核对表达变化，关注数量。', 'tips': ['重放原句，写下金额。'],
-                'notes': [{'key': e['key'], 'note': '不看字幕重放原句。'} for e in json.loads(user)['focus']]}, {}
+                'notes': [{'key': e['key'], 'note': '不看字幕重放原句。'} for e in json.loads(user)['weak']]}, {}
 
     monkeypatch.setattr(generator, '_chat', fake_chat)
     monkeypatch.setattr(reports, '_spawn', lambda job: job())
@@ -403,7 +403,7 @@ def test_a_report_without_a_cleared_comment_keeps_the_measured_feedback(client_i
     monkeypatch.setattr(moderation, 'screen_output', screen_output)
     monkeypatch.setattr(analysis.generator, '_chat', lambda *a, **k: (
         {'summary': '关注数量。', 'tips': ['重放原句。'],
-         'notes': [{'key': e['key'], 'note': '再听一遍。'} for e in json.loads(a[2])['focus']]}, {}))
+         'notes': [{'key': e['key'], 'note': '再听一遍。'} for e in json.loads(a[2])['weak']]}, {}))
     seed(client_info)
     client, headers, *_ = client_info
     report_id = client.get(BASE, headers=headers).json['history'][0]['id']
@@ -565,3 +565,40 @@ def test_admin_totals_follow_second_listens_and_finished_drills(client_info, pg)
     assert data['drills'] == [dict(cause='sound', learners=1, before=50, beforeWith=5, after=10, afterWith=0)]
     assert data['reports'] == [{'stage': 'early', 'reports': 1, 'withAi': 1}]
     assert EMAIL not in json.dumps(data)
+
+
+def test_level_and_counter_follow_every_qualifying_video(client_info, pg):
+    """Neither needs a new report, and the counter needs no open video."""
+    c, h, _, _ = client_info
+    fresh = c.get(BASE + '/progress', headers=h).json
+    assert (fresh['videos'], fresh['next'], fresh['first'], fresh['locked']) == (0, 5, True, False)
+    seed(client_info, 2)
+    assert c.get(BASE, headers=h).json['languages'][0]['level'] is None
+    seed(client_info, 6)
+    set_plan(PAID, EMAIL)
+    row = c.get(BASE, headers=h).json['languages'][0]
+    assert row['level']['videos'] == 6 and row['level']['level'] == 2
+    assert row['level']['low'] <= row['level']['score'] <= row['level']['high']
+    record(client_info, 7)
+    assert c.get(BASE, headers=h).json['languages'][0]['level']['videos'] == 7
+    record(client_info, 1, lang='ja')
+    assert c.get(BASE + '/progress', headers=h).json['language'] == 'ja'
+    record(client_info, 8)
+    counter = c.get(BASE + '/progress', headers=h).json
+    assert (counter['language'], counter['videos'], counter['first'], counter['here']) == ('en', 8, False, 0)
+    assert c.get(BASE + '/progress').status_code == 401
+
+
+def test_a_later_report_compares_its_weak_spots_with_the_last_one(client_info, pg):
+    c, h, _, _ = client_info
+    set_plan(PAID, EMAIL)
+    seed(client_info, 5)
+    seed(client_info, 10)
+    history = c.get(BASE, headers=h).json['history']
+    first, second = (c.get(f"{BASE}/{row['id']}", headers=h).json['content'] for row in reversed(history))
+    assert first['improved'] == [] and 'since' not in first['focus'][0]
+    assert second['focus'][0]['since'] == 'still' and second['change'] is not None
+    pair = second['diagnosis']['causes'][0]['pairs'][0]
+    assert (pair['word'], pair['typed']) == ('fifteen', 'fifty')
+    url = f"{BASE}/{history[0]['id']}/clips"
+    assert c.post(url, headers=h, json={'evidence': pair}).json['items'][0]['videoId'] == pair['videoId']

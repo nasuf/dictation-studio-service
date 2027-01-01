@@ -209,7 +209,7 @@ def test_three_views_share_one_bounded_call_without_exposing_evidence(monkeypatc
         return {
             'summary': phrase,
             'tips': [phrase],
-            'notes': [{'key': f['key'], 'note': phrase} for f in json.loads(user)['focus']],
+            'notes': [{'key': f['key'], 'note': phrase} for f in json.loads(user)['weak']],
         }, {}
 
     monkeypatch.setattr(generator, '_chat', chat)

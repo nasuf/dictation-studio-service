@@ -9,7 +9,7 @@ from itertools import islice, zip_longest
 
 from content import repository as videos
 from content.errors import ContentError
-from insights import coach, listening_analysis as analysis, listening_repository as repo, moderation
+from insights import coach, listening_analysis as analysis, listening_level, listening_repository as repo, moderation
 from insights import listening_history, semantic_skills, semantic_review
 from payments import entitlements, plans
 from users import explanation_language, repository as users
@@ -62,6 +62,7 @@ def _generate(job: dict) -> None:
             raise ValueError('Incomplete snapshot')
         if not repo.owns(job):
             return
+        analysis.compare_focus(measured, repo.content_before(job))
         content = _written_report(job, measured)
     except Exception as exc:
         log.warning("Failed listening report %s (%s)", job['id'], type(exc).__name__)
@@ -222,13 +223,18 @@ def _next(last: dict | None, first: int = INTERVAL) -> int:
     return last['milestone'] + (INTERVAL if last['visible'] else 0) if last else first
 
 
-def progress(email: str, channel: str, video: str) -> dict:
-    """How far the language of this video is from its next report. It only reads: a learner who is still
-    practising must not set off a report by looking at the counter."""
-    language = (videos.get_channel(channel) or {}).get('language')
-    if language not in LANGUAGES:
+def progress(email: str, channel: str | None = None, video: str | None = None) -> dict:
+    """How far the language of this video, or else the one practised last, is from its next report. It only reads:
+    a learner who is still practising must not set off a report by looking at the counter."""
+    language = (videos.get_channel(channel) or {}).get('language') if channel else repo.last_language(email)
+    if channel and language not in LANGUAGES:
         raise ContentError('No reports for this video', 404)
     sources, history = repo.overview(email)
+    if not channel:
+        known = _by_language(sources)
+        # Nothing practised yet: the count of a first report, whatever the language will be
+        language = language if language in known else max(
+            known, key=lambda name: (len(_qualified(known[name])), name), default=LANGUAGES[0])
     records = _by_language(sources).get(language, [])
     qualified, last = _qualified(records), _last(history, language)
     full = entitlements.has_ai(email)
@@ -237,6 +243,16 @@ def progress(email: str, channel: str, video: str) -> dict:
                 complete=sum(r['complete'] for r in qualified), minSentences=MIN_SENTENCES, minPerVideo=MIN_PER_VIDEO,
                 here=next((r['sentences'] for r in records if r['video_id'] == video), 0),
                 locked=not full and _trial_taken(history))
+
+
+def _level(email: str, language: str, qualified: list[dict]) -> dict | None:
+    """Where the learner stands today, over every qualifying video. It moves with each new one, without a report."""
+    if (len(qualified) < analysis.measures.MIN_VIDEOS
+            or sum(r['complete'] for r in qualified) < listening_level.MIN_SENTENCES):
+        return None
+    rows = repo.measurements(dict(email=email, language=language, sources=_snapshot(qualified),
+                                  cutoff=datetime.now(timezone.utc)))
+    return listening_level.estimate(analysis.independent(rows)['words'])
 
 
 def _progress(email: str, language: str, records: list, durations: dict, history: list, ready: bool, first: int = INTERVAL) -> dict:
@@ -254,7 +270,7 @@ def _progress(email: str, language: str, records: list, durations: dict, history
                                          cutoff=datetime.now(timezone.utc)))
         preview = analysis.preliminary([r for r in samples if r['mode'] == 'semantic'],
                                        explanation_language.for_email(email) or 'en')
-    return dict(language=language, videos=len(eligible), sentences=sum(r['sentences'] for r in eligible),
+    return dict(language=language, level=_level(email, language, eligible), videos=len(eligible), sentences=sum(r['sentences'] for r in eligible),
                 complete=sum(r['complete'] for r in eligible),
                 practiceVideos=len(records), practiceSentences=sum(r['sentences'] for r in records),
                 next=target, preliminary=preview, semanticEligible=semantic_count, semanticVideos=len(retold),
@@ -391,7 +407,7 @@ def _selected(report: dict, params: dict) -> tuple:
         if view == 'combined' and content.get('joint'):
             examples.append(content['joint'])
         for group in examples:
-            for e in group['evidence']:
+            for e in group['evidence'] + group.get('pairs', []):
                 mode = e.get('mode', 'words')
                 if (
                     type(evidence.get('index')) is int

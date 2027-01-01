@@ -42,11 +42,11 @@ WEAK_POINTS = {
 CAUSE_GLOSS = {
     'gap': 'four or more words in a row left out',
     'boundary': 'nearly the same letters, with the words split elsewhere',
-    'weak': 'small, unstressed words missing or replaced',
+    'weak': 'small, unstressed words or particles missing or replaced',
     'ending': 'the right word with another ending',
     'sound': 'a word of similar form instead of the original',
     'word': 'a main word missing or replaced by an unrelated one',
-    'spelling': 'only the spelling differs',
+    'spelling': 'the same word written another way (spelling, or kana for kanji)',
 }
 
 MAX_WRONG_SENTENCES = 12

@@ -475,7 +475,7 @@ def test_saved_answers_are_measured_again_once_when_the_grader_learns_more(demo,
     assert all(x['errors'] == ['numbers'] and x['details']['done'] for x in rows if x['details'])
     first = pg.execute("select details from ai.coach_attempts where first_try").fetchone()
     assert first['details']['words'] == 8
-    assert pg.execute("select version,completed_at from ai.listening_imports").fetchone() == {'version': 2, **imported}
+    assert pg.execute("select version,completed_at from ai.listening_imports").fetchone() == {'version': listening_history._VERSION, **imported}
     # An existing report still finds the answers it was made from
     assert c.post(url + '/clips', headers=h, json={'day': 1}).json['items']
     pg.execute("update ai.listening_saved set details=null")

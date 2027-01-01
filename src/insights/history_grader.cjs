@@ -438,6 +438,69 @@ function sameEuropeanStem(a, b, language) {
   }
   return false;
 }
+var SOUNDS = {
+  es: [
+    [/ch/g, "C"],
+    [/h/g, ""],
+    [/v/g, "b"],
+    [/ll/g, "y"],
+    [/qu(?=[ei])/g, "k"],
+    [/gu(?=[ei])/g, "G"],
+    [/g(?=[ei])/g, "j"],
+    [/c(?=[ei])|z/g, "s"],
+    [/c/g, "k"],
+    [/x/g, "ks"],
+    [/^r|(?<=[nls])r/g, "R"],
+    [/rr/g, "R"],
+    [/y$/, "i"],
+    [/([^R])\1+/g, "$1"]
+  ],
+  de: [
+    [/sch/g, "S"],
+    [/chs/g, "ks"],
+    [/ph|v/g, "f"],
+    [/th|dt/g, "t"],
+    [/ck|q(?=u)/g, "k"],
+    [/tz|ts|c(?=[ei])/g, "z"],
+    [/x/g, "ks"],
+    [/c(?!h)/g, "k"],
+    [/ai|ay|ey/g, "ei"],
+    [/aeu|oi|oy/g, "eu"],
+    [/ieh|ih|ie/g, "i"],
+    [/(?<=[aeiou])h(?![aeiou])/g, ""],
+    [/y/g, "u"],
+    [/aa/g, "a"],
+    [/ee/g, "e"],
+    [/oo/g, "o"],
+    [/d$/, "t"],
+    [/b$/, "p"],
+    [/g$/, "k"],
+    [/([^aeiou])\1+/g, "$1"]
+  ],
+  fr: [
+    [/ph/g, "f"],
+    [/ch/g, "S"],
+    [/gn/g, "N"],
+    [/h/g, ""],
+    [/qu|q/g, "k"],
+    [/eau|au/g, "o"],
+    [/gu(?=[eiy])/g, "G"],
+    [/ge(?=[ao])|g(?=[eiy])/g, "j"],
+    [/(?<=[aeiouy])s(?=[aeiouy])/g, "z"],
+    [/c(?=[eiy])|ss/g, "s"],
+    [/c/g, "k"],
+    [/t(?=ion)/g, "s"],
+    [/(?:ain|ein|aim|yn|ym|im|in)(?![aeiouy])/g, "I"],
+    [/(?:en|em|am|an)(?![aeiouymn])/g, "A"],
+    [/(?:on|om)(?![aeiouymnAIO])/g, "O"],
+    [/(?:es|[xstdpze])$/, ""],
+    [/ai|ei/g, "e"],
+    [/oeu/g, "eu"],
+    [/y/g, "i"],
+    [/(.)\1+/g, "$1"]
+  ]
+};
+var europeanSound = (word, language) => SOUNDS[language].reduce((text, [pattern, by]) => text.replace(pattern, by), fold(word).replace(/[^a-z]/g, ""));
 var isElided = (word, language) => language === "fr" && /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu)'\p{L}/u.test(word);
 
 // src/utils/grading.ts
@@ -675,8 +738,8 @@ var tokenResults = (tokens, units, statuses, wrong) => {
   const perToken = tokens.map(() => []);
   units.forEach((unit, index) => perToken[unit.token].push(statuses[index]));
   return tokens.map((word, index) => {
-    const list2 = perToken[index];
-    const status = list2.every((s) => s === "correct") ? "correct" : list2.every((s) => s === wrong) ? wrong : "near";
+    const list3 = perToken[index];
+    const status = list3.every((s) => s === "correct") ? "correct" : list3.every((s) => s === wrong) ? wrong : "near";
     return { word, status, isCorrect: status === "correct" };
   });
 };
@@ -704,6 +767,271 @@ var gradeAnswer = (input, transcript, language) => {
     units: expected.units.length
   };
 };
+
+// src/utils/eastAsian.ts
+var list2 = (words) => new Set(words.split(" "));
+var letter = /[\p{L}\p{N}\p{M}]/u;
+var HIRAGANA = /^[\p{Script=Hiragana}ー]+$/u;
+var KANA = /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
+var KANJI = /[\p{Script=Han}々]/u;
+function overlap(a, b) {
+  const longest = Math.max(a.length, b.length);
+  if (!longest) return 0;
+  let row = new Array(b.length + 1).fill(0);
+  for (const x of a) {
+    const next = [0];
+    for (let j = 1; j <= b.length; j++) next[j] = x === b[j - 1] ? row[j - 1] + 1 : Math.max(row[j], next[j - 1]);
+    row = next;
+  }
+  return row[b.length] / longest;
+}
+var PARTICLES = list2("は が を に で と も の へ や か ね よ な ぞ さ から まで より だけ しか ほど ので のに けど けれど けれども とか など って ばかり くらい ぐらい でも には では とは にも へは よね かな し");
+var JOINED = /^(こと|とき|もの|ところ|ため|ここ|そこ|どこ|みんな|みなさん|あと)(に|の|が|を|は|で|も|へ|と)$/u;
+var ENDINGS2 = list2("ま まし ます ませ ません ました ましょう せん した して する すれ しよう た て って んで んだ った っ たら たり だら だり ったら ない なか なかっ なく なけれ ば れ れる れば られ られる せ せる させ させる たい たか たく てい てる でる てき てく ている ちゃ ちゃう ちゃっ しま しまい しまっ しまう いま いる いた います う よう しょう ろう そう すぎ すぎる ながら く くて かっ かった くだ さい ください くれ くれる なさい える えて えた いて いた");
+var COPULA = /^(?:です|でした|でし|だ|だっ|だった|でしょう|だろう|なら|である)$/u;
+var WordSplitter = typeof Intl === "undefined" ? void 0 : Intl.Segmenter;
+var splitter;
+function japaneseUnits(text) {
+  if (!WordSplitter) return null;
+  splitter ??= new WordSplitter("ja", { granularity: "word" });
+  const parts = [...splitter.segment(text)].flatMap(({ segment, index }) => {
+    const joined = JOINED.exec(segment);
+    return joined ? [{ segment: joined[1], index }, { segment: joined[2], index: index + joined[1].length }] : [{ segment, index }];
+  });
+  const units = [];
+  parts.forEach(({ segment, index }, i) => {
+    const last = units.at(-1);
+    const touching = last && last.to === index;
+    const next = parts[i + 1]?.segment ?? "";
+    const add = (kind) => units.push({ from: index, to: index + segment.length, text: segment, kind });
+    const extend = (kind) => {
+      last.to = index + segment.length;
+      last.text += segment;
+      last.kind = kind;
+    };
+    if (!letter.test(segment)) return add("word");
+    if (touching && last.text === "で" && segment === "した") return extend("ending");
+    if (touching && last.kind === "ending" && ENDINGS2.has(segment)) return extend("ending");
+    if (COPULA.test(segment)) return add("ending");
+    if (HIRAGANA.test(segment)) {
+      const afterStem = touching && last.kind !== "particle" && letter.test(last.text);
+      const stem = afterStem && (last.kind === "verb" || KANJI.test(last.text) && [...last.text].length === 1 || // 忘れ|て, 食べ|た: the stem already carries its own kana
+      /[\p{Script=Han}][\p{Script=Hiragana}]+$/u.test(last.text) || HIRAGANA.test(last.text));
+      const ending = segment === "か" ? /^っ/.test(next) : segment === "で" ? afterStem && /ん$/.test(last.text) : segment === "って" ? stem : segment === "し" ? afterStem && /^(?:て|た|ま|ない|なが|よう)/.test(next) : ENDINGS2.has(segment) || [...segment].length === 1 && !PARTICLES.has(segment);
+      if (ending && (stem || afterStem && /^(?:し|す|さ)/.test(segment))) return extend("verb");
+      if (PARTICLES.has(segment) && units.length && (segment !== "し" || afterStem)) return add("particle");
+      return add(/^(?:し|い|なり|あり|でき|する|ある|いる|なる|やり|くれ|もら)/.test(segment) ? "verb" : "word");
+    }
+    if (touching && /^\p{Script=Han}$/u.test(last.text) && /^\p{Script=Han}+$/u.test(segment) && !/^[私僕今]$/.test(last.text)) return extend("word");
+    add("word");
+  });
+  return units;
+}
+var hiragana = (text) => text.replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 96));
+var loose = (text) => hiragana(text).normalize("NFD").replace(/[\u3099\u309Aーっ]/g, "").replace(/[ぁぃぅぇぉゃゅょ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 1));
+function sameInKana(kanji, kana) {
+  if (!KANJI.test(kanji) || !KANA.test(kana)) return false;
+  const pattern = [...hiragana(kanji)].map((c) => KANJI.test(c) ? "[ぁ-ゖー]{1,4}" : c).join("");
+  return new RegExp(`^${pattern}$`, "u").test(hiragana(kana));
+}
+function japaneseCause(unit, typed) {
+  const word = unit.text;
+  if (unit.kind === "particle") return "weak";
+  if (unit.kind === "ending") return "ending";
+  if (!typed) return "word";
+  if ([...PARTICLES].some((p) => word === typed + p || typed === word + p)) return "weak";
+  if (/[\p{Script=Han}]/u.test(word.at(-2) ?? "") && word.slice(0, -1) === typed.slice(0, -1) && PARTICLES.has(word.slice(-1)) && PARTICLES.has(typed.slice(-1))) return "weak";
+  if (KANJI.test(word) && HIRAGANA.test(typed) && word.endsWith(typed)) return "word";
+  if (hiragana(word) === hiragana(typed) || sameInKana(word, typed) || sameInKana(typed, word)) return "spelling";
+  if (unit.kind === "verb") {
+    const stem = /^.*[\p{Script=Han}]|^[\p{Script=Katakana}ー]+/u.exec(word)?.[0] ?? word.slice(0, 1);
+    if (typed.startsWith(stem)) return "ending";
+    if (word.length > stem.length && word.slice(stem.length).endsWith(typed)) return "word";
+  }
+  const [a, b] = [[...word], [...typed]];
+  const alike = overlap(a, b) * Math.max(a.length, b.length) / Math.max(2, Math.min(a.length, b.length));
+  return loose(word) === loose(typed) || alike >= 0.5 ? "sound" : "word";
+}
+function japaneseDifferences(grade, gaps, other) {
+  const tokens = grade.transcriptResult;
+  const units = japaneseUnits(tokens.map(({ word }) => word).join(""));
+  if (!units) return null;
+  let at = 0;
+  const unitOf = tokens.map(({ word }) => {
+    const index = units.findIndex(({ from, to }) => at >= from && at < to);
+    at += word.length;
+    return index;
+  });
+  const wrong = /* @__PURE__ */ new Set();
+  const typed = units.map(() => []);
+  const inEdit = { expected: /* @__PURE__ */ new Set(), actual: /* @__PURE__ */ new Set() };
+  grade.edits.forEach(({ expected, actual }) => {
+    expected.forEach((i) => inEdit.expected.add(i));
+    actual.forEach((i) => inEdit.actual.add(i));
+  });
+  const plain = (side, used) => side.flatMap(({ word, status }, i) => !used.has(i) && status === "correct" && letter.test(word) ? [i] : []);
+  const same = plain(grade.originalInputResult, inEdit.actual);
+  const beside = /* @__PURE__ */ new Map();
+  plain(tokens, inEdit.expected).forEach((i, n) => {
+    if (same[n] === void 0) return;
+    typed[unitOf[i]].push(same[n]);
+    beside.set(same[n], unitOf[i]);
+  });
+  const inserted = [];
+  for (const { expected, actual } of grade.edits) {
+    if (!expected.length) {
+      inserted.push(...actual);
+      continue;
+    }
+    const unit = unitOf[expected[0]];
+    if (!expected.every((i) => gaps.has(i))) expected.forEach((i) => wrong.add(unitOf[i]));
+    actual.forEach((i) => {
+      typed[unit].push(i);
+      beside.set(i, unit);
+    });
+  }
+  const results = [];
+  for (const i of inserted) {
+    let before = i - 1;
+    while (before >= 0 && !beside.has(before)) before--;
+    let after = i + 1;
+    while (after < grade.originalInputResult.length && !beside.has(after)) after++;
+    const [left, right] = [beside.get(before), beside.get(after)];
+    const unit = [left, right].find((u) => u !== void 0 && wrong.has(u)) ?? (left !== void 0 && (left === right || units[left].kind === "verb" || units[left].kind === "ending") ? left : void 0);
+    const text = grade.originalInputResult[i].word;
+    if (unit !== void 0) {
+      typed[unit].push(i);
+      wrong.add(unit);
+    } else if (PARTICLES.has(text)) results.push({ at: units[left ?? right ?? 0]?.to ?? 0, word: "", typed: text, cause: "weak", tokens: [] });
+  }
+  for (const index of wrong) {
+    const unit = units[index];
+    if (!unit || !letter.test(unit.text)) continue;
+    const answer = typed[index].sort((a, b) => a - b).map((i) => grade.originalInputResult[i].word).join("").replace(/[^\p{L}\p{N}\p{M}ー]/gu, "");
+    if (answer === unit.text) continue;
+    const cause = /^[A-Za-z' -]+$/.test(unit.text) ? other(unit.text, answer) : japaneseCause(unit, answer);
+    const before = units[index - 1];
+    const noun = unit.kind === "particle" && before?.to === unit.from && letter.test(before.text) && !wrong.has(index - 1) ? before.text : "";
+    results.push({
+      at: unit.from,
+      word: noun + unit.text,
+      ...noun + answer && { typed: noun + answer },
+      cause,
+      tokens: unitOf.flatMap((u, i) => u === index ? [i] : [])
+    });
+  }
+  return results.sort((a, b) => a.at - b.at).map(({ word, typed: answer, cause, tokens: places }) => ({ word, ...answer && { typed: answer }, cause, tokens: places }));
+}
+var INITIALS = [..."ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"];
+var VOWELS = [..."ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"];
+var FINALS = ["", ..."ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"];
+var syllables = (text) => [...text].flatMap((c) => {
+  const code = c.charCodeAt(0) - 44032;
+  return code < 0 || code > 11171 ? [] : [[INITIALS[Math.floor(code / 588)], VOWELS[Math.floor(code % 588 / 28)], FINALS[code % 28]]];
+});
+var jamo = (text) => syllables(text).flat().filter(Boolean);
+var SPLIT = {
+  ㄳ: ["ㄱ", "ㅅ"],
+  ㄵ: ["ㄴ", "ㅈ"],
+  ㄶ: ["ㄴ", "ㅎ"],
+  ㄺ: ["ㄹ", "ㄱ"],
+  ㄻ: ["ㄹ", "ㅁ"],
+  ㄼ: ["ㄹ", "ㅂ"],
+  ㄽ: ["ㄹ", "ㅅ"],
+  ㄾ: ["ㄹ", "ㅌ"],
+  ㄿ: ["ㄹ", "ㅍ"],
+  ㅀ: ["ㄹ", "ㅎ"],
+  ㅄ: ["ㅂ", "ㅅ"]
+};
+var ASPIRATED = { ㄱ: "ㅋ", ㄷ: "ㅌ", ㅂ: "ㅍ", ㅈ: "ㅊ", ㅅ: "ㅌ" };
+var TENSE = { ㄱ: "ㄲ", ㄷ: "ㄸ", ㅂ: "ㅃ", ㅅ: "ㅆ", ㅈ: "ㅉ" };
+var SAME_VOWEL = { ㅔ: "ㅐ", ㅖ: "ㅐ", ㅒ: "ㅐ", ㅚ: "ㅙ", ㅞ: "ㅙ", ㅢ: "ㅣ" };
+var stop = (c) => !c ? "" : "ㄱㄲㅋ".includes(c) ? "ㄱ" : "ㄷㅅㅆㅈㅊㅌ".includes(c) ? "ㄷ" : "ㅂㅍ".includes(c) ? "ㅂ" : c;
+function koreanSound(text) {
+  const all = syllables(text).map((s) => [...s]);
+  all.forEach((syllable, i) => {
+    const next = all[i + 1];
+    let [keep, move] = SPLIT[syllable[2]] ?? ["", syllable[2]];
+    if (!syllable[2]) return;
+    if (!next) {
+      syllable[2] = stop(keep ? syllable[2] === "ㄺ" ? "ㄱ" : syllable[2] === "ㄻ" ? "ㅁ" : syllable[2] === "ㄿ" ? "ㅂ" : keep : move === "ㅎ" ? "" : move);
+      return;
+    }
+    if (next[0] === "ㅇ" && move !== "ㅇ") {
+      if (move === "ㅎ") next[0] = keep || "ㅇ";
+      else next[0] = next[1] === "ㅣ" && move === "ㄷ" ? "ㅈ" : next[1] === "ㅣ" && move === "ㅌ" ? "ㅊ" : keep && move === "ㅅ" ? "ㅆ" : move;
+      syllable[2] = move === "ㅎ" ? "" : stop(keep);
+      return;
+    }
+    if (move === "ㅎ" && ASPIRATED[next[0]]) {
+      next[0] = next[0] === "ㅅ" ? "ㅆ" : ASPIRATED[next[0]];
+      syllable[2] = keep;
+      return;
+    }
+    if (next[0] === "ㅎ" && ASPIRATED[stop(move)]) {
+      next[0] = ASPIRATED[move === "ㅈ" ? "ㅈ" : stop(move)];
+      syllable[2] = stop(keep);
+      return;
+    }
+    if (move === "ㅎ") [keep, move] = ["", keep || "ㄷ"];
+    let final = keep ? syllable[2] === "ㄺ" ? "ㄱ" : syllable[2] === "ㄻ" ? "ㅁ" : stop(keep) : stop(move);
+    if ("ㄱㄷㅂ".includes(final) && final) {
+      if ("ㄴㅁ".includes(next[0])) final = { ㄱ: "ㅇ", ㄷ: "ㄴ", ㅂ: "ㅁ" }[final];
+      else if (TENSE[next[0]]) next[0] = TENSE[next[0]];
+    }
+    if (final === "ㄴ" && next[0] === "ㄹ" || final === "ㄹ" && next[0] === "ㄴ") final = next[0] = "ㄹ";
+    syllable[2] = final;
+  });
+  return all.map(([a, b, c]) => a + (SAME_VOWEL[b] ?? b) + c).join("");
+}
+var KOREAN_PARTICLES = "에서는 에게서 한테서 으로는 에서도 까지는 부터는 이라도 이라는 에서 에게 한테 께서 으로 이랑 하고 부터 까지 보다 처럼 마다 밖에 조차 마저 이나 라도 에는 에도 와는 과는 만은 로는 은 는 이 가 을 를 에 의 도 만 로 와 과 랑 께 나 들".split(" ");
+var AFTER_CONSONANT = list2("은 이 을 과 으로 이랑 이나 이라도 이라는");
+var AFTER_VOWEL = list2("는 가 를 와 랑 나 라도");
+var KOREAN_ENDING = /(?:다|요|까|죠|지|고|서|면|며|니|데|던|게|려|러|자|네|군|구나|어|아|야|해|는|은|을|기|음|듯|든|라|라고|지만|니까|도록|거든|는지|습니다|입니다|[가-힣]?[했겠였었았갔왔봤됐])$/u;
+var ends = (text, particle) => {
+  const stem = text.slice(0, -particle.length);
+  if (!stem || !text.endsWith(particle)) return null;
+  const closed = !!syllables(stem).at(-1)?.[2];
+  return AFTER_CONSONANT.has(particle) && !closed || AFTER_VOWEL.has(particle) && closed ? null : stem;
+};
+function koreanCause(word, typed) {
+  if (!typed) return "word";
+  for (const particle of KOREAN_PARTICLES) {
+    const stem = ends(word, particle);
+    if (stem && (typed === stem || KOREAN_PARTICLES.some((other) => typed === stem + other))) return "weak";
+  }
+  if (koreanSound(word) === koreanSound(typed)) return "spelling";
+  if (KOREAN_PARTICLES.some((other) => typed === word + other)) return "weak";
+  const [a, b] = [jamo(word), jamo(typed)];
+  let shared = 0;
+  while (shared < a.length && a[shared] === b[shared]) shared++;
+  const first = syllables(word)[0];
+  const hada = /^[하해했합한할함]/.test(word) && /^[하해했합한할함]/.test(typed);
+  if ((shared >= 2 || hada) && first && KOREAN_ENDING.test(word) && KOREAN_ENDING.test(typed) && [...word].length >= 2 && (hada || shared >= Math.min(a.length, b.length) / 3)) return "ending";
+  return overlap(a, b) >= 0.6 ? "sound" : "word";
+}
+function koreanDifferences(grade, gaps, other) {
+  const text = (tokens, indexes, joiner) => indexes.map((i) => tokens[i].word.normalize("NFKC").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean).join(joiner);
+  const edits = grade.edits.flatMap(({ expected, actual }) => expected.length > 1 && expected.length === actual.length ? expected.map((index, n) => ({ expected: [index], actual: [actual[n]] })) : [{ expected, actual }]);
+  return edits.flatMap(({ expected, actual }) => {
+    if (!expected.length || expected.every((i) => gaps.has(i))) return [];
+    const word = text(grade.transcriptResult, expected, " ");
+    const typed = text(grade.originalInputResult, actual, " ");
+    if (!word || word === typed) return [];
+    const bare = (value) => value.replace(/[^\p{Script=Hangul}]/gu, "");
+    const cause = /^[A-Za-z' -]+$/.test(word) ? other(word, typed) : koreanCause(bare(word) || word, bare(typed));
+    return [{ word, ...typed && { typed }, cause, tokens: expected }];
+  });
+}
+function eastAsianDifferences(grade, language, gaps, other) {
+  if (language === "zh") return null;
+  const text = grade.transcriptResult.map(({ word }) => word).join("");
+  if (/\p{Script=Hangul}/u.test(text)) return koreanDifferences(grade, gaps, other);
+  if (language === "ja" ? /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) : /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) {
+    return japaneseDifferences(grade, gaps, other);
+  }
+  return null;
+}
 
 // src/utils/wordForms.ts
 var FUNCTION_WORDS = new Set("a an the to of in on at for from with by as into onto about than and or but so if is am are was were be been being do does did have has had will would can could shall should may might must it its he him his her she they them their we us our you your i me my this that these those there".split(" "));
@@ -799,15 +1127,21 @@ function wordCause(expected, typed, european) {
   if (answer) {
     if (sameSound(word, answer)) return "spelling";
     if (european ? sameEuropeanStem(fold(word), fold(answer), european) : sameStem(word, answer)) return "ending";
-    if (!isSmall(word, european) && frame(word).length >= 3 && frame(word) === frame(answer)) return "spelling";
+    if (!isSmall(word, european) && (european ? typed.length === 1 && europeanSound(word, european).length >= 2 && europeanSound(word, european) === europeanSound(answer, european) : frame(word).length >= 3 && frame(word) === frame(answer))) return "spelling";
   }
   if (expected.every((item) => isSmall(item, european))) return "weak";
   return answer && similarity(letters(expected), letters(typed)) >= 0.5 ? "sound" : "word";
 }
+var wordDifferences = (grade, language) => eastAsianDifferences(grade, language, inGap(grade), (word, typed) => wordCause([cleanWord(word)], typed ? [cleanWord(typed)] : []));
 function diagnoseDifferences(grade, language) {
   const european = isEuropean(language) ? language : void 0;
   const gaps = inGap(grade);
   const found = new Set(gaps.size ? ["gap"] : []);
+  const words = wordDifferences(grade, language);
+  if (words) {
+    words.forEach(({ cause }) => found.add(cause));
+    return DIFFERENCE_CAUSES.filter((cause) => found.has(cause));
+  }
   const text = (tokens, indexes) => indexes.map((i) => cleanWord(tokens[i].word)).filter(Boolean);
   const differences = grade.edits.filter((edit) => !edit.expected.length || !edit.expected.every((i) => gaps.has(i))).map((edit) => ({
     edit,
@@ -954,6 +1288,7 @@ function inspect(sentence, grade, answered) {
   const errors = /* @__PURE__ */ new Set();
   const words = [];
   const gaps = inGap(grade);
+  const respelled = new Set((answered ? wordDifferences(grade, sentence.language) : null)?.flatMap(({ cause, tokens }) => cause === "spelling" ? tokens : []));
   const contrasts = /* @__PURE__ */ new Map();
   const endings = /* @__PURE__ */ new Set();
   const inserted = [];
@@ -975,7 +1310,7 @@ function inspect(sentence, grade, answered) {
       const kind = cue && edit.kind === "near" ? "replacement" : edit.kind;
       const gap = edit.expected.length > 0 && edit.expected.every((index) => gaps.has(index));
       words.push({ word, typed, key, kind, missed: kind === "missing", impact: !!cue, ...gap && { gap } });
-      if (gap) continue;
+      if (gap || edit.expected.length > 0 && edit.expected.every((index) => respelled.has(index))) continue;
       if (key) errors.add(key);
       edit.expected.forEach((index) => {
         if (contrast) contrasts.set(index, contrast);
@@ -1016,7 +1351,12 @@ function inspect(sentence, grade, answered) {
       if (matched) ok++;
       if (quick) count("fastSentences", matched);
       const cue = reference.get(i);
-      if (cue) count(cue, matched);
+      if (cue && sentence.language === "ja") {
+        if (i > 0 && reference.get(i - 1) === cue && !gaps.has(i - 1)) return;
+        let whole = true;
+        for (let j = i; reference.get(j) === cue && !gaps.has(j); j++) whole &&= grade.transcriptResult[j].status === "correct" || respelled.has(j);
+        count(cue, whole);
+      } else if (cue) count(cue, matched || respelled.has(i));
       const bare = european ? fold(form) : form;
       if (european ? !/^\p{Script=Latin}/u.test(bare) || isNumberWord(bare, european) : !isLatinWord(form)) return;
       const functional = (european ? EUROPEAN[european].functionWords : FUNCTION_WORDS).has(bare);
@@ -1051,7 +1391,12 @@ function measurementId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
-function wordContrasts(grade) {
+function wordContrasts(grade, language) {
+  const whole = wordDifferences(grade, language);
+  if (whole) {
+    const seen = /* @__PURE__ */ new Set();
+    return whole.filter(({ word, typed = "" }) => word && word.length <= 56 && typed.length <= 56 && !/[@:/]/.test(word + typed) && !seen.has(word) && seen.add(word)).slice(0, 10).map(({ word, typed }) => typed ? { word, typed } : { word });
+  }
   const phrase = (tokens, indexes) => {
     if (!indexes.length || indexes.length > 4) return "";
     const parts = indexes.map((i) => tokens[i].word.normalize("NFKC").replace(/[’‘]/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase()).filter(Boolean);
@@ -1079,7 +1424,7 @@ var coachEvent = (index, sentence, review, listening = {}) => {
     score: Math.min(grade.edits.length ? 99 : 100, Math.round(grade.completionPercentage)),
     units: Math.max(1, grade.units),
     review: review || !!listening.second,
-    wrongWords: wordContrasts(grade),
+    wrongWords: wordContrasts(grade, sentence.language),
     ...skills,
     details: { ...details, ...listening }
   };

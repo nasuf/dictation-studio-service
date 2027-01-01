@@ -135,6 +135,23 @@ def owns(job: dict) -> bool:
     return row is not None
 
 
+def content_before(job: dict) -> dict | None:
+    """What the learner's previous report in this language said."""
+    with db.connection() as conn:
+        row = conn.execute("""
+            select content from ai.listening_reports
+            where email=%s and language=%s and milestone<%s and content is not null
+            order by milestone desc limit 1""", (job['email'], job['language'], job['milestone'])).fetchone()
+    return row and row['content']
+
+
+def last_language(email: str) -> str | None:
+    with db.connection() as conn:
+        row = conn.execute("""select language from ai.coach_attempts where email=%s
+                              order by recorded_at desc limit 1""", (email,)).fetchone()
+    return row and row['language']
+
+
 def waiting_for_pairs(job: dict) -> bool:
     """A qualifying joint submission can start analysis while its own retellings are still being scored."""
     with db.connection() as conn:

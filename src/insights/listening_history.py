@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 _GRADER = Path(__file__).with_name('history_grader.cjs')
 _slots = threading.BoundedSemaphore(1)
 # Raise it when the grader measures something new. Saved answers are then measured again.
-_VERSION = 2
+_VERSION = 3
 _LANGS = ('en', 'ja', 'zh', 'ko', 'de', 'es', 'fr')
 
 
